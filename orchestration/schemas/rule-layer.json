@@ -1,0 +1,4 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/rule-layer.json", "version": 1, "x-doc": "docs/settings/rules.md#layers",
+ "title": "One rule layer: orchestration/rules/default.json, rules/editions/*.json, the tuned layer, and environments.json key rules",
+ "type": "object", "patternProperties": {"^_": {}}, "additionalProperties": false,
+ "properties": {"rules": {"type": "array", "items": {"type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"type": "string", "minLength": 1, "pattern": "^[a-z][a-z0-9_]*$"}, "enabled": {"type": "boolean"}, "params": {"type": "object"}}}}, "order": {"type": "array", "items": {"type": "string", "minLength": 1}}}}

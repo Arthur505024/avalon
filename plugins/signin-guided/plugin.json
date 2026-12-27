@@ -1,0 +1,15 @@
+{
+  "name": "signin-guided",
+  "version": "1",
+  "mode": "guided",
+  "about": "Guided sign-in (default): shows whether each vendor CLI is signed in and when it expires, reminds before expiry, and starts the vendor's own sign-in flow. Never reads, copies, stores or sends credentials.",
+  "schedules": [],
+  "signins": [
+    {"id": "claude", "label": "Claude Code", "command": "claude auth login", "open_in": "host-screen", "url": "https://claude.ai/login",
+     "status_command": "claude auth status", "status_format": "json", "signed_in_field": "loggedIn", "expires_field": "loginExpiresAt", "remind_days": 7},
+    {"id": "codex", "label": "OpenAI Codex", "command": "codex login --device-auth", "open_in": "host-screen", "url": "https://chatgpt.com",
+     "status_command": "codex login status", "status_format": "exit", "remind_days": 7},
+    {"id": "grok", "label": "xAI Grok", "command": "grok login --device-auth", "open_in": "host-screen", "url": "https://grok.com",
+     "status_command": "grok models", "status_format": "exit", "signed_out_text": "not authenticated", "remind_days": 7}
+  ]
+}

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#000"/>
+  <!-- Avalon in the mist: a low island, a thin tower on the hill, water -->
+  <path d="M86 336 C140 306 186 292 226 290 C246 280 270 270 300 272 C342 276 384 304 426 336 Z" fill="#f0f0fa"/>
+  <path d="M268 274 V214 L273 200 L278 214 V274 Z M264 214 H282" fill="#f0f0fa" stroke="#f0f0fa" stroke-width="4" stroke-linejoin="round"/>
+  <circle cx="273" cy="222" r="3" fill="#000"/>
+  <path d="M96 362 H416" stroke="#f0f0fa" stroke-width="8" stroke-linecap="round" opacity=".55"/>
+  <path d="M150 388 H362" stroke="#f0f0fa" stroke-width="6" stroke-linecap="round" opacity=".25"/>
+</svg>

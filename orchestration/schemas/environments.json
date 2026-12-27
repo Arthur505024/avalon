@@ -1,0 +1,5 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/environments.json", "version": 1, "x-doc": "docs/settings/environments.md",
+ "title": "settings/environments.json: other environments, plus this host's rule layer under rules (also checked against rule-layer.json)",
+ "type": "object", "patternProperties": {"^_": {}}, "additionalProperties": false,
+ "properties": {"environments": {"type": "object", "additionalProperties": {"$ref": "#/$defs/environment"}}, "rules": {"type": "object"}},
+ "$defs": {"environment": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "account": {"type": "string", "minLength": 1, "pattern": "^[a-z_][a-z0-9_-]*$"}, "project": {"type": "object", "additionalProperties": false, "properties": {"repo": {"type": "string", "minLength": 1}, "test": {"type": "string", "minLength": 1}}}, "grades": {"type": "array", "items": {"enum": ["simple", "dev", "heavy"]}}}}}}

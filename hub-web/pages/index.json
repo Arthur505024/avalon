@@ -1,0 +1,2 @@
+{"pages": [{"id": "board", "label": "tab.board", "hash": "#board", "order": 10},
+  {"id": "models", "label": "tab.models", "hash": "#models", "aliases": ["#rules"], "order": 20}, {"module": "rules"}]}

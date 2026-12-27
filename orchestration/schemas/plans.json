@@ -1,0 +1,4 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/plans.json", "version": 1, "x-doc": "docs/settings/plans.md",
+ "title": "settings/plans.json: vendor id -> declared plan",
+ "type": "object", "patternProperties": {"^_": {}}, "additionalProperties": {"$ref": "#/$defs/plan"},
+ "$defs": {"plan": {"type": "object", "required": ["plan"], "additionalProperties": false, "properties": {"plan": {"type": ["string", "null"], "minLength": 1}, "monthly_usd": {"type": ["number", "null"], "minimum": 0}, "detected_aliases": {"type": "array", "items": {"type": "string", "minLength": 1}}, "declared_by": {"type": "string"}, "detected_hint": {"type": ["string", "null"]}, "monthly_usd_basis": {"type": "string"}}}}}

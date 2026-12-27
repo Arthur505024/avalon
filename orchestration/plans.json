@@ -1,0 +1,9 @@
+{
+ "_note": "Your subscription plans, one entry per vendor. plan and monthly_usd are null = not set. Fill in the plan name and the monthly list price you pay; the price is only used for estimates, it is not a bill. Fields: docs/settings/plans.md.",
+ "claude": {"plan": null, "monthly_usd": null},
+ "gemini": {"plan": null, "monthly_usd": null},
+ "agclaude": {"plan": null, "monthly_usd": null},
+ "grok": {"plan": null, "monthly_usd": null},
+ "codex": {"plan": null, "monthly_usd": null},
+ "aistudio": {"plan": null, "monthly_usd": null}
+}

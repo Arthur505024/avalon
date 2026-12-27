@@ -1,0 +1,5 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/model-matrix-tuned.json", "version": 1, "x-doc": "docs/settings/model-matrix.md#tuned",
+ "title": "settings/model-matrix.tuned.json (written by Auto)",
+ "type": "object", "required": ["grades"], "patternProperties": {"^_": {}}, "additionalProperties": false,
+ "properties": {"source": {"const": "auto"}, "goal": {"enum": ["quality", "balanced", "saver"]}, "grades": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/cell"}}}},
+ "$defs": {"cell": {"type": ["object", "null"], "additionalProperties": false, "properties": {"role": {"enum": ["strongest", "strong", "mid", "fast"]}, "model": {"type": "string", "minLength": 1}, "effort": {"type": ["string", "null"]}}}}}

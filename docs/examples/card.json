@@ -1,0 +1,21 @@
+{
+  "project": "shop",
+  "title": "Apply the discount once",
+  "note": "total([100], 0.1) returns 81.0. It must return 90.0. The discount is multiplied in twice.",
+  "origin": "me",
+  "priority": "P1",
+  "grade": "simple",
+  "brief": {
+    "what": "Fix the cart total so a discount is applied once.",
+    "why": "Customers with a discount are charged too little.",
+    "steps": ["Fix the calculation.", "Add a test for a discount.", "Run the tests."],
+    "see": ["A 10 percent discount on 100 gives 90."],
+    "scope": "Only the cart calculation and its test."
+  },
+  "contract": {
+    "allowed_paths": ["shop/cart.py", "tests/test_cart.py"],
+    "max_diff_lines": 30,
+    "done_when": "total([100], 0.1) returns 90.0 and a test covers it",
+    "verify": "python3 -m unittest passes and includes a discount test"
+  }
+}

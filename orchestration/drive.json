@@ -1,0 +1,28 @@
+{
+  "remote": "avalon-drive",
+  "config": "~/.config/rclone/rclone.conf",
+  "folders": ["context", "jobs", "results", "backups", "research"],
+  "timeout_s": 60,
+  "max_bytes": 1048576,
+  "result_max_bytes": 204800,
+  "job_expire_days": 14,
+  "context": {
+    "handoff": "HANDOFF.md",
+    "handoff_headings": [],
+    "system": ["README.md", "docs/README.md", "skills/*/README.md"],
+    "system_exclude": ["skills/vault/README.md"],
+    "decisions": [],
+    "memory": ["memory/*.md"], "memory_exclude": ["memory/INDEX.md"],
+    "specs": [], "max_bytes": 409600
+  },
+  "code": {
+    "groups": {
+      "orchestration": ["orchestration/*.py", "orchestration/*.sh"],
+      "skills": ["skills/*/*.py", "skills/*/*.sh", "shebang:skills/*/*"],
+      "web": ["hub-web/*.py", "hub-web/avalon/*.py", "hub-web/quality/*.py", "hub-web/*.sh"],
+      "host": ["host/**"]
+    },
+    "exclude": ["skills/vault/**", "orchestration/secretscan.py", "orchestration/secretscan-allow.txt", "tests/**", "hub-web/avalon/api_tokens.py"],
+    "max_bytes": 409600
+  }
+}

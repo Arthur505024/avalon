@@ -1,0 +1,13 @@
+{
+  "_doc": "Other environments that run quests. Keys under environments are names, values look like _schema_example; with enabled true, account, project.repo, project.test and grades are required. Fields: docs/settings/environments.md.",
+  "_schema_example": {
+    "enabled": false,
+    "account": "example",
+    "project": {"repo": "/path/to/repo", "test": "make test"},
+    "grades": ["simple", "dev", "heavy"]
+  },
+  "environments": {},
+  "_rules_doc": "Rules for this host only, applied last. Empty = no host rules, work may start at any time. Example entry that starts no new work in a daily window: _rules_example.",
+  "_rules_example": {"id": "trading_window", "params": {"window": ["HH:MM", "HH:MM"]}},
+  "rules": {"rules": []}
+}

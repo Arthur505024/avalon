@@ -1,0 +1,4 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/model-matrix-auto.json", "version": 1, "x-doc": "docs/settings/model-matrix.md#auto",
+ "title": "settings/model-matrix.auto.json",
+ "type": "object", "patternProperties": {"^_": {}}, "additionalProperties": false,
+ "properties": {"auto": {"type": "boolean"}, "goal": {"enum": ["quality", "balanced", "saver"]}}}

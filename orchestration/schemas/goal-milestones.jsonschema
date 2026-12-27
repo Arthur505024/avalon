@@ -1,0 +1,8 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/goal-milestones.jsonschema", "version": 1, "x-doc": "docs/settings/goals.md#milestones-json",
+ "title": "<PRIVATE>/goals/<id>/milestones.json: the steps toward one goal, in order",
+ "type": "object", "patternProperties": {"^_": {}}, "additionalProperties": false, "required": ["milestones"],
+ "properties": {"milestones": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["name", "short", "state", "needs"],
+  "properties": {"name": {"type": "string", "minLength": 1}, "short": {"type": "string", "minLength": 1},
+   "state": {"enum": ["done", "now", "next", "later"]},
+   "needs": {"type": "array", "items": {"type": ["integer", "string"], "minimum": 0, "pattern": "^[a-z0-9][a-z0-9-]* · [1-9][0-9]*$"}},
+   "quests": {"type": "array", "items": {"type": "string", "minLength": 1}}}}}}}

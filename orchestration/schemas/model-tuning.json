@@ -1,0 +1,5 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/model-tuning.json", "version": 1, "x-doc": "docs/settings/model-tuning.md",
+ "title": "settings/model-tuning.json (written by Avalon)",
+ "type": "object", "required": ["adjustments"], "patternProperties": {"^_": {}}, "additionalProperties": false,
+ "properties": {"adjustments": {"type": "array", "items": {"$ref": "#/$defs/adjustment"}}},
+ "$defs": {"adjustment": {"type": "object", "required": ["rule", "agent", "kind", "from", "to"], "additionalProperties": false, "properties": {"rule": {"enum": ["cheaper", "weak"]}, "agent": {"type": "string", "minLength": 1}, "kind": {"type": "string", "minLength": 1}, "from": {"type": "string"}, "to": {"type": "string"}, "basis": {"enum": ["reviews", "completion"]}, "reason": {"type": "string"}, "since": {"type": ["number", "null"], "minimum": 0}, "evidence_ts": {"type": ["number", "null"], "minimum": 0}}}}}

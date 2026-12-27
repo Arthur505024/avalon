@@ -1,0 +1,2 @@
+{"_doc": "個人版的預設參數(版本層);scheduler.json 的 rules.edition 選這份。",
+ "rules": [{"id": "wip_limit", "params": {"min": 1, "max": 4}}]}

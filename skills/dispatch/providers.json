@@ -1,0 +1,327 @@
+{
+ "_note": "這個檔定義「可以被調度的 agent」。新增一家(Codex、Grok…)= 在這裡加一段。欄位:bin 執行檔;login 對應 status/logins.json 裡的 provider 名稱;run.read / run.work 是不開畫面執行一次任務的指令({prompt} {model} 會被換掉,沒指定 model 時含 {model} 的那一對參數會被拿掉);quota 是怎麼讀額度(見 dispatch 腳本的 QUOTA 函式);tested 表示這台主機上實測過。 json_flag / reply_key / conv_key:讓它輸出 JSON 以取得「對話代號」;resume_flag:接續同一段對話用的參數。沒有這些欄位的就只能單次問答。 prompt_stdin:任務內容改從標準輸入餵給它,不放在命令列(命令列主機上任何帳號都看得到)。 stream_stdin(agy):任務以一行 JSON({\"event\":\"user\",\"message\":{\"role\":\"user\",\"content\":…}})從標準輸入送進去,結果從串流輸出的 result 事件讀。 models:可選的模型(固定清單);models_cmd:用這個指令問出可選的模型(每天問一次)。 output:不用 json_flag,改用專屬解析(codex_jsonl / grok_json,見 vendors.py);這時輸出格式的參數直接寫在 run 裡。 resume_args:接續對話是子命令而不是參數時(codex exec … resume <代號> -),放在 run 裡 {resume} 的位置;不接續時 {resume} 會被拿掉。 errors:錯誤訊息分類(unauthorized / quota_exhausted / rate_limited / not_found 的正規表示式);quota_exhausted 之後停派到重置(不知道就到台北隔天)。 read_guard:grok_sandbox 適用 read / work,沙盒沒套上就當失敗並暫停派工。 sandbox_unsafe_dirs:沙盒允許寫入、因此禁止當工作目錄的路徑。 models_rpc / models_parser:問可選模型的特殊方法(codex app-server 的 model/list;grok models 的文字輸出)。 有 quota 但讀不到額度時,額度回 visible: false,派工只在別家都緊時才用它(decide.py)。 agy(gemini / agclaude)的 errors 比對的是串流 result 的 error 欄位與 agy 自己記錄檔(~/.gemini/antigravity-cli/log)裡提到這段對話的錯誤行,不是回覆文字(2026-12-01:429 只出現在記錄檔)。 verify:這一家要先通過 readiness.py 的準備檢查(preflight:bwrap / landlock)與登入後的自動驗證(read 工作讀得到、寫不出去;有 work 模式才驗證 work 工作在 worktree 建出指定檔案)才會派工;沒通過是 blocked(帶原因),不是額度用完。 kind aistudio:Google AI Studio 免費 API,走 skills/aistudio/aistudio(資料閘門、本機記帳、429 暫停到太平洋時間午夜);explicit_only,不進自動派工。 effort:思考強度的旗標(dispatch ask --effort);只填這台主機上該 CLI --help 查得到的(2026-12-04 查:claude --effort、agy --effort、grok --reasoning-effort;codex exec --help 沒有 → null,帶了會記 effort_dropped)。 sandbox:{\"read\":kind,\"work\":kind} 宣告每家各模式的沙盒種類,種類只能是 none / bwrap / vendor_native / landlock_verified(vendors.py 載入時驗證,未知種類拒絕載入)。現況:claude、gemini、agclaude read none、work bwrap;codex vendor_native、grok landlock_verified,兩家的 work 外面再包一層 bwrap(claude_sandbox.PROFILES);local、aistudio 只有 read。work 是 none 的一律拒絕改檔工作。read_guard: grok_sandbox 保留為相容別名,等同 landlock_verified。 _agent_files:工作副本最上層的 agent 設定檔名,改檔工作留下的一律收進提交,藏起來的會擋下審查(同一份清單在 heal.FORBIDDEN_PATHS 要擋得到)。work_copy_args:在工作副本裡做 read 時多帶的參數(Claude 只載入使用者自己的設定);沒有這一欄的家,分支改過 _agent_files 就不派。",
+ "_agent_files": [".claude", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS-BASE.md", "AGENTS.override.md", "GEMINI.md", ".codex", ".gemini", ".grok", ".agents", ".agent"],
+ "claude": {
+  "label": "Claude (Claude Code)",
+  "bin": "claude",
+  "work_copy_args": ["--setting-sources", "user"],
+  "login": "claude",
+  "default_model": "sonnet",
+  "run": {
+   "read": [
+    "claude",
+    "-p",
+    "{prompt}",
+    "--model",
+    "{model}",
+    "--permission-mode",
+    "plan"
+   ],
+   "work": [
+    "claude",
+    "-p",
+    "{prompt}",
+    "--model",
+    "{model}",
+    "--permission-mode",
+    "acceptEdits"
+   ]
+  },
+  "quota": "claude",
+  "tested": true,
+  "json_flag": [
+   "--output-format",
+   "json"
+  ],
+  "resume_flag": "--resume",
+  "reply_key": "result",
+  "conv_key": "session_id",
+  "prompt_stdin": true,
+  "models": [
+   {
+    "id": "sonnet",
+    "label": "Sonnet (default)"
+   },
+   {
+    "id": "opus",
+    "label": "Opus"
+   },
+   {
+    "id": "haiku",
+    "label": "Haiku"
+   }
+  ],
+  "effort": "--effort",
+  "sandbox": {
+   "read": "none",
+   "work": "bwrap"
+  }
+ },
+ "gemini": {
+  "label": "Gemini (Antigravity CLI)",
+  "bin": "agy",
+  "login": "antigravity",
+  "default_model": null,
+  "run": {
+   "read": [
+    "agy",
+    "-p",
+    "{prompt}",
+    "--model",
+    "{model}",
+    "--mode",
+    "plan"
+   ],
+   "work": [
+    "agy",
+    "-p",
+    "{prompt}",
+    "--model",
+    "{model}",
+    "--mode",
+    "accept-edits"
+   ]
+  },
+  "quota": "antigravity",
+  "tested": true,
+  "json_flag": [
+   "--output-format",
+   "json"
+  ],
+  "resume_flag": "--conversation",
+  "reply_key": "response",
+  "conv_key": "conversation_id",
+  "stream_stdin": true,
+  "models_cmd": [
+   "agy",
+   "models"
+  ],
+  "errors": {
+   "quota_exhausted": "Third-party quota reached|RESOURCE_EXHAUSTED|quota (reached|exceeded|exhausted)|Resets in \\d+h",
+   "rate_limited": "\\b429\\b|too many requests|rate limit(ed)?\\b",
+   "not_found": "unknown model|model[^\\n]{0,60}(not found|does not exist|not available)"
+  },
+  "effort": "--effort",
+  "sandbox": {
+   "read": "none",
+   "work": "bwrap"
+  }
+ },
+ "codex": {
+  "label": "Codex (OpenAI)",
+  "bin": "codex",
+  "login": "codex",
+  "default_model": null,
+  "run": {
+   "read": [
+    "codex",
+    "exec",
+    "--sandbox",
+    "read-only",
+    "--json",
+    "--skip-git-repo-check",
+    "-c",
+    "cli_auth_credentials_store=\"file\"",
+    "--model",
+    "{model}",
+    "{resume}",
+    "-"
+   ],
+   "work": [
+    "codex",
+    "exec",
+    "--sandbox",
+    "workspace-write",
+    "--json",
+    "--skip-git-repo-check",
+    "-c",
+    "cli_auth_credentials_store=\"file\"",
+    "--model",
+    "{model}",
+    "{resume}",
+    "-"
+   ]
+  },
+  "conductor": true,
+  "output": "codex_jsonl",
+  "prompt_stdin": true,
+  "resume_args": [
+   "resume",
+   "{conversation}"
+  ],
+  "quota": "codex",
+  "models_rpc": "codex",
+  "tested": true,
+  "errors": {
+   "unauthorized": "401 Unauthorized|not (logged|signed) in|authentication required|login required|refresh token (was|has been|is) (revoked|expired|already used)|please (log|sign) in again|codex login",
+   "quota_exhausted": "usage limit|usage_limit_reached|rate_limit_reached|you've hit your|credits? (are )?depleted|upgrade to (pro|plus)",
+   "rate_limited": "429|too many requests|rate limit(ed)?\\b",
+   "not_found": "model_not_found|does not exist or you do not have access|unknown model|unsupported model|model .{0,60} (is )?not (found|supported|available)"
+  },
+  "note": "官方 CLI(npm @openai/codex)。read 模式用 codex 自己的 OS 唯讀沙盒(--sandbox read-only),work 模式 workspace-write;絕不加 --dangerously-*。登入:網站 Sign-ins → OpenAI(device code)。同一份登入檔不要複製到別的環境(OpenAI:refresh token 會輪替)。",
+  "verify": {
+   "preflight": "bwrap",
+   "sandbox": "bubblewrap (codex --sandbox read-only / workspace-write)"
+  },
+  "effort": null,
+  "sandbox": {
+   "read": "vendor_native",
+   "work": "vendor_native"
+  }
+ },
+ "grok": {
+  "label": "Grok (xAI Grok Build)",
+  "bin": "grok",
+  "login": "grok",
+  "default_model": null,
+  "run": {
+   "read": [
+    "grok",
+    "--output-format",
+    "json",
+    "--no-auto-update",
+    "--sandbox",
+    "read-only",
+    "--always-approve",
+    "--disallowed-tools",
+    "search_replace,write",
+    "--model",
+    "{model}"
+   ],
+   "work": [
+    "grok",
+    "--output-format",
+    "json",
+    "--no-auto-update",
+    "--sandbox",
+    "workspace",
+    "--always-approve",
+    "--model",
+    "{model}"
+   ]
+  },
+  "conductor": true,
+  "output": "grok_json",
+  "prompt_file_flag": "--prompt-file",
+  "resume_flag": "-r",
+  "read_guard": "grok_sandbox",
+  "sandbox_unsafe_dirs": [
+   "/tmp",
+   "/var/tmp",
+   "/dev/shm"
+  ],
+  "quota": "grok",
+  "models_cmd": [
+   "grok",
+   "models"
+  ],
+  "models_parser": "grok",
+  "tested": false,
+  "errors": {
+   "unauthorized": "Run `?grok login`? first|not (signed in|authenticated)|401|unauthori[sz]ed|sign in again|grok login",
+   "quota_exhausted": "usage limit|limit reached|quota (exceeded|exhausted)|out of credits|insufficient credits|weekly (pool|limit)",
+   "rate_limited": "429|too many requests|rate limit(ed)?\\b",
+   "not_found": "model[^\\n]{0,60}(not found|does not exist|not available|unknown|invalid)|unknown model|invalid model"
+  },
+  "note": "本機已驗證 Grok 1.0.97 的 Landlock 沙盒:read 用 read-only 並停用改檔工具,work 用 workspace。無頭模式兩者都需要 --always-approve 才能執行指令;檔案寫入由沙盒把關。/tmp 等暫存目錄可寫,禁止當工作目錄。額度由 grok agent stdio 的 _x.ai/billing 讀取。登入:網站 Sign-ins → xAI(device code)。",
+  "verify": {
+   "preflight": "landlock",
+   "sandbox": "Landlock (grok --sandbox read-only / workspace)"
+  },
+  "effort": "--reasoning-effort",
+  "sandbox": {
+   "read": "landlock_verified",
+   "work": "landlock_verified"
+  }
+ },
+ "local": {
+  "label": "Local LLM (qwen3.5 4B, on this host)",
+  "kind": "ollama",
+  "url": "http://127.0.0.1:11434",
+  "model": "qwen3.5:4b",
+  "tested": true,
+  "note": "免費、沒有額度限制,但慢,而且不能讀檔、不能用工具:要處理的文字必須直接寫在任務裡。只適合分類、初步過濾、把長文濃縮成草稿;產出一律當草稿。不要給它機密。",
+  "effort": null,
+  "sandbox": {
+   "read": "none",
+   "work": "none"
+  }
+ },
+ "agclaude": {
+  "label": "Claude via Antigravity",
+  "bin": "agy",
+  "login": "antigravity",
+  "default_model": "claude-sonnet-5-5-high",
+  "run": {
+   "read": [
+    "agy",
+    "-p",
+    "{prompt}",
+    "--model",
+    "{model}",
+    "--mode",
+    "plan"
+   ],
+   "work": [
+    "agy",
+    "-p",
+    "{prompt}",
+    "--model",
+    "{model}",
+    "--mode",
+    "accept-edits"
+   ]
+  },
+  "quota": "antigravity_other",
+  "tested": true,
+  "stream_stdin": true,
+  "json_flag": [
+   "--output-format",
+   "json"
+  ],
+  "resume_flag": "--conversation",
+  "reply_key": "response",
+  "conv_key": "conversation_id",
+  "models": [
+   {
+    "id": "claude-sonnet-5-5-high",
+    "label": "Claude Sonnet 5.5 (High)"
+   },
+   {
+    "id": "claude-sonnet-5-5-medium",
+    "label": "Claude Sonnet 5.5 (Medium)"
+   },
+   {
+    "id": "claude-opus-5-5-high",
+    "label": "Claude Opus 5.5 (High)"
+   },
+   {
+    "id": "claude-opus-5-5-medium",
+    "label": "Claude Opus 5.5 (Medium)"
+   }
+  ],
+  "note": "A second quota of Antigravity (Claude and GPT models), separate from Claude Code's own.",
+  "errors": {
+   "quota_exhausted": "Third-party quota reached|RESOURCE_EXHAUSTED|quota (reached|exceeded|exhausted)|Resets in \\d+h",
+   "rate_limited": "\\b429\\b|too many requests|rate limit(ed)?\\b",
+   "not_found": "unknown model|model[^\\n]{0,60}(not found|does not exist|not available)"
+  },
+  "effort": "--effort",
+  "sandbox": {
+   "read": "none",
+   "work": "bwrap"
+  }
+ },
+ "aistudio": {
+  "label": "Google AI Studio (Gemini API free tier)",
+  "kind": "aistudio",
+  "default_model": null,
+  "tested": true,
+  "note": "免費、與 Antigravity 額度分開,但內容會被 Google 拿去訓練、可能經人工審閱。只送公開資料或去識別的獨立片段(閘門寫在 skills/aistudio/aistudio)。單次文字問答、不能讀檔、不接續;不進自動派工,要明講 dispatch ask aistudio。沒指定模型 = auto(3.5 Flash-Lite → 3.1 Flash-Lite → Gemma 4 31B);--model smart = Hydrogen 與 Flash 系列。上限表在 skills/aistudio/aistudio 的 LIMITS。額度看不到(visible: false),本機記帳;每日額度用完停到太平洋時間午夜。",
+  "effort": null,
+  "sandbox": {
+   "read": "none",
+   "work": "none"
+  }
+ }
+}

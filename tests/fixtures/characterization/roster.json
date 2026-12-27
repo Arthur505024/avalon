@@ -1,0 +1,8 @@
+{"agents": [
+ {"agent": "claude", "ready": true, "quota": {"windows": [
+   {"name": "5h", "used_pct": 75, "resets_in_s": 14400},
+   {"name": "week", "used_pct": 30, "resets_in_s": 345600}]}},
+ {"agent": "codex", "ready": true, "quota": {"windows": [
+   {"name": "5h", "used_pct": 97, "resets_in_s": 10800},
+   {"name": "week", "used_pct": 40, "resets_in_s": 432000}]}}
+]}

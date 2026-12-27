@@ -1,0 +1,28 @@
+{
+ "_note": "USD per 1M tokens. null = not verified: never guess. cache_write = Claude 5-minute price (1.25x input). long = whole-request price when prompt (input+cache_write+cache_read) >= from.",
+ "models": {
+  "claude-fable-5-2": {"input": 8, "output": 40, "cache_write": 10, "cache_read": 0.20, "source": "platform.claude.com/docs/en/about-claude/pricing.md", "verified": "2026-12-04"},
+  "claude-opus-5-6": {"input": 4, "output": 20, "cache_write": 5, "cache_read": 0.20, "source": "platform.claude.com/docs/en/about-claude/pricing.md", "verified": "2026-12-22"},
+  "claude-opus-5-5": {"input": 4, "output": 20, "cache_write": 5, "cache_read": 0.20, "source": "platform.claude.com/docs/en/about-claude/pricing.md", "verified": "2026-12-04"},
+  "claude-sonnet-5-6": {"input": 2, "output": 10, "cache_write": 2.5, "cache_read": 0.10, "source": "platform.claude.com/docs/en/about-claude/pricing.md", "verified": "2026-12-22"},
+  "claude-sonnet-5-5": {"input": 2, "output": 10, "cache_write": 2.5, "cache_read": 0.10, "source": "platform.claude.com/docs/en/about-claude/pricing.md", "verified": "2026-12-04"},
+  "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01, "long": {"from": 100001, "input": 0.50, "output": 2.50, "cache_write": 0.625, "cache_read": 0.05}, "source": "platform.claude.com/docs/en/about-claude/pricing.md", "verified": "2026-12-04"},
+  "gpt-6.3-astra": {"input": 8, "output": 40, "cache_write": null, "cache_read": 0.40, "long": {"from": 272001, "input": 16, "output": 60, "cache_write": null, "cache_read": 0.80}, "source": "developers.openai.com/api/docs/pricing.md", "verified": "2026-12-12"},
+  "gpt-6.2-astra": {"input": 8, "output": 40, "cache_write": null, "cache_read": 0.40, "long": {"from": 272001, "input": 16, "output": 60, "cache_write": null, "cache_read": 0.80}, "source": "developers.openai.com/api/docs/pricing.md", "verified": "2026-12-04"},
+  "gpt-6.2-sol": {"input": 2, "output": 10, "cache_write": null, "cache_read": 0.10, "long": {"from": 272001, "input": 4, "output": 15, "cache_write": null, "cache_read": 0.20}, "source": "developers.openai.com/api/docs/pricing.md", "verified": "2026-12-04"},
+  "grok-4.7": {"input": 2, "output": 6, "cache_write": null, "cache_read": 0.50, "long": {"from": 200000, "input": 4, "output": 12, "cache_write": null, "cache_read": 1.0}, "source": "docs.grok.com/developers/pricing.md", "verified": "2026-12-04"},
+  "grok-4.6": {"input": 2, "output": 6, "cache_write": null, "cache_read": 0.50, "long": {"from": 200000, "input": 4, "output": 12, "cache_write": null, "cache_read": 1.0}, "source": "docs.grok.com/developers/pricing.md", "verified": "2026-12-04"},
+  "grok-4.5": {"input": 2, "output": 6, "cache_write": null, "cache_read": 0.30, "long": {"from": 200000, "input": 4, "output": 12, "cache_write": null, "cache_read": 0.60}, "source": "docs.grok.com/developers/pricing.md", "verified": "2026-12-04"},
+  "grok-4.3": {"input": 1.25, "output": 2.50, "cache_write": null, "cache_read": 0.20, "long": {"from": 200000, "input": 2.50, "output": 5, "cache_write": null, "cache_read": 0.40}, "source": "docs.grok.com/developers/pricing.md", "verified": "2026-12-04"},
+  "grok": {"input": null, "output": null, "cache_write": null, "cache_read": null, "source": "alias: default model not stated officially; see ledger 4814cfa1 for the actual model", "verified": null},
+  "gemini-4-carbon": {"input": 4, "output": 20, "cache_write": null, "cache_read": 0.20, "source": "aistudio.google.com/docs/pricing", "verified": "2026-12-04"},
+  "gemini-4-neon": {"input": 3, "output": 15, "cache_write": null, "cache_read": 0.15, "source": "aistudio.google.com/docs/pricing", "verified": "2026-12-04"},
+  "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "cache_write": null, "cache_read": 0.075, "source": "aistudio.google.com/docs/pricing", "verified": "2026-12-04"},
+  "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "cache_write": null, "cache_read": 0.03, "source": "aistudio.google.com/docs/pricing", "verified": "2026-12-04"}
+ },
+ "aliases": {
+  "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2",
+  "gemini-4-carbon-high": "gemini-4-carbon", "gemini-4-carbon-medium": "gemini-4-carbon", "gemini-4-carbon-low": "gemini-4-carbon",
+  "gemini-4-argon": "gemini-4-carbon"
+ }
+}

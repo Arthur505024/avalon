@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<title data-t="brand.document_title"></title>
+<style>
+/* The goals page (docs/goals-page.md). Colours, type, menu, buttons and the quest card: the live board (quest.html).
+   The plate and the cup: design/proposals/odyssey/prototypes/grail-v2-2026-12-24.html. */
+@font-face{font-family:Barlow;font-weight:400;font-display:swap;src:url(/fonts/barlow-latin-400-normal.woff2) format("woff2")}
+@font-face{font-family:Barlow;font-weight:500;font-display:swap;src:url(/fonts/barlow-latin-500-normal.woff2) format("woff2")}
+@font-face{font-family:Barlow;font-weight:600;font-display:swap;src:url(/fonts/barlow-latin-600-normal.woff2) format("woff2")}
+@font-face{font-family:Barlow;font-weight:700;font-display:swap;src:url(/fonts/barlow-latin-700-normal.woff2) format("woff2")}
+:root{
+  --bg:#000; --fg:#f0f0fa; --dim:#a9a9b2; --faint:#7d7d86; --line:#1f1f21; --line2:#2c2c2e;
+  --ice:#73d9ff; --warm:#fff4d6; --bad:#ff453a; --good:#30d158; --iron:#48484a;
+  --clip:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,0 100%);
+  --sans:Barlow,"D-DIN",-apple-system,BlinkMacSystemFont,"PingFang TC","Noto Sans TC","Helvetica Neue",Arial,sans-serif;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:16px;line-height:1.5;overflow-wrap:anywhere}
+[hidden]{display:none !important}
+.topnav{display:flex;align-items:center;gap:44px;height:64px;padding:0 24px;border-bottom:1px solid var(--line);line-height:1.45}
+.topnav .logo{font-size:19px;font-weight:700;letter-spacing:.42em;color:var(--fg);text-decoration:none;overflow-wrap:normal}
+.topnav .links{display:flex;gap:34px}
+.topnav .links a{font-size:13px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:rgba(240,240,250,.9);text-decoration:none;padding:6px 0;border-bottom:1px solid transparent;white-space:nowrap}
+.topnav .links a:hover,.topnav .links a.here{border-color:var(--fg)}
+.topnav .me{margin-left:auto;border:1px solid rgba(240,240,250,.45);border-radius:3px;padding:8px 13px;font-size:12px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;display:flex;gap:10px;align-items:center}
+.topnav .dot{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none} .topnav .dot.good{background:var(--good)}
+.wrap{max-width:1240px;margin:0 auto;padding:36px max(16px,env(safe-area-inset-right,0px)) 120px max(16px,env(safe-area-inset-left,0px))}
+h1{margin:0;font-size:clamp(30px,5vw,44px);font-weight:700;letter-spacing:.012em;line-height:1.02;text-transform:uppercase}
+p{margin:0} .dimt{color:var(--dim);font-size:15px}
+a:focus-visible,button:focus-visible,.ack:focus-visible{outline:2px solid var(--fg);outline-offset:3px}
+.btn{font:inherit;font-size:12px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--fg);background:transparent;border:1px solid rgba(240,240,250,.3);border-radius:2px;padding:12px 16px;min-height:44px;cursor:pointer}
+.btn.main{border-color:var(--fg);background:var(--fg);color:#000} .btn:disabled{background:transparent;border-color:var(--line2);color:var(--faint);cursor:default}
+.ghead{display:flex;flex-wrap:wrap;gap:16px 32px;align-items:flex-end;justify-content:space-between;margin-bottom:22px} .ghead p{margin-top:8px}
+.master{display:flex;align-items:center;gap:14px;font-size:15px}
+.sect{display:flex;align-items:baseline;gap:10px;margin:36px 0 14px;font-size:17px;font-weight:600} .sect i{font-style:normal;color:var(--dim);font-weight:500} .sect.wm{color:var(--warm)}
+.edit{display:block;width:100%;background:#08080a;border:1px solid var(--line2);color:var(--fg);font:inherit;padding:11px 12px;resize:vertical;border-radius:0} .edit:focus{outline:none;border-color:var(--fg)}
+.new{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 10px;align-items:end;margin-bottom:26px} .new label{grid-column:1 / -1;font-size:15px;color:var(--dim)} .find{margin-bottom:16px;max-width:420px}
+.ack{padding:11px 14px;margin:0 0 16px;border-left:2px solid var(--fg);background:#0e0e11;font-size:15px} .ack.bad{border-color:var(--bad)}
+/* switch */
+.sw{all:unset;box-sizing:border-box;cursor:pointer;position:relative;width:50px;height:28px;border:1px solid var(--dim);border-radius:14px;flex:none;background:#0b0b0d}
+.sw::before{content:"";position:absolute;inset:-9px -6px} .sw::after{content:"";position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;background:var(--dim);transition:transform .2s}
+.sw[aria-checked=true]{border-color:var(--fg);background:#3a3a42} .sw[aria-checked=true]::after{transform:translateX(22px);background:var(--fg)} .sw:disabled{cursor:default;opacity:.5}
+/* the plate */
+.plates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px} .plates.slims{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 14px}
+.gp{position:relative;isolation:isolate;min-width:0} .gp[data-open]{cursor:pointer} .gp .fr{position:absolute;inset:0;width:100%;height:100%;z-index:-1;overflow:visible}
+.gp .fr .face{fill:url(#gface)} .gp .fr .en1{fill:none;stroke:#000;stroke-width:2} .gp .fr .en2{fill:none;stroke:#3b3b44} .gp.warm .fr{filter:drop-shadow(0 0 9px rgba(255,244,214,.34))}
+.gi{display:grid;grid-template-columns:104px minmax(0,1fr) auto;gap:0 20px;padding:26px 28px 28px 26px;align-items:start;height:100%}
+.cup{display:block;width:100%;height:auto;overflow:visible} .cup path,.cup ellipse{fill:none;stroke-linecap:round} .cup .sil{stroke:#9c9ca6;stroke-width:1.1} .cup .ax{stroke:#30303a;stroke-dasharray:1.5 4}
+.cup .l{stroke:#34343c;stroke-width:.9} .cup .l.st{stroke:#6d6d77} .cup .l.d{stroke:#a4a4ae;stroke-width:1} .cup .hi{stroke:#fff;stroke-width:1.9} .cup .hi.st{stroke:#c4c4ce;stroke-width:1.2} .cup .l.n{stroke:var(--ice);stroke-width:1.1}
+.off .cup .sil{stroke:#5a5a62} .off .cup .l.d,.off .cup .l.n,.off .cup .hi{stroke:#55555d} .off .cup .l.st,.off .cup .hi.st{stroke:#3c3c44} .off .gn,.off .gw{color:#8d8d96}
+.gcap{font-size:14px;color:var(--dim)} .wm{color:var(--warm);font-weight:600}
+.gn{margin:7px 0 0;font-size:24px;font-weight:700;line-height:1.12;text-transform:none;letter-spacing:0} .gn a{color:inherit;text-decoration:none} .gw{margin-top:7px;font-size:15px;color:var(--dim);max-width:62ch}
+.gctl{margin:2px 14px 0 0}
+.rail{grid-column:1 / -1;display:flex;gap:4px;margin-top:20px;padding:4px;background:#000;box-shadow:inset 0 0 0 1px #17171b} .rail i{flex:1;min-width:0;height:9px;background:#1c1c21} .rail i.done{background:#dcdce6} .rail i.now{background:var(--ice)} .off .rail i.done{background:#55555d}
+.rtxt{grid-column:1 / -1;margin-top:9px;font-size:14px;color:var(--dim)}
+.slims .gi{grid-template-columns:38px minmax(0,1fr) auto;gap:0 14px;padding:14px 16px 15px} .slims .gn{font-size:16.5px;line-height:1.2;margin:0} .slims .gw{display:none} .slims .gcap{margin-top:4px} .slims .gx{display:flex;flex-direction:column-reverse} .slims .rail{margin-top:11px;padding:3px;gap:2px} .slims .rail i{height:5px}
+.gp.hero .gi{grid-template-columns:176px minmax(0,1fr) auto;gap:0 36px;padding:34px 44px 34px 38px} .gp.hero .gn{font-size:clamp(26px,4.4vw,46px);line-height:1.05} .gp.hero .gw{font-size:16.5px;margin-top:12px}
+.back{display:inline-flex;align-items:center;min-height:44px;margin-top:-14px;color:var(--dim);text-decoration:none;font-size:15px}
+.hact{display:flex;flex-wrap:wrap;align-items:center;gap:12px 18px;margin:22px 0 0} .hact p{flex:1 1 260px;font-size:15px;color:var(--dim)}
+/* decisions */
+.box{border:1px solid var(--line2);padding:20px 22px 22px} .box.w{border-color:#6d695c} .box+.box{margin-top:14px}
+.dq{font-size:19px;font-weight:600;line-height:1.45} .box .dimt{display:block;margin:6px 0} .ops{display:grid;gap:8px;margin:14px 0} .row{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
+.op{all:unset;box-sizing:border-box;cursor:pointer;padding:12px 14px;border:1px solid #3a3a42;background:#0a0a0c;min-height:48px;font-weight:600} .op:hover{border-color:var(--dim)} .op[aria-pressed=true]{border-color:var(--warm);background:#17171b} .op:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+.dfacts{margin:14px 0 0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 16px;font-size:15px} .dfacts dt{color:var(--dim)} .dfacts dd{margin:0;white-space:pre-line}
+/* the quest card of the board */
+.card{display:block;position:relative;color:inherit;text-decoration:none} .card .f{padding:1px;clip-path:var(--clip);background:var(--iron)} .card .i{background:#000;clip-path:var(--clip);min-height:62px;padding:10px 22px 10px 14px}
+.card .t{font-size:16.5px;font-weight:600;letter-spacing:-.01em;line-height:1.35} .card .m{font-size:14px;color:var(--dim);margin-top:4px} .card.warm .f{background:var(--warm)} a.card:hover .f{background:var(--fg)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:12px;margin-top:12px}
+.miles{list-style:none;margin:0;padding:0} .miles>li{border-bottom:1px solid var(--line);padding:15px 2px} .mh{display:grid;grid-template-columns:26px minmax(0,1fr) auto;gap:2px 14px;align-items:baseline} .mh b{font-size:16.5px;font-weight:600} .mh span{color:var(--dim);font-size:15px} .mh .ice{color:var(--ice)}
+@media (max-width:1000px){.plates.slims{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:900px){.topnav{gap:14px;padding:0 14px;height:54px} .topnav .links{gap:16px;overflow-x:auto} .topnav .links a:nth-child(n+5){display:none} .topnav .me{display:none}}
+@media (max-width:760px){.wrap{padding-top:24px} .plates,.plates.slims{grid-template-columns:minmax(0,1fr);gap:14px} .plates.slims{gap:10px}
+  .gi,.gp.hero .gi{grid-template-columns:72px minmax(0,1fr) auto;gap:0 14px;padding:22px 20px 22px 18px} .gn{font-size:21px} .gp.hero .gn{font-size:25px} .gctl{margin-right:8px}
+  .box{padding:16px} .dfacts{grid-template-columns:minmax(0,1fr);gap:0} .dfacts dd{margin-bottom:10px}}
+@media (prefers-reduced-motion:reduce){*{transition:none !important}}
+</style>
+</head>
+<body>
+<nav class="topnav">
+  <a class="logo" href="/" data-t="brand.logo">AVALON</a>
+  <div class="links"><a href="/#map" data-t="nav.map">Map</a><a href="/talk" data-t="nav.talk">Talk</a><a href="/grail" class="here" aria-current="page" data-t="nav.goals">Grail</a><a href="/quests" data-t="nav.quests">Quests</a><a href="/vault" data-t="nav.vault">Vault</a><a href="/#activity" data-t="nav.activity">Activity</a></div>
+  <div class="me"><span class="dot" id="me-dot"></span><span id="me-text" data-t="me.connecting"></span></div>
+</nav>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><linearGradient id="gface" x1="0" y1="0" x2=".35" y2="1"><stop offset="0" stop-color="#141418"/><stop offset="1" stop-color="#070709"/></linearGradient></defs></svg>
+<main class="wrap" id="page"></main>
+<div id="live" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)"></div>
+<script>
+/*STRINGS*/
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const t = (k, o) => { let v = T[k]; if (Array.isArray(v)) v = v[(o && o.n) === 1 ? 0 : 1]; return String(v == null ? '' : v).replace(/\{(\w+)\}/g, (_, x) => (o && o[x] != null ? o[x] : '')); };   // plain text: escape the result, not the parts
+const te = (k, o) => esc(t(k, o)), cls = (...a) => a.filter(Boolean).join(' ');
+document.querySelectorAll('[data-t]').forEach(el => { el.textContent = T[el.getAttribute('data-t')] || ''; });
+const ago = iso => { const s = (Date.parse(iso) - Date.now()) / 1000, a = Math.abs(s), f = new Intl.RelativeTimeFormat(document.documentElement.lang, {numeric: 'auto'});
+  return !Number.isFinite(s) ? '' : a < 3600 ? f.format(Math.round(s / 60), 'minute') : a < 86400 ? f.format(Math.round(s / 3600), 'hour') : f.format(Math.round(s / 86400), 'day'); };
+
+// ── What is typed is kept in this browser until it is sent, so a refresh or a redraw loses nothing ──
+const typed = {}, KEY = 'avalon.goals.';
+const kept = k => { if (!(k in typed)) { try { typed[k] = localStorage.getItem(KEY + k) || ''; } catch (e) { typed[k] = ''; } } return typed[k]; };
+const keep = (k, v) => { typed[k] = v; try { v ? localStorage.setItem(KEY + k, v) : localStorage.removeItem(KEY + k); } catch (e) {} };
+
+// ── The API is the only source (docs/api/goals.md). A refusal is an Error whose message is the API's own sentence ──
+const refusal = out => (out.errors || []).map(e => [e.path === '(root)' ? '' : e.path, e.message + (/[.!?]$/.test(e.message) ? '' : '.'), e.hint].filter(Boolean).join(' ')).join(' ') || out.message || out.error || T['error.network'];
+async function api(method, path, body) {
+  let r, out;
+  try {
+    r = await fetch('/api/v1/goals' + path, {method, cache: 'no-store', headers: method === 'GET' ? {} : {'Content-Type': 'application/json', 'X-Avalon': '1'}, body: body && JSON.stringify(body)});
+    out = await r.json();
+  } catch (e) { throw new Error(T['error.network']); }
+  if (!r.ok) throw new Error(refusal(out));
+  return out;
+}
+
+/* ══ The cup and the plate, from the template ══ */
+const arc = (r, y, c) => `<path class="${c}" d="M${(50 - r).toFixed(1)} ${y.toFixed(1)}A${r.toFixed(1)} ${(r * .17).toFixed(1)} 0 0 0 ${(50 + r).toFixed(1)} ${y.toFixed(1)}"/>`;
+// Rings around one profile, which follows from the goal's id. The bowl holds the milestones: finished ones are bright from the bottom up, those at work are ice blue.
+function cup(id, done, now, total, small) {
+  const h = [...id].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7), f1 = n => n.toFixed(1);
+  const R = 34 + h % 15, bh = 112 * (.38 + (h >>> 3) % 36 / 100), p = 1.8 + (h >>> 5) % 30 / 10, kn = 3 + (h >>> 7) % 8, kp = .25 + (h >>> 9) % 40 / 100, F = 20 + (h >>> 11) % 13;
+  const top = 14, yb = top + bh, L = 126 - yb, rb = x => 4 + (R - 4) * Math.pow(Math.max(0, 1 - Math.pow(x, p)), .55), rs = u => 3 + kn * Math.exp(-Math.pow((u - kp) / .13, 2)) + (F - 3) * Math.pow(u, 5);
+  const hi = (r, y, c) => { const P = a => f1(50 + r * Math.cos(a)) + ' ' + f1(y + r * .17 * Math.sin(a)); return `<path class="hi ${c}" d="M${P(2.75)}A${f1(r)} ${f1(r * .17)} 0 0 0 ${P(2.1)}"/>`; };
+  const n = total ? total * Math.max(1, Math.round((small ? 7 : 21) / total)) : 0, ns = Math.max(3, Math.round(L / (small ? 11 : 4.6)));
+  let s = total ? '' : '<path class="ax" d="M50 2V132"/>';
+  for (let i = 0; i < n; i++) { const x = (i + .6) / (n + .3), y = top + bh * x, band = Math.floor((n - 1 - i) / n * total), st = band < done ? 'd' : band < done + now ? 'n' : ''; s += arc(rb(x), y, 'l ' + st); if (st === 'd' && rb(x) > 7) s += hi(rb(x), y, ''); }
+  for (let i = 1; i <= ns; i++) { const u = i / ns; s += arc(rs(u), yb + L * u, cls('l', 'st')); if (rs(u) > 6) s += hi(rs(u), yb + L * u, 'st'); }
+  const side = k => { const a = []; for (let i = 0; i <= 26; i++) { const x = 1 - Math.pow(1 - i / 26, 2.4); a.push(f1(50 + k * rb(x)) + ' ' + f1(top + bh * x)); } for (let i = 1; i <= 20; i++) a.push(f1(50 + k * rs(i / 20)) + ' ' + f1(yb + L * i / 20)); return `<path class="sil" d="M${a.join('L')}"/>`; };
+  return `<svg class="cup" viewBox="0 0 100 134" aria-hidden="true">${s}${side(-1)}${side(1)}<ellipse class="sil" cx="50" cy="${top}" rx="${f1(rb(0))}" ry="${f1(rb(0) * .17)}"/>${arc(F, 126, 'sil')}</svg>`;
+}
+// The metal edge: six facets lit from the upper left, a cut face and an engraved line. Drawn to the plate's size.
+function frame(el) {
+  const w = el.clientWidth, h = el.clientHeight, sm = innerWidth <= 760, off = el.classList.contains('off'), warm = el.classList.contains('warm');
+  const [c, b, e] = el.closest('.slims') ? [15, 2.5, 6] : el.classList.contains('hero') && !sm ? [42, 5.5, 14] : [sm ? 24 : 28, 4, 10];
+  const poly = i => { const k = i * .414; return [[i, i], [w - c - k, i], [w - i, c + k], [w - i, h - i], [c + k, h - i], [i, h - c - k]]; }, pts = a => a.map(p => p.map(n => n.toFixed(1)).join()).join(' ');
+  const O = poly(0), I = poly(b), [lo, up] = off ? [[20, 20, 23], [84, 84, 92]] : warm ? [[52, 48, 38], [255, 247, 226]] : [[36, 36, 42], [240, 240, 250]];
+  const lit = a => { const x = Math.pow((Math.cos((a + 110) / 57.3) + 1) / 2, 1.5); return 'rgb(' + lo.map((v, k) => Math.round(v + (up[k] - v) * x)) + ')'; };
+  el.querySelector('.fr').innerHTML = `<polygon class="face" points="${pts(I)}"/>` + [-90, -45, 0, 90, 135, 180].map((a, i) => `<polygon fill="${lit(a)}" points="${pts([O[i], O[(i + 1) % 6], I[(i + 1) % 6], I[i]])}"/>`).join('') + `<polygon class="en1" points="${pts(poly(e))}"/><polygon class="en2" points="${pts(poly(e + 1))}"/>`;
+}
+const sized = new ResizeObserver(es => es.forEach(e => frame(e.target)));
+
+/* ══ State ══ */
+let me = null, list = null, goal = null, plan = null, failed = '', ack = null, busy = false, seq = 0, shown = '';
+const route = () => { const m = /^#goal\/([a-z0-9-]+)$/.exec(location.hash); return m ? m[1] : ''; };
+const writable = () => !!me && me.can_write === true && !$('demo-badge');        // demo mode answers as signed in, but refuses every write
+const allOn = () => !(list && list.switch && list.switch.on === false), live = g => allOn() && g.on !== false;
+
+async function load() {
+  const n = ++seq, id = route();
+  try {
+    const got = await Promise.all([api('GET', '').catch(e => { if (!id) throw e; return null; }), id && api('GET', '/' + id), id && api('GET', `/${id}/plan`).catch(e => ({error: e.message}))]);
+    if (n !== seq) return;
+    [list, goal, plan] = [got[0] || list, got[1] || null, got[2] || null]; failed = '';
+  } catch (e) { if (n !== seq) return; failed = e.message; }
+  draw();
+}
+// One change: send it, say that it was received or why it was refused, then read everything again.
+// `place` is the part that shows the answer; 'top' is on the list and on a goal, and takes the answer when the owner moved on before it came.
+async function send(place, call, said, after) {
+  if (busy) return;
+  const from = route(), mine = {place};
+  busy = true; ++seq; ack = null; draw();
+  try { const out = await call(); if (route() !== from) mine.place = 'top'; if (after) after(out); mine.text = said(out); } catch (e) { Object.assign(mine, {text: e.message, bad: true}, route() !== from && {place: 'top'}); }
+  mine.at = route(); ack = mine; busy = false; await load();
+  mine.seen = true; $('live').textContent = mine.text;
+  const el = ack === mine && document.querySelector('.ack:not(#failed)'); if (el) { el.focus({preventScroll: true}); el.scrollIntoView({block: 'nearest'}); }
+}
+
+/* ══ Parts ══ */
+const said = place => ack && ack.place === place ? `<div class="${cls('ack', ack.bad && 'bad')}" tabindex="-1">${esc(ack.text)}</div>` : '';
+const btn = (a, k, c = '', off = false) => `<button type="button" class="btn ${c}" data-a="${esc(a)}"${busy || off ? ' disabled' : ''}>${te(k)}</button>`;
+const sw = (a, on, label) => `<button type="button" class="sw" role="switch" aria-checked="${on}" aria-label="${esc(label)}" data-a="${esc(a)}"${busy || !writable() ? ' disabled' : ''}></button>`;
+const field = (k, label, rows) => `<textarea class="edit" id="f-${esc(k)}" data-keep="${esc(k)}" rows="${rows}" aria-label="${te(label)}">${esc(kept(k))}</textarea>`;
+const sect = (k, n, c = '') => `<h2 class="sect ${c}">${te(k)}${n == null ? '' : `<i>${n}</i>`}</h2>`;
+const facts = rows => `<dl class="dfacts">${rows.filter(r => r[1]).map(r => `<dt>${te(r[0])}</dt><dd>${esc(r[1])}</dd>`).join('')}</dl>`;
+const status = g => !allOn() ? te('status.all_off') : g.on === false ? te('status.off') : g.waiting ? `<span class="wm">${te('status.waiting', {n: g.waiting})}</span>` : te('status.on');
+function plate(g, hero, small) {
+  const {done, total} = g.progress, now = (g.milestones || []).filter(m => m.state === 'now').length, H = hero ? 'h1' : 'h2';
+  const seg = (g.milestones || Array.from({length: total}, (_, i) => ({state: i < done ? 'done' : ''}))).map(m => `<i class="${m.state === 'done' || m.state === 'now' ? m.state : ''}"></i>`).join('');
+  return `<article class="${cls('gp', hero && 'hero', !live(g) ? 'off' : g.waiting && 'warm')}"${hero ? '' : ` data-open="${esc(g.id)}"`}><svg class="fr" aria-hidden="true"></svg><div class="gi">${cup(g.id, done, now, total, small)}<div class="gx"><div class="gcap">${status(g)}</div>
+    <${H} class="gn">${hero ? esc(g.name) : `<a href="#goal/${esc(g.id)}">${esc(g.name)}</a>`}</${H}>${g.purpose && g.purpose !== g.name ? `<p class="gw">${esc(g.purpose)}</p>` : ''}</div>
+    <div class="gctl">${sw('sw|' + g.id, g.on !== false, t('switch.goal', {name: g.name}))}</div>${total ? `<div class="rail" aria-hidden="true">${seg}</div>` : ''}<div class="rtxt">${total ? te('progress', {done, total}) : te('progress.none')}</div></div></article>`;
+}
+const STOPPED = ['parked', 'paused', 'confirm'], STATES = ['todo', 'done', ...STOPPED];
+const cardState = s => STATES.includes(s) ? t('card.' + s) : t('card.running', {step: s});
+const card = c => `<a class="${cls('card', STOPPED.includes(c.state) && 'warm')}" href="/quests#task-${encodeURIComponent(c.id)}"><div class="f"><div class="i"><div class="t">${esc(c.title)}</div><div class="m">${esc(cardState(c.state))}</div></div></div></a>`;
+const cards = l => l.length ? `<div class="cards">${l.map(card).join('')}</div>` : '';
+
+/* ══ All goals ══ */
+function listHTML() {
+  if (!list) return `<header class="ghead"><h1>${te('page.title')}</h1></header>` + (failed ? '' : `<p class="dimt">${te('loading')}</p>`);
+  const all = list.goals, small = all.length > 8, q = small ? kept('find').trim().toLowerCase() : '', rank = g => !live(g) ? 2 : g.waiting ? 0 : 1;
+  const hit = all.filter(g => !q || (g.name + ' ' + g.purpose).toLowerCase().includes(q)).sort((a, b) => rank(a) - rank(b)), wait = all.filter(g => live(g) && g.waiting).length;
+  const create = writable() ? `<div class="new"><label for="f-new">${te('new.label')}</label>${field('new', 'new.label', all.length ? 1 : 3)}${btn('create', 'new.button', all.length ? '' : 'main')}</div>` : '';
+  if (!all.length) return `<header class="ghead"><div><h1>${te('page.title')}</h1><p class="dimt">${te('list.empty')}</p></div></header>${said('top')}${create}`;
+  return `<header class="ghead"><div><h1>${te('page.title')}</h1><p class="dimt">${wait ? te('list.waiting', {n: wait}) : te('list.quiet')}</p></div><div class="master"><span>${te(allOn() ? 'all.on' : 'all.off')}</span>${sw('all', allOn(), t('all.label'))}</div></header>${said('top')}${create}
+    ${small ? `<input type="search" class="edit find" id="f-find" data-keep="find" placeholder="${te('find')}" aria-label="${te('find')}" value="${esc(kept('find'))}">` : ''}
+    <div class="${cls('plates', small && 'slims')}">${hit.map(g => plate(g, false, small)).join('')}</div>${hit.length ? '' : `<p class="dimt">${te('find.none')}</p>`}`;
+}
+
+/* ══ One goal ══ */
+// The API names no kind on a card: a planning run is known by the title goals_plan._append gives it.
+const isPlan = c => /^Plan the next steps of goal /.test(c.title), planCard = g => g.unassigned.find(c => isPlan(c) && c.state !== 'done');
+function planStart(g) {
+  const open = planCard(g), last = plan && plan.runs && plan.runs[0], log = (g.switch && g.switch.log) || [], spent = Object.values((log[log.length - 1] || {}).spent || {}).reduce((a, b) => a + b, 0);
+  const why = !allOn() ? t('plan.all_off') : g.on === false ? (g.switch && g.switch.reason === 'budget' ? t('plan.budget', {spent: '$' + spent.toFixed(2)}) : t('plan.off'))
+    : open ? t(open.state === 'todo' ? 'plan.queued' : STOPPED.includes(open.state) ? 'plan.stopped' : 'plan.running') : '';
+  const when = last ? t('plan.last', {when: ago(last.at), n: last.proposed.length}) : plan && plan.runs ? t('plan.never') : '';
+  return `<div class="hact">${writable() ? btn('plan', 'plan.button', '', !!why) : ''}<p id="plan-state">${esc([why, when].filter(Boolean).join(' '))}${open ? ` <a href="/quests#task-${encodeURIComponent(open.id)}">${te('plan.see')}</a>` : ''}</p></div>${plan && plan.error ? `<div class="ack bad">${esc(plan.error)}</div>` : ''}`;
+}
+function questionHTML(w, more) {
+  const k = `answer.${goal.id}.${w.id}`, pick = kept('pick.' + k);
+  return `<div class="box w"><p class="dq">${esc(w.item.text)}</p>${w.item.why ? `<p class="dimt">${esc(w.item.why)}</p>` : ''}
+    <div class="ops">${w.item.options.map((o, i) => `<button type="button" class="op" aria-pressed="${pick === o}" data-a="pick|${esc(w.id)}|${i}"${writable() ? '' : ' disabled'}>${esc(o)}</button>`).join('')}</div>
+    ${writable() ? `<label class="dimt" for="f-${esc(k)}">${te('answer.own')}</label>${field(k, 'answer.own', 2)}<div class="row">${btn('answer|' + w.id, 'answer.send', 'main')}</div>` : ''}${more ? `<p class="dimt">${te('answer.more', {n: more})}</p>` : ''}</div>`;
+}
+function draftHTML(w) {
+  const d = w.item, c = d.contract, at = typeof d.milestone === 'number' ? (goal.milestones[d.milestone] || {}).name : d.milestone, held = plan.waiting.filter(x => d.after.includes('waiting:' + x.id)).map(x => x.item.title);
+  return `<div class="box w" data-draft="${esc(w.id)}"><div class="card"><div class="f"><div class="i"><div class="t">${esc(d.title)}</div><div class="m">${te('draft.estimate', {estimate: d.estimate})}</div></div></div></div>
+    ${facts([['draft.why', d.why], ['draft.what', d.what], ['draft.done', c.done_when], ['draft.paths', c.allowed_paths.join('\n')], ['draft.verify', c.verify], ['draft.not', c.not_doing], ['draft.milestone', at], ['draft.after', held.join('\n')]])}
+    ${writable() ? `<div class="row">${btn('open|' + w.id, 'draft.open', 'main', held.length > 0)}${btn('discard|' + w.id, 'draft.discard')}</div>` : ''}</div>`;
+}
+function changeHTML(w) {
+  const m = w.item, name = i => (goal.milestones[i] || {}).name || i + 1;
+  const what = m.action === 'add' ? t('change.add', {name: m.name}) : m.action === 'mark' ? t('change.mark', {name: name(m.index), state: t('mile.' + m.state)}) : t('change.reorder', {names: m.order.map((o, i) => `${i + 1}. ${name(o)}`).join('  ')});
+  return `<div class="box w"><p class="dq">${esc(what)}</p><p class="dimt">${esc(m.reason)}</p>${writable() ? `<div class="row">${btn('accept|' + w.id, 'change.accept', 'main')}</div>` : ''}</div>`;
+}
+function goalHTML() {
+  const back = `<a class="back" href="#">${te('goal.back')}</a>`, g = goal;
+  if (!g || g.id !== route()) return back + (failed ? said('top') : `<p class="dimt">${te('loading')}</p>`);
+  const rest = g.unassigned.filter(c => !isPlan(c)), of = k => ((plan && plan.waiting) || []).filter(w => w.type === k), [Q, D, M] = ['question', 'draft', 'milestone'].map(of);
+  const block = (l, k, place, html) => l.length || said(place) ? sect(k, l.length, l.length ? 'wm' : '') + said(place) + html : '';
+  return `${back}${said('top')}${plate(g, true)}${planStart(g)}${said('plan')}
+    ${block(Q, 'sect.questions', 'question', Q.length ? questionHTML(Q[0], Q.length - 1) : '')}${block(D, 'sect.drafts', 'draft', D.map(draftHTML).join(''))}${block(M, 'sect.changes', 'change', M.map(changeHTML).join(''))}
+    ${plan && plan.waiting && !plan.waiting.length ? `<p class="dimt" style="margin-top:22px">${te('goal.clear')}</p>` : ''}
+    ${sect('sect.milestones', g.milestones.length)}${g.milestones.length ? `<ol class="miles">${g.milestones.map((m, i) => `<li><div class="mh"><span>${i + 1}</span><b>${esc(m.name)}</b><span class="${m.state === 'now' ? 'ice' : ''}">${te('mile.' + m.state)}</span></div>${cards(m.cards)}</li>`).join('')}</ol>` : `<p class="dimt">${te('goal.no_milestones')}</p>`}
+    ${rest.length ? sect('sect.unassigned', rest.length) + cards(rest) : ''}`;
+}
+function draw() {
+  const html = (failed ? `<div class="ack bad" id="failed">${esc(failed)}</div>` : '') + (route() ? goalHTML() : listHTML()) + (me && !writable() ? `<p class="dimt" id="readonly" style="margin-top:28px">${te('readonly')}</p>` : '');
+  if (html === shown) return;
+  const el = document.activeElement, id = el && el.id, a = el && el.dataset && el.dataset.a, at = el && 'selectionStart' in el ? [el.selectionStart, el.selectionEnd] : null;
+  $('page').innerHTML = shown = html;
+  const back = (id && $(id)) || (a && [...document.querySelectorAll('[data-a]')].find(x => x.dataset.a === a));
+  if (back) { back.focus({preventScroll: true}); if (at && back.setSelectionRange) back.setSelectionRange(...at); }
+  sized.disconnect(); document.querySelectorAll('.gp').forEach(x => sized.observe(x));
+}
+
+/* ══ What a press does ══ */
+const reason = on => ({on, why: T[on ? 'why.on' : 'why.off']});
+const item = (wid, action, body) => api('POST', `/${goal.id}/plan/waiting/${wid}/${action}`, body || {});
+const title = wid => plan.waiting.find(w => w.id === wid).item.title;
+const ACTS = {
+  create() { const s = kept('new').trim(); if (!s) return $('f-new').focus();
+    return send('top', () => api('POST', '', {sentence: s}), g => t('ack.created', {name: g.name}), g => { keep('new', ''); location.hash = '#goal/' + g.id; }); },
+  all() { const on = !allOn(); return send('top', () => api('PUT', '/switch', reason(on)), () => T[on ? 'ack.all_on' : 'ack.all_off']); },
+  sw(id) { const g = goal && route() ? goal : list.goals.find(x => x.id === id), on = g.on === false; return send('top', () => api('PUT', `/${id}/switch`, reason(on)), () => t(on ? 'ack.on' : 'ack.off', {name: g.name})); },
+  plan() { return send('plan', () => api('POST', `/${goal.id}/plan`, {}), () => T['ack.plan']); },
+  pick(wid, i) { const k = `pick.answer.${goal.id}.${wid}`, o = plan.waiting.find(w => w.id === wid).item.options[i]; keep(k, kept(k) === o ? '' : o); draw(); },
+  answer(wid) { const k = `answer.${goal.id}.${wid}`, words = [kept('pick.' + k), kept(k).trim()].filter(Boolean).join(' — '); if (!words) return $('f-' + k).focus();
+    return send('question', () => item(wid, 'answer', {answer: words, source: t('answer.source', {date: new Date().toLocaleDateString('sv')})}), () => t('ack.answer', {answer: words}), () => { keep(k, ''); keep('pick.' + k, ''); }); },
+  open(wid) { const name = title(wid); return send('draft', () => item(wid, 'open'), out => t('ack.open', {name, id: out.card})); },
+  discard(wid) { const name = title(wid); return send('draft', () => item(wid, 'discard'), () => t('ack.discard', {name})); },
+  accept(wid) { return send('change', () => item(wid, 'accept'), () => T['ack.accept']); },
+};
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-a]'), p = e.target.closest('[data-open]');
+  if (b) { if (!b.disabled && !busy) { const [a, ...x] = b.dataset.a.split('|'); ACTS[a](...x); } } else if (p && !e.target.closest('a') && !String(getSelection())) location.hash = '#goal/' + p.dataset.open;
+});
+for (const ev of ['input', 'compositionend']) document.addEventListener(ev, e => { const k = e.target.dataset.keep; if (!k) return; keep(k, e.target.value); if (k === 'find' && !e.isComposing) draw(); });
+addEventListener('hashchange', () => { if (ack && ack.at !== route()) { if (ack.seen) ack = null; else Object.assign(ack, {place: 'top', at: route()}); } failed = ''; draw(); scrollTo(0, 0); if (!busy) load(); });
+const typing = () => /^(TEXTAREA|INPUT)$/.test((document.activeElement || {}).tagName || '');      // never redraw under someone who is typing
+setInterval(() => { if (!document.hidden && !busy && !typing()) load(); }, 30000);
+fetch('/api/me', {cache: 'no-store'}).then(r => r.json()).then(m => { me = m; }, () => { me = {can_write: false}; }).then(() => {
+  $('me-text').textContent = T[writable() ? 'me.signed_in' : 'me.readonly']; $('me-dot').classList.toggle('good', writable()); draw(); load(); });
+draw();
+</script>
+</body>
+</html>

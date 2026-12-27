@@ -1,0 +1,10 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/goal-memory.jsonschema", "version": 1, "x-doc": "docs/settings/goals.md#memory-json",
+ "title": "<PRIVATE>/goals/<id>/memory.json: short summaries and pointers to files, never the originals",
+ "type": "object", "patternProperties": {"^_": {}}, "additionalProperties": false, "required": ["background", "summaries", "files"],
+ "properties": {"background": {"type": "string"},
+  "summaries": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["topic", "text"],
+   "properties": {"topic": {"type": "string", "minLength": 1}, "text": {"type": "string", "minLength": 1}, "updated": {"type": "string"}}}},
+  "decided": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["title", "words", "date", "source"], "properties": {"title": {"type": "string", "minLength": 1}, "words": {"type": "string", "minLength": 1}, "date": {"type": "string", "minLength": 1}, "source": {"type": "string", "minLength": 1}}}},
+  "not_doing": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["title", "words", "date", "source"], "properties": {"title": {"type": "string", "minLength": 1}, "words": {"type": "string", "minLength": 1}, "date": {"type": "string", "minLength": 1}, "source": {"type": "string", "minLength": 1}}}},
+  "files": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path"],
+   "properties": {"path": {"type": "string", "minLength": 1}, "summary": {"type": "string"}}}}}}

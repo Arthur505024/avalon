@@ -1,0 +1,10 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/step-outcome.jsonschema", "version": 1,
+ "title": "StepOutcome: one line of quest-runs/step-outcomes.jsonl, appended by quest_runner._record (write-only log, never read for decisions)",
+ "type": "object", "required": ["card", "kind", "step", "round", "result", "cause", "detail", "crew", "elapsed_s", "evidence"],
+ "properties": {"ts": {"type": "integer"}, "card": {"type": "string"}, "kind": {"type": "string"}, "step": {"type": "string"},
+                "round": {"type": ["integer", "null"]},
+                "result": {"enum": ["ok", "fail", "running", "blocked"]},
+                "cause": {"enum": [null, "quota", "reviewer_failure", "review_reject", "test_fail", "guard", "merge_conflict", "timeout", "crash", "other"]},
+                "detail": {"type": "string", "maxLength": 300, "description": "first lines of the raw message; no secrets"},
+                "crew": {"type": "string"}, "elapsed_s": {"type": "integer", "minimum": 0},
+                "evidence": {"type": ["string", "null"], "description": "log path of the step, if any"}}}

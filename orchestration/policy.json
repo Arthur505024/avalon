@@ -1,0 +1,180 @@
+{
+ "_note": "Rules for how work is handed out. Change behavior here; README.md in this folder explains more. max_parallel: how many jobs one vendor runs at once. weights.cost_5h: the average share of the 5-hour quota this vendor spends on this kind of job, times this number, is taken off its score. weights.pacing: pace (share used / share of the window gone) under 1 adds points and over 1 removes them, 40 at most either way. weights.pacing_5h: the same for the 5-hour window, at most 30 off and 15 on. weights.need_per_day: the share to use per day so nothing is lost at the reset (usable amount / days left), times this number, adds at most 40. antigravity_envs: Auto gives work to Gemini and Claude via Antigravity only in these environments. model_tiers: the models of each vendor, strongest first; decide.py picks by difficulty and quota level: waste = strongest for all; use = strongest for hard, second for easy; tight = second for hard, cheapest for easy; one step lower when the 5-hour window would run out before its reset or has under floor + 10% left (not when it resets within an hour with over half left). This is only the seed and fallback: models.py keeps the list in use (<state>/model-roster.json). Use aliases that follow the newest version; a vendor without such an alias has no seed and its CLI default is used. difficulty: which kinds of job count as hard. model_choice: explore_rate is the share of easy jobs that try the next cheaper model at level use (the code caps it at 0.1); tune_* are the limits of tune.py's automatic adjustment, which moves only inside model_tiers and lapses after 14 days without new evidence. models: the old fixed table, used only for a vendor without model_tiers. model_roster: when models change automatically. agents: vendors that may test and promote; levels: quota levels at which tests run; max_candidates_per_week (code cap 10); max_calls_per_candidate (code cap 30); exam_timeout: seconds per call; score_margin: how far a candidate may score under the current model and still pass; shadow_jobs: real read-only jobs run side by side before promotion; shadow_min_win_share: least share won or tied; max_active: most current models per vendor; retest_days; retire_after_failures: 'model not found' errors in 7 days before a model retires; missing_checks: checks in a row without the model before it retires; pinned: always current, never retired automatically; vetoed: never used. enabled false stops tests and promotion. jev: limits of the quick judge, 0.8 to 0.99 (the code clamps them); what may be sent is fixed in skills/jev/gate.py. unfinished_threshold: is the reply finished; job_success_threshold: work quality; forbidden_allow_threshold: how sure it must be that a proposal touches no forbidden area. The weekly self-check may only raise them (<state>/jev-thresholds.json). judged_weight: how much one judgement counts next to a cross-vendor review; max_chars: cut before sending; timeout: seconds; review_sample: jobs judged again each week. enabled false never calls it. reserve / floor / reserve_decay / floor_min: reserve and floor are the limits at the start of a window; with reserve_decay \"linear\" they shrink with the time left to the reset, and the reserve is 0 at the reset; when the owner's own use until the reset can be estimated, the larger of the two is kept; the floor never goes under floor_min (%). Any other value keeps them fixed.",
+ "context_budget": {
+  "_note": "Limits are in UTF-8 bytes. The auto limit applies to all its files combined. Other limits apply per file.",
+  "auto": {"files": ["CLAUDE.md", "AGENTS-BASE.md", "memory/INDEX.md"], "bytes": 9000},
+  "start": {"files": ["HANDOFF.md", "orchestration/nightly-prompt.md", "orchestration/day-prompt.md"], "bytes": 7000},
+  "memory": {"files": ["memory/*.md"], "exclude": ["memory/INDEX.md"], "bytes": 3000},
+  "skills": {"files": ["skills/*/README.md", "skills/*/SKILL.md"], "bytes": 9000},
+  "reference": {"files": ["reference/*.md"], "bytes": 9000}
+ },
+ "kinds": {
+  "review": {
+   "label": "Review",
+   "autonomy": "confirm",
+   "mode": "read",
+   "review_by_other": false,
+   "about": "審查程式或文件、找問題、交叉核對"
+  },
+  "research": {
+   "label": "Research",
+   "autonomy": "confirm",
+   "mode": "read",
+   "review_by_other": false,
+   "about": "查資料、整理、評估做法"
+  },
+  "chore": {
+   "label": "Chore",
+   "autonomy": "confirm",
+   "mode": "read",
+   "review_by_other": false,
+   "about": "例行檢查、整理、摘要"
+  },
+  "write": {
+   "label": "Build",
+   "autonomy": "confirm",
+   "mode": "work",
+   "review_by_other": true,
+   "about": "會改檔案的實作"
+  },
+  "chat": {
+   "label": "Chat",
+   "autonomy": "confirm",
+   "mode": "read",
+   "review_by_other": false,
+   "about": "Direct conversation with the owner"
+  }
+ },
+ "reserve": {
+  "claude": 15
+ },
+ "floor": {
+  "week_left": 10,
+  "five_hour_left": 15
+ },
+ "reserve_decay": "linear",
+ "floor_min": 1,
+ "weights": {
+  "week_left": 1.0,
+  "five_hour_left": 0.2,
+  "resets_within_24h": 25,
+  "strength": 12,
+  "track_record": 20,
+  "cost_5h": 0.8,
+  "pacing": 40,
+  "pacing_5h": 30,
+  "need_per_day": 1.5
+ },
+ "models": {
+  "claude": {
+   "default": "sonnet",
+   "review": "sonnet",
+   "write": "sonnet",
+   "chore": "haiku"
+  },
+  "gemini": {
+   "default": "gemini-4-carbon-high",
+   "chore": "gemini-4-carbon-medium",
+   "low_quota": "gemini-4-carbon-medium"
+  },
+  "agclaude": {
+   "default": "claude-sonnet-5-5-high",
+   "chore": "claude-sonnet-5-5-medium",
+   "low_quota": "claude-sonnet-5-5-medium"
+  },
+  "codex": {},
+  "grok": {}
+ },
+ "low_quota_five_hour_left": 40,
+ "max_parallel": {
+  "claude": 4,
+  "gemini": 3,
+  "local": 1,
+  "agclaude": 1,
+  "codex": 3,
+  "grok": 1
+ },
+ "antigravity_envs": [],
+ "model_tiers": {
+  "claude": [
+   "fable",
+   "opus",
+   "sonnet",
+   "haiku"
+  ],
+  "agclaude": [
+   "claude-opus-5-5-high",
+   "claude-sonnet-5-5-high",
+   "claude-sonnet-5-5-medium"
+  ],
+  "gemini": [
+   "gemini-4-carbon-high",
+   "gemini-4-carbon-medium",
+   "gemini-4-carbon-low"
+  ]
+ },
+ "difficulty": {
+  "write": "hard",
+  "review": "hard",
+  "research": "hard",
+  "chat": "hard",
+  "chore": "easy"
+ },
+ "model_choice": {
+  "explore_rate": 0.1,
+  "five_hour_margin": 10,
+  "resets_soon_hours": 1,
+  "resets_soon_left": 50,
+  "tune_cheaper_min_reviews": 5,
+  "tune_compare_min_reviews": 3,
+  "tune_compare_min_runs": 3,
+  "tune_cheaper_within": 0.05,
+  "tune_weak_min_runs": 6,
+  "tune_weak_below": 0.7,
+  "tune_decay_days": 14
+ },
+ "model_roster": {
+  "enabled": true,
+  "agents": [
+   "claude",
+   "agclaude",
+   "gemini",
+   "codex",
+   "grok"
+  ],
+  "levels": [
+   "waste",
+   "use"
+  ],
+  "max_candidates_per_week": 3,
+  "max_calls_per_candidate": 12,
+  "exam_timeout": 600,
+  "score_margin": 0,
+  "shadow_jobs": 3,
+  "shadow_min_win_share": 0.5,
+  "max_active": 4,
+  "retest_days": 30,
+  "retire_after_failures": 2,
+  "missing_checks": 2,
+  "pinned": {
+   "claude": [],
+   "agclaude": [],
+   "gemini": []
+  },
+  "vetoed": {
+   "claude": [],
+   "agclaude": [],
+   "gemini": []
+  }
+ },
+ "jev": {
+  "enabled": false,
+  "unfinished_threshold": 0.9,
+  "job_success_threshold": 0.9,
+  "forbidden_allow_threshold": 0.95,
+  "judged_weight": 0.5,
+  "max_chars": 6000,
+  "timeout": 8,
+  "review_sample": 30
+ }
+}

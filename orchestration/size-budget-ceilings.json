@@ -1,0 +1,27 @@
+{
+ "_note": "Files over max_lines (projects.json size_budget). A ceiling only goes down: 'python3 orchestration/size_budget.py ratchet'. Raising one needs an explicit edit with a one-line reason. 2026-12-10 lines: server.py 3864, quest_runner.py 2862, index.src.html 1949, heal.py 1811, test_quest_runner.py 1729, quest.html 1647; in-flight headroom = largest branch growth of the listed cards, or +150 when a card has no branch yet; only queued or running cards (todo/review), not paused ones.",
+ "hub-web/index.src.html": {
+  "lines": 1949,
+  "reason": "ratchet: lowered to the current size"
+ },
+ "hub-web/quest.html": {
+  "lines": 1865,
+  "reason": "ratchet: lowered to the current size"
+ },
+ "hub-web/server.py": {
+  "lines": 4014,
+  "reason": "in-flight cards 1421347b6b511acd fd3fe2b2ea3164a7 98438da97c700e53 aef7921c130a956a 7841481735d37d29 f880925ab2d836b2 f21c3f6eb23ebfb3 39bf907097e5e1e6 60f501a7ef176d05 bd033f667e6b0cde 35fafa00 1d9eebe57acf939f"
+ },
+ "orchestration/heal.py": {
+  "lines": 1811,
+  "reason": "over max_lines when the budget started (2026-12-10)"
+ },
+ "orchestration/quest_runner.py": {
+  "lines": 2173,
+  "reason": "split 8/8 (d81d051f): deploy moved to orchestration/steps/deploy.py; final size for this chain. Getting under 1,500 needs a follow-up chain for plan/children/final (~325 lines) and rescue helpers (~315 lines)"
+ },
+ "tests/test_quest_runner.py": {
+  "lines": 1731,
+  "reason": "ratchet: lowered to the current size"
+ }
+}

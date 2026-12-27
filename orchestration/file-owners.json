@@ -1,0 +1,202 @@
+{
+ "_note": "每個 git 追蹤的檔案恰好屬於一個類別:core(公開引擎)、plugin:<名>(官方外掛)、docs-public(公開文件)、private(留在主機)。比對規則:* 不跨 /、** 跨 /、[!x] 為字元集;同一檔命中兩個不同類別、或沒命中 = tests/test_file_owners.py 失敗。依據 design/proposals/odyssey/drafts/open-source/context.md;判斷不定的暫列 private,清單在同資料夾 file-owners-undecided.md。白名單(engine-files.json files)的檔不可為 private。",
+ "groups": [
+  {
+   "class": "core",
+   "reason": "引擎:engine-files.json 白名單(唯讀引擎匯出的檔案,一定是核心)",
+   "patterns": [
+   "orchestration/brief.py", "orchestration/capabilities.json", "orchestration/capacity.py", "orchestration/checks.py", "orchestration/conductor_ledgers.py",
+   "orchestration/config_store.py", "orchestration/context_budget.py", "orchestration/cpu_queue.py", "orchestration/decide.py", "orchestration/deploy_guard.py", "orchestration/environments.json",
+   "orchestration/environments.py", "orchestration/estimate.py", "orchestration/forge/__init__.py", "orchestration/frontend_quality.py", "orchestration/frontend_rules.py", "orchestration/goals.py",
+   "orchestration/heal.py", "orchestration/jsonio.py", "orchestration/model-catalogue.json", "orchestration/model-matrix.json", "orchestration/model_catalogue.py",
+   "orchestration/model_matrix.py", "orchestration/model_roster.py", "orchestration/nightly.py", "orchestration/node.py", "orchestration/observability.json",
+   "orchestration/observability.py", "orchestration/paths.py", "orchestration/plans.json", "orchestration/plans.py", "orchestration/plugins.py", "orchestration/policy.json",
+   "orchestration/post_merge.py", "orchestration/prices.json", "orchestration/projects.json", "orchestration/projects.py", "orchestration/quest_board.py",
+   "orchestration/quest_detail.py", "orchestration/quest_events.py", "orchestration/measure/*.py", "orchestration/quest_k.py", "orchestration/quest_ledger.py", "orchestration/quest_requests.py",
+   "orchestration/quest_runner.py", "orchestration/quest_survival.py", "orchestration/quota_watch.py", "orchestration/recheck.py", "orchestration/requests.py",
+   "orchestration/rules/*", "orchestration/sim/*", "orchestration/steps/*.py", "orchestration/resets.py", "orchestration/scheduler.json", "orchestration/scheduler.py", "orchestration/schema_check.py",
+   "orchestration/schemas/*", "orchestration/secretscan.py", "orchestration/site_restart.py", "orchestration/specs/quest-board.schema.json", "orchestration/test_duration.py", "orchestration/test_loops.py", "orchestration/test_rules.py", "orchestration/test_select.py", "orchestration/tune.py", "orchestration/wt_git.py",
+   "orchestration/xagent.py", "skills/claude-usage/claude_usage.py", "skills/dispatch/*.py", "skills/dispatch/dispatch", "skills/dispatch/providers.json",
+   "skills/jev/gate.py"
+  ]
+  },
+  {
+   "class": "core",
+   "reason": "引擎:不在白名單但屬於公開引擎的一層(排程救援、難度規則、價格刷新、額度提示掛點、外掛宣告的測試、檔案擁有類別表)",
+   "patterns": [
+   "orchestration/rules/editions/*.json", "orchestration/file-owners.json", "orchestration/size-budget-ceilings.json", "bin/avalon", "install.sh", "orchestration/avalon_update.py", "tests/test_avalon_update.py", "orchestration/doctor.py", "tests/test_doctor.py", "orchestration/setup_cli.py", "tests/test_setup_cli.py", "orchestration/avalon_mcp.py", "tests/test_client_mcp.py", "orchestration/demo.py", "tests/test_demo_mode.py", "tests/test_record_demo.py", "orchestration/rescue.py", "orchestration/quest_rules.py", "orchestration/prices_refresh.py", "orchestration/hooks/agent-quota.py",
+   "orchestration/tests/*.py", "skills/dispatch/README.md", "skills/dispatch/vendors.md", "skills/claude-usage/README.md", "skills/claude-usage/claude-usage.sh"
+  ]
+  },
+  {
+   "class": "core",
+   "reason": "引擎的測試與測試資料(測的是核心模組)",
+   "patterns": [
+   "tests/README.md", "tests/_util.py", "tests/_api.py", "tests/_node.py", "tests/run.sh", "tests/golden/*", "tests/fixtures/characterization/*", "tests/test_board_schema.py",
+   "tests/test_brief.py", "tests/test_builder_hint.py", "tests/test_capacity.py", "tests/test_catalogue_standalone.py", "tests/test_characterization.py",
+   "tests/test_checks.py", "tests/test_claude_sandbox.py", "tests/test_claude_usage.py", "tests/test_config_store.py", "tests/test_cpu_queue.py", "tests/test_cpu_slot.py",
+   "tests/test_crew_override.py", "tests/test_day_rounds.py", "tests/test_decide.py", "tests/test_deploy_guard_hooks.py", "tests/test_dispatch_cli.py",
+   "tests/test_dispatch_usage.py", "tests/test_early_reset.py", "tests/test_env_hub.py", "tests/test_estimate.py", "tests/test_estimate_units.py", "tests/test_fable_window.py",
+   "tests/test_frontend_rules.py",
+   "tests/test_git_identity.py", "tests/test_goals.py", "tests/test_git_integration.py", "tests/test_heal.py", "tests/test_live_parity.py", "tests/test_model_catalogue.py",
+   "tests/test_model_matrix.py", "tests/test_model_matrix_wiring.py", "tests/test_model_roster.py", "tests/test_model_window_gate.py", "tests/test_mothership_board.py",
+   "tests/test_nightly.py", "tests/test_node.py", "tests/test_observability.py", "tests/test_overlap.py", "tests/test_owner_wait.py",
+   "tests/test_page_delete_rule.py", "tests/test_pages_js.py", "tests/test_park_reason_cause.py", "tests/test_paths.py",
+   "tests/test_paused_flag.py", "tests/test_pick_pure.py", "tests/test_plans.py", "tests/test_plugins.py", "tests/test_post_merge.py",
+   "tests/test_premerge_refresh.py", "tests/test_prices_refresh.py", "tests/test_projects.py", "tests/test_quest_board.py", "tests/test_quest_detail.py",
+   "tests/test_quest_events.py", "tests/test_quest_gate.py", "tests/test_quest_k.py", "tests/test_quest_ledger.py", "tests/test_quest_requests.py", "tests/test_quest_rules.py",
+   "tests/test_quest_runner.py", "tests/test_quest_stages.py", "tests/test_quest_survival.py", "tests/test_quota_not_failure.py", "tests/test_quota_watch.py",
+   "tests/test_readiness.py", "tests/test_recheck.py", "tests/test_requests.py", "tests/test_rescue.py", "tests/test_rescue_landed.py", "tests/test_rename_paths.py", "tests/test_backlog_wipe.py", "tests/test_reserve_hold.py",
+   "tests/test_rev_fallback_matrix.py", "tests/test_rev_fallback_repair_round.py", "tests/test_rev_gate_not_ready.py",
+   "tests/test_review_followups2.py", "tests/test_review_no_verdict.py", "tests/test_review_quota_repick.py", "tests/test_reviewer_chain.py",
+   "tests/test_rule_engine.py", "tests/test_rule_engine_api.py", "tests/test_rule_engine_dualrun.py", "tests/test_rule_layers.py", "tests/test_rule_sim.py",
+   "tests/test_rule_sim_deck.py", "tests/test_sandboxes.py", "tests/test_scheduler.py", "tests/test_scheduler_overlap_projects.py",
+   "tests/test_secretscan.py", "tests/test_settings_migration.py", "tests/test_settings_schema.py", "tests/test_single_vendor_e2e.py", "tests/test_slot_dispatch_title.py",
+   "tests/test_site_restart.py", "tests/test_slots_shadow.py", "tests/test_suite_dedupe.py", "tests/test_test_duration.py", "tests/test_test_guard.py", "tests/test_test_loops.py", "tests/test_test_isolation.py",
+   "tests/test_tune.py", "tests/test_util_env.py", "tests/test_vendors.py", "tests/test_verify_not_blamed.py", "tests/test_work_health.py", "tests/test_wt_commit_message.py"
+  ]
+  },
+  {
+   "class": "plugin:web-ui",
+   "reason": "管理網頁是外掛(context.md:web UI is a plugin)",
+   "patterns": [
+   "hub-web/*.py", "hub-web/quest.html", "hub-web/talk.html", "hub-web/talk.src.html", "hub-web/*.js", "hub-web/*.sh",
+   "hub-web/*.png", "hub-web/*.svg", "hub-web/icons.json", "hub-web/manifest.webmanifest", "hub-web/fonts/*", "hub-web/quality/[!LR]*", "hub-web/avalon/[!tv]*.py",
+   "hub-web/avalon/test_[!v]*.py", "tests/test_api_tokens.py", "tests/test_api_v1_quests.py", "tests/test_avalon_modules.py", "tests/test_backlog_blocked.py", "tests/test_client_disconnect.py",
+   "tests/test_deploy_gate.py", "tests/test_design_preview.py", "tests/test_devices.py", "tests/test_frontend_shots.py",
+   "tests/test_grafana_proxy.py", "tests/test_local_token.py",
+   "tests/test_metrics_promtool.py", "tests/test_paths_web.py", "tests/test_perf.py", "tests/test_quest_board_layout.py", "tests/test_quest_mothership.py",
+   "tests/test_quest_round3.py", "tests/test_quest_rules_engine_page.py", "tests/test_rehearse.py", "tests/test_rules_matrix_api.py",
+   "tests/test_site_ledger_usage.py", "tests/test_site_preload.py", "tests/test_stale_quota_display.py",
+   "tests/test_state_cache.py", "tests/test_talk_auto_archive.py", "tests/test_tasks_retired.py"
+  ]
+  },
+  {
+   "class": "private",
+   "reason": "首頁 The Map 寫死這台的帳號、主機與專案節點;它的字串表同類(context.md:現在這張留私人、不進公開 repo;開源版改從設定資料畫)",
+   "patterns": [
+   "hub-web/index.src.html", "hub-web/index.html", "hub-web/i18n/index/**"
+  ]
+  },
+  {
+   "class": "plugin:signin-guided",
+   "reason": "官方外掛:引導式 AI 帳號登入(開源版預設;不碰憑證,只開各家官方登入流程;context.md 登入一節)",
+   "patterns": [
+   "plugins/signin-guided/**", "tests/test_signin_plugin.py"
+  ]
+  },
+  {
+   "class": "private",
+   "reason": "private plugin: automatic sign-in, not exported",
+   "patterns": [
+   "plugins/signin-auto/**"
+  ]
+  },
+  {
+   "class": "plugin:drive",
+   "reason": "雲端硬碟信箱是選用外掛(context.md 選用外掛一節);每週模型研究另列私人",
+   "patterns": [
+   "plugins/drive/plugin.json", "orchestration/drive.py", "orchestration/drive.json", "orchestration/drive_context.py", "orchestration/drive_jobs.py"
+  ]
+  },
+  {
+   "class": "private",
+   "reason": "the instance that develops Avalon: its notes, work list, reports and entry files, not exported (docs/ outside docs/reports is public by the default entry below)",
+   "patterns": [
+   "memory/**", "HANDOFF.md", "RESTORE.md", "README.md", "AGENTS.md", "AGENTS-BASE.md", "CLAUDE.md", "GEMINI.md", "archive/**", "backlog/**", "state/**", "policies/**",
+   "reference/**", "host/**", "docs/reports/**", "docs/drive-research.md", "docs/clock-shift.md", "docs/public-export.md", "docs/screenshots/**", "hub-web/pages/*/screenshots/**", "hub-web/quality/*/**", "hub-web/quality/LIFECYCLE.md", "hub-web/quality/README.md", "skills/avalon-ops/**", "portfolio/**", "design/proposals/**", ".claude/**", ".grok/**", ".patch_tmp.py"
+  ]
+  },
+  {
+   "class": "private",
+   "reason": "私人:主機維運腳本與這台的內部規劃(備份、快照、整理、權限、重開機、額度決策紀錄、分區、重整計畫、規格草稿、secretscan 例外清單、這台的路徑與名稱 paths_host.py:唯讀引擎照帶,公開匯出不帶)",
+   "patterns": [
+   "orchestration/backup.sh", "orchestration/snapshot.sh", "orchestration/history-archive.sh", "orchestration/weekly-tidy.sh", "orchestration/fixperms.py",
+   "orchestration/reboot.py", "orchestration/QUOTA-DECISIONS.md", "orchestration/REGIONS.md", "orchestration/REFACTOR.md", "orchestration/specs/**.md", "orchestration/secretscan-allow.txt", "orchestration/public-files.txt", "orchestration/paths_host.py", "orchestration/drive_host.json", "orchestration/schedules_host.json",
+   "orchestration/drive_model_weekly.py", "hub-web/PLAN.md", "hub-web/REFACTOR.md", "hub-web/reviews/**", "hub-web/tests/**"
+  ]
+  },
+  {
+   "class": "private",
+   "reason": "tools of one host and their tests, not part of Avalon, not exported",
+   "patterns": [
+   "skills/vault/**", "skills/agent-logins/**", "skills/jev/README.md", "skills/jev/jev", "skills/jev/review.py", "skills/jev/bench/**", "skills/inbox/**", "skills/hardening/**",
+   "skills/sandbox/**", "skills/screen/**", "skills/browser/**", "skills/oci-snatch/**", "skills/README.md", "tests/oci_snatch.test.mjs", "tests/test_drive_model_weekly.py",
+   "tests/test_inbox.py", "tests/test_jev_gate.py", "tests/test_load_guard.py", "tests/test_notify.py", "tests/test_oci_snatch.py", "tests/test_quota_decisions.py",
+   "tests/test_reboot.py", "tests/test_task_grading.py", "tests/test_touches_forbidden_jev.py", "tests/test_vault.py", "tests/test_vault_drop.py"
+  ]
+  },
+  {
+   "class": "private",
+   "reason": "not decided yet, private until then",
+   "patterns": [
+   "design/*.md", "design/INDEX.json", "design/tokens.json", "design/assets/**", "design/components/**", "design/home-sky/**", "orchestration/README.md", "orchestration/CONDUCTOR.md",
+   "orchestration/improve.py", "orchestration/garden.py", "orchestration/engine_release.py", "orchestration/engine-files.json", "orchestration/direct_guard.py",
+   "orchestration/hooks/commit-msg", "orchestration/local_triage.py", "orchestration/brief_backfill.py", "skills/local-llm/**", "skills/aistudio/**", "skills/notify/**",
+   "skills/frontend-design/**", "hub-web/avalon/vault_glue.py", "hub-web/avalon/test_vault_glue.py", "hub-web/vault.html", "hub-web/i18n/vault/**", "tests/test_i18n_vault.py", "hub-web/screen.html", ".github/**",
+   ".gitignore", "tests/test_aistudio.py", "tests/test_brief_backfill.py", "tests/test_history_archive.py", "tests/test_code_health.py", "tests/test_direct_guard.py", "tests/test_engine_release.py",
+   "tests/test_engine_whitelist.py", "tests/test_improve.py", "tests/test_local_triage_log.py", "tests/test_stale_assumptions.py"
+  ]
+  },
+ {
+   "class": "private",
+   "reason": "tests that need this repository or a recorded state, and those records: they run here and are not exported. Other files in tests/fixtures are public by the default entry below",
+   "patterns": [
+   "tests/fixtures/rule-sim-deck-2026-12-09.json", "tests/test_rule_sim_sensitivity.py", "tests/test_rule_sim_compare.py",
+   "tests/fixtures/frontend/**", "tests/test_frontend_quality.py", "tests/test_text_contrast.py", "tests/test_text_size.py", "tests/test_i18n_board.py", "tests/test_i18n_home.py", "tests/test_i18n_talk.py",
+   "tests/test_env_icons.py", "tests/test_xagent.py", "tests/test_conductor.py", "tests/test_forbidden_net.py", "tests/test_paths_b.py", "tests/test_public_edition.py", "tests/test_ci_full_tree.py",
+   "tests/test_test_runner_choice.py"
+  ]
+  },
+ {
+   "class": "private",
+   "reason": "tests of private files, or of this host's own values: they run here and cannot pass in an exported copy (docs/public-export.md)",
+   "patterns": [
+   "tests/test_context_budget.py", "tests/test_free_pools.py", "tests/test_home_sky.py", "tests/test_home_sky_stable.py", "tests/test_home_tower.py",
+   "tests/test_map_lamps.py", "tests/test_night_turns.py", "tests/test_reserve_decay.py", "tests/test_rev_reboot_blocks.py", "tests/test_review_followups.py",
+   "tests/test_roster_text.py", "tests/test_server_helpers.py", "tests/test_snapshot_units.py", "tests/test_stale_quota_ui.py", "tests/test_working_now.py",
+   "tests/test_dispatch_paths.py", "tests/test_drive.py", "tests/test_drive_code.py", "tests/test_drive_context.py", "tests/test_drive_jobs.py",
+   "tests/test_file_owners.py", "tests/test_hardcode_guard.py", "tests/test_i18n.py", "tests/test_observability_install.py", "tests/test_paths_a.py",
+   "tests/test_paths_skills.py", "tests/test_public_export.py", "tests/test_public_suite.py", "tests/test_server_pages.py", "tests/test_spend_origin_timers.py",
+   "tests/test_signin_auto.py", "tests/test_goals_page.py", "tests/test_host_git.py", "tests/test_test_runners.py"
+  ]
+  },
+ {
+   "class": "core",
+   "default": true,
+   "reason": "預設(新檔):測試、測試資料、orchestration 的 py 與 schemas 屬於引擎;有明確條目的檔以明確條目為準",
+   "patterns": [
+   "tests/test_*.py", "tests/golden/*", "tests/fixtures/**", "orchestration/*.py", "orchestration/**/*.py", "orchestration/schemas/*"
+  ]
+  },
+  {
+   "class": "plugin:web-ui",
+   "default": true,
+   "reason": "預設(新檔):hub-web 底下的新檔屬管理網頁外掛",
+   "patterns": [
+   "hub-web/**"
+  ]
+  },
+  {
+   "class": "docs-public",
+   "reason": "公開文件:一行安裝腳本的說明(工作 Mac 階段,context.md)",
+   "patterns": ["docs/install.md", "docs/update.md", "docs/doctor.md", "docs/setup.md"]
+  },
+  {
+   "class": "docs-public",
+   "default": true,
+   "reason": "預設(新檔):docs 底下的新檔是公開文件",
+   "patterns": [
+   "docs/**"
+  ]
+  },
+  {
+   "class": "private",
+   "default": true,
+   "reason": "預設(新檔):design、portfolio、memory 底下的新檔留私人",
+   "patterns": [
+   "design/**", "portfolio/**", "memory/**"
+  ]
+  }
+ ]
+}

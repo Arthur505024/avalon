@@ -1,0 +1,32 @@
+# The public repository's own check. The suite was tried on an exported copy without network and without the tools of the maintainer's host.
+name: CI
+on:
+  push: {branches: [main]}
+  pull_request:            # never pull_request_target: a fork's code must not see secrets or a write token
+permissions:
+  contents: read
+concurrency: {group: "ci-${{ github.ref }}", cancel-in-progress: true}
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - name: Python files parse
+        run: |
+          git ls-files -z '*.py' skills/dispatch/dispatch |
+            xargs -0 python3 -c 'import ast,sys; [ast.parse(open(f, encoding="utf-8").read(), f) for f in sys.argv[1:]]'
+      - name: Shell files parse
+        run: |
+          sh -n install.sh && sh -n bin/avalon
+          git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+      - name: No secrets
+        run: git ls-files -z | xargs -0 -r python3 orchestration/secretscan.py --file
+      - name: Installer dry run changes nothing
+        run: sh install.sh --dry-run
+      - name: Demo mode
+        run: cd tests && HOME="$(mktemp -d)" python3 -W ignore -m unittest test_demo_mode
+      - name: Unit tests
+        env: {AVALON_TEST_TIMEOUT_S: 1200}
+        run: tests/run.sh

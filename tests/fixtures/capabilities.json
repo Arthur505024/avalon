@@ -1,0 +1,107 @@
+{
+ "_note": "能力卡:一家一張。strengths 是 0–2 的主觀評分(2 = 這類任務的首選),有了帳本的實測數據後以實測為準。",
+ "claude": {
+  "label": "Claude (Claude Code)",
+  "vendor": "Anthropic",
+  "can": {
+   "read_files": true,
+   "edit_files": true,
+   "images": true,
+   "continue": true
+  },
+  "strengths": {
+   "review": 2,
+   "write": 2,
+   "research": 1,
+   "chore": 1,
+   "chat": 2
+  },
+  "notes": "Can start itself for a build with a written specification: dispatch needs --allow-self for that. Has a phone app."
+ },
+ "gemini": {
+  "label": "Gemini (Antigravity CLI)",
+  "vendor": "Google",
+  "can": {
+   "read_files": true,
+   "edit_files": true,
+   "images": true,
+   "continue": true
+  },
+  "strengths": {
+   "review": 2,
+   "write": 0,
+   "research": 2,
+   "chore": 2,
+   "chat": 1
+  },
+  "notes": "Runs commands without asking first. Also gives access to Claude models through a separate quota (agclaude)."
+ },
+ "codex": {
+  "label": "Codex (OpenAI)",
+  "vendor": "OpenAI",
+  "can": {
+   "read_files": true,
+   "edit_files": true,
+   "images": true,
+   "continue": true
+  },
+  "strengths": {
+   "review": 2,
+   "write": 2,
+   "research": 1,
+   "chore": 1,
+   "chat": 1
+  },
+  "notes": "Reads its quota from the codex app-server. Read mode uses codex's own read-only sandbox."
+ },
+ "grok": {
+  "label": "Grok (xAI Grok Build)",
+  "vendor": "xAI",
+  "can": {
+   "read_files": true,
+   "edit_files": true,
+   "images": false,
+   "continue": true
+  },
+  "strengths": {
+   "review": 1,
+   "write": 1,
+   "research": 2,
+   "chore": 1,
+   "chat": 1
+  },
+  "notes": "The Landlock sandbox limits writes in read and work mode; headless mode needs --always-approve. Must not run in a writable temporary folder such as /tmp. The quota comes from grok agent stdio (_x.ai/billing)."
+ },
+ "local": {
+  "label": "Local LLM (qwen3.5 4B)",
+  "vendor": "本機",
+  "can": {
+   "read_files": false,
+   "edit_files": false,
+   "images": false,
+   "continue": false
+  },
+  "strengths": {
+   "chore": 0
+  },
+  "notes": "No quota, but slow and not reliable in judgement: only for unimportant sorting and drafts, never picked by itself."
+ },
+ "agclaude": {
+  "label": "Claude via Antigravity",
+  "vendor": "Anthropic (through Google Antigravity)",
+  "can": {
+   "read_files": true,
+   "edit_files": true,
+   "images": true,
+   "continue": true
+  },
+  "strengths": {
+   "review": 2,
+   "write": 2,
+   "research": 1,
+   "chore": 1,
+   "chat": 1
+  },
+  "notes": "The Claude quota inside Antigravity, separate from Claude Code's own. Runs commands without asking first."
+ }
+}

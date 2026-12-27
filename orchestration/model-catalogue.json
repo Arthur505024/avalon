@@ -1,0 +1,12 @@
+{
+ "_note": "model_catalogue.py 的設定(隨專案出貨,不是資料)。vendors:我們的 agent 名字 → models.dev 的 provider。alias_prefix:名單裡沒有版本號的別名(例如 opus)加上這個前綴就是 models.dev 的 family,對到該 family 最新的一代。ids:名單名字 → models.dev id 的手動對照(先於自動規則)。provider 為 null 的(本機模型)不對 models.dev,型號從 model_from 指的檔案讀。加一家只要加一段。",
+ "source": "https://models.dev/api.json",
+ "vendors": {
+  "claude": {"provider": "anthropic", "alias_prefix": "claude-", "ids": {}},
+  "agclaude": {"provider": "anthropic", "alias_prefix": "claude-", "ids": {}},
+  "codex": {"provider": "openai", "ids": {}},
+  "gemini": {"provider": "google", "ids": {}},
+  "grok": {"provider": "xai", "ids": {}},
+  "local": {"provider": null, "model_from": {"file": "../skills/dispatch/providers.json", "key": "local"}}
+ }
+}

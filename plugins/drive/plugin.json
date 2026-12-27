@@ -1,0 +1,9 @@
+{
+  "name": "drive",
+  "version": "1",
+  "place_after": "avalon-perms.timer",
+  "schedules": [
+    ["timer", "avalon-drive.timer", "hub", "Drive sync", "Hourly: pushes the context pack to the Google Drive avalon folder, collects replies, and opens the weekly model job on Mondays; silent until rclone is set up"]
+  ],
+  "signins": []
+}

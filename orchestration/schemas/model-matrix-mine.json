@@ -1,0 +1,5 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/model-matrix-mine.json", "version": 1, "x-doc": "docs/settings/model-matrix.md#mine",
+ "title": "settings/model-matrix.mine.json (your squares); the shipped orchestration/model-matrix.json has the same shape",
+ "type": "object", "required": ["grades"], "patternProperties": {"^_": {}}, "additionalProperties": false,
+ "properties": {"grades": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/cell"}}}},
+ "$defs": {"cell": {"type": ["object", "null"], "additionalProperties": false, "properties": {"role": {"enum": ["strongest", "strong", "mid", "fast"]}, "model": {"type": "string", "minLength": 1}, "effort": {"type": ["string", "null"]}}}}}

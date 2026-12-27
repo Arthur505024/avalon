@@ -1,0 +1,9 @@
+{"_doc": "預設規則(出貨層)。id 目前是佔位,2c/2d 接上真的規則;格式見 rules/layers.py。",
+ "rules": [
+  {"id": "wip_limit", "params": {}},
+  {"id": "dependencies", "params": {}},
+  {"id": "overlap", "params": {}},
+  {"id": "quota_gate", "params": {}},
+  {"id": "retry_ladder", "params": {}},
+  {"id": "review_pick", "params": {"raise_levels": 0}}
+ ]}

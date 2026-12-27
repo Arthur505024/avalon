@@ -1,0 +1,11 @@
+{"tasks": [
+ {"id": "char-a", "title": "simple card starts first", "status": "todo", "priority": "P1", "grade": "simple", "source": "arthur", "added": 1796864400},
+ {"id": "char-b", "title": "second simple card", "status": "todo", "priority": "P1", "grade": "simple", "source": "arthur", "added": 1796868000},
+ {"id": "char-g", "title": "parked then rechecked back to queue", "status": "todo", "priority": "P1", "grade": "simple", "source": "arthur", "added": 1796869800},
+ {"id": "char-c", "title": "waits while slots are full", "status": "todo", "priority": "P1", "grade": "simple", "source": "arthur", "added": 1796871600},
+ {"id": "char-d", "title": "contract codex below its floor falls back to claude", "status": "todo", "priority": "P1", "grade": "simple", "source": "arthur", "added": 1796875200,
+  "contract_crew": ["codex", "gpt-5"]},
+ {"id": "char-h", "title": "heavy build: every ladder vendor below its floor", "status": "todo", "priority": "P1", "grade": "heavy", "source": "arthur", "added": 1796874300},
+ {"id": "char-e", "title": "waits for char-b to merge", "status": "todo", "priority": "P1", "grade": "simple", "source": "arthur", "added": 1796873400, "after": ["char-b"]},
+ {"id": "char-f", "title": "stale P3 idea expires", "status": "todo", "priority": "P3", "grade": "simple", "source": "improve", "added": 1796018400}
+]}

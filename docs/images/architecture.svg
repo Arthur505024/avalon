@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 668" width="900" height="668" role="img" aria-labelledby="ti de">
+<title id="ti">How Avalon is put together</title>
+<desc id="de">Cards come in through the avalon command or the API, pass admission and are stored in a file. A scheduler without a model starts them. A runner takes each card through build, scope, test, review, merge and a second test. Only build and review call an AI tool, through one dispatch program. The merge is undone when the second test fails.</desc>
+<style>text{font-family:-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px;fill:#24292f}.h{font-weight:600;font-size:14px}.m,.s{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;fill:#57606a}.s{font-size:10.6px}
+.n{font-size:12.5px;fill:#57606a}.w{font-weight:600;fill:#9a3412}.tag{font-size:11px;font-weight:700;fill:#7c4a03}.page{fill:#fff}.b{fill:#fff;stroke:#8c959f}.g{fill:#f6f8fa;stroke:#d0d7de}.d{fill:#fff;stroke:#8c959f;stroke-dasharray:4 3}.ai{fill:#fff3d6;stroke:#bf8700}
+.l{fill:none;stroke:#57606a;stroke-width:1.4}.ah{fill:#57606a}
+@media(prefers-color-scheme:dark){text{fill:#e6edf3}.m,.s,.n{fill:#a5afb9}.w{fill:#ffa657}.tag{fill:#f2cc60}.page{fill:#0d1117}.b,.d{fill:#0d1117;stroke:#6e7681}.g{fill:#161b22;stroke:#30363d}.ai{fill:#3b2e0f;stroke:#bb8009}.l{stroke:#a5afb9}.ah{fill:#a5afb9}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L8 4 L0 8 z" class="ah"/></marker></defs>
+<rect width="900" height="668" class="page"/>
+<rect x="20" y="20" width="270" height="58" rx="6" class="b"/>
+<text x="34" y="44" class="h" text-anchor="start">avalon command</text>
+<text x="34" y="64" class="m" text-anchor="start">orchestration/avalon_cli.py</text>
+<rect x="310" y="20" width="270" height="58" rx="6" class="b"/>
+<text x="324" y="44" class="h" text-anchor="start">HTTP API (off by default)</text>
+<text x="324" y="64" class="m" text-anchor="start">hub-web/avalon/api_v1.py</text>
+<rect x="600" y="20" width="280" height="58" rx="6" class="b"/>
+<text x="614" y="44" class="h" text-anchor="start">Site: shows the board</text>
+<text x="614" y="64" class="m" text-anchor="start">hub-web/server.py</text>
+<rect x="20" y="112" width="560" height="50" rx="6" class="b"/>
+<text x="34" y="133" class="h" text-anchor="start">Admission: is the contract complete?</text>
+<text x="34" y="152" class="m" text-anchor="start">requests.py</text>
+<text x="118" y="152" class="m" text-anchor="start">brief.py</text>
+<rect x="600" y="112" width="280" height="50" rx="6" class="d"/>
+<text x="614" y="133" class="h" text-anchor="start">Cards, as a plain file</text>
+<text x="614" y="152" class="m" text-anchor="start">backlog/tasks.json</text>
+<path d="M155 78 V108" class="l" marker-end="url(#a)"/>
+<path d="M445 78 V108" class="l" marker-end="url(#a)"/>
+<path d="M580 137 H596" class="l" marker-end="url(#a)"/>
+<rect x="20" y="196" width="860" height="112" rx="6" class="g"/>
+<text x="34" y="220" class="h" text-anchor="start">Scheduler: plain code, runs once a minute, asks no model</text>
+<text x="866" y="220" class="m" text-anchor="end">orchestration/scheduler.py</text>
+<path d="M740 162 V192" class="l" marker-end="url(#a)"/>
+<rect x="34" y="236" width="196" height="58" rx="6" class="b"/>
+<text x="46" y="260" class="t" text-anchor="start">Enough quota left?</text>
+<text x="46" y="280" class="m" text-anchor="start">decide.py</text>
+<rect x="246" y="236" width="196" height="58" rx="6" class="b"/>
+<text x="258" y="260" class="t" text-anchor="start">Which tool and model?</text>
+<text x="258" y="280" class="m" text-anchor="start">model_matrix.py</text>
+<rect x="458" y="236" width="196" height="58" rx="6" class="b"/>
+<text x="470" y="260" class="t" text-anchor="start">Free slot? Same files busy?</text>
+<text x="470" y="280" class="m" text-anchor="start">rules/start.py</text>
+<rect x="670" y="236" width="196" height="58" rx="6" class="b"/>
+<text x="682" y="260" class="t" text-anchor="start">Rescue a parked card?</text>
+<text x="682" y="280" class="m" text-anchor="start">rescue.py</text>
+<path d="M450 308 V338" class="l" marker-end="url(#a)"/>
+<rect x="20" y="342" width="860" height="158" rx="6" class="g"/>
+<text x="34" y="366" class="h" text-anchor="start">Runner: moves each card one step per tick</text>
+<text x="700" y="366" class="m" text-anchor="end">quest_runner.py</text>
+<text x="866" y="366" class="m" text-anchor="end">pipelines.py</text>
+<rect x="34.0" y="384" width="106" height="60" rx="6" class="ai"/>
+<text x="40.0" y="406" class="h" text-anchor="start">build</text>
+<text x="133.0" y="406" class="tag" text-anchor="end">AI</text>
+<text x="40.0" y="428" class="s" text-anchor="start">build.py</text>
+<rect x="155.5" y="384" width="106" height="60" rx="6" class="b"/>
+<text x="161.5" y="406" class="h" text-anchor="start">scope</text>
+<text x="161.5" y="428" class="s" text-anchor="start">scope.py</text>
+<path d="M140 414 H151.5" class="l" marker-end="url(#a)"/>
+<rect x="277.0" y="384" width="106" height="60" rx="6" class="b"/>
+<text x="283.0" y="406" class="h" text-anchor="start">test</text>
+<text x="283.0" y="428" class="s" text-anchor="start">test.py</text>
+<path d="M261.5 414 H273" class="l" marker-end="url(#a)"/>
+<rect x="398.5" y="384" width="106" height="60" rx="6" class="ai"/>
+<text x="404.5" y="406" class="h" text-anchor="start">review</text>
+<text x="497.5" y="406" class="tag" text-anchor="end">AI</text>
+<text x="404.5" y="428" class="s" text-anchor="start">review.py</text>
+<path d="M383 414 H394.5" class="l" marker-end="url(#a)"/>
+<rect x="520.0" y="384" width="106" height="60" rx="6" class="b"/>
+<text x="526.0" y="406" class="h" text-anchor="start">merge</text>
+<text x="526.0" y="428" class="s" text-anchor="start">merge_verify.py</text>
+<path d="M504.5 414 H516" class="l" marker-end="url(#a)"/>
+<rect x="641.5" y="384" width="106" height="60" rx="6" class="b"/>
+<text x="647.5" y="406" class="h" text-anchor="start">test again</text>
+<text x="647.5" y="428" class="s" text-anchor="start">merge_verify.py</text>
+<path d="M626 414 H637.5" class="l" marker-end="url(#a)"/>
+<rect x="763.0" y="384" width="106" height="60" rx="6" class="d"/>
+<text x="769.0" y="406" class="h" text-anchor="start">deploy</text>
+<text x="769.0" y="428" class="s" text-anchor="start">deploy.py</text>
+<path d="M747.5 414 H759" class="l" marker-end="url(#a)"/>
+<path d="M452 444 V466 H87 V449" class="l" marker-end="url(#a)"/>
+<text x="98" y="484" class="n" text-anchor="start">A failed check goes back to build: 2 rounds, then a stronger model or another tool, then parked.</text>
+<path d="M694 444 V462" class="l"/>
+<path d="M694 462 H866" class="l"/>
+<text x="866" y="484" class="n" text-anchor="end">Fails here: the merge is undone.</text>
+<path d="M70 500 V530" class="l" marker-end="url(#a)"/>
+<path d="M722 500 V530" class="l" marker-end="url(#a)"/>
+<rect x="20" y="534" width="520" height="114" rx="6" class="g"/>
+<text x="34" y="558" class="h" text-anchor="start">Dispatch: starts the vendor&#x27;s own tool</text>
+<text x="526" y="558" class="m" text-anchor="end">skills/dispatch/dispatch</text>
+<rect x="34" y="574" width="142" height="58" rx="6" class="b"/>
+<text x="46" y="597" class="t" text-anchor="start">Who asked, why?</text>
+<text x="46" y="617" class="m" text-anchor="start">spend_origin.py</text>
+<rect x="190" y="574" width="166" height="58" rx="6" class="b"/>
+<text x="201" y="597" class="t" text-anchor="start">Sandbox (builds)</text>
+<text x="201" y="617" class="m" text-anchor="start">claude_sandbox.py</text>
+<rect x="370" y="574" width="156" height="58" rx="6" class="ai"/>
+<text x="382" y="597" class="t" text-anchor="start">AI tools, signed in</text>
+<text x="382" y="617" class="s" text-anchor="start">claude codex agy grok</text>
+<path d="M176 603 H187" class="l" marker-end="url(#a)"/>
+<path d="M356 603 H367" class="l" marker-end="url(#a)"/>
+<rect x="560" y="534" width="320" height="114" rx="6" class="d"/>
+<text x="574" y="558" class="h" text-anchor="start">Your repository</text>
+<text x="574" y="582" class="t" text-anchor="start">A work copy per card, on its own branch</text>
+<text x="574" y="602" class="t" text-anchor="start">Merged into the branch checked out there</text>
+<text x="574" y="630" class="w" text-anchor="start">Your tests run as you, without a sandbox</text>
+</svg>

@@ -1,0 +1,83 @@
+{
+ "vendors": {
+  "claude": {
+   "roles": {
+    "strongest": "opus",
+    "strong": "sonnet",
+    "mid": "haiku"
+   },
+   "unranked": [],
+   "efforts": [
+    "low",
+    "high",
+    "max"
+   ],
+   "fast_mode": null,
+   "source": "list-price",
+   "as_of": 1000,
+   "models": {
+    "opus": {
+     "id": "claude-opus-5-5",
+     "family": "claude-opus",
+     "release_date": "2026-09-22",
+     "output": 25,
+     "efforts": [
+      "low",
+      "high",
+      "max"
+     ]
+    },
+    "sonnet": {
+     "id": "claude-sonnet-5-5",
+     "family": "claude-sonnet",
+     "release_date": "2026-09-28",
+     "output": 15,
+     "efforts": []
+    },
+    "haiku": {
+     "id": "claude-haiku-5-5",
+     "family": "claude-haiku",
+     "release_date": "2026-10-07",
+     "output": 5,
+     "efforts": []
+    }
+   }
+  },
+  "gemini": {
+   "roles": {
+    "strongest": "gemini-4-carbon",
+    "strong": "gemini-4-neon"
+   },
+   "unranked": [],
+   "efforts": [
+    "low",
+    "high"
+   ],
+   "fast_mode": null,
+   "source": "list-price",
+   "as_of": 1000,
+   "models": {
+    "gemini-4-carbon": {
+     "id": "gemini-4-carbon",
+     "family": "gemini",
+     "release_date": "2026-11-10",
+     "output": 20,
+     "efforts": [
+      "low",
+      "high"
+     ]
+    },
+    "gemini-4-neon": {
+     "id": "gemini-4-neon",
+     "family": "gemini",
+     "release_date": "2026-11-18",
+     "output": 10,
+     "efforts": [
+      "high"
+     ]
+    }
+   }
+  }
+ },
+ "note": null
+}

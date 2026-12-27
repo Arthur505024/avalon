@@ -1,0 +1,44 @@
+{
+  "grades": {
+    "simple": {
+      "claude": {"role": "mid", "effort": null},
+      "agclaude": null,
+      "codex": {"role": "strong", "effort": null},
+      "gemini": null,
+      "grok": null,
+      "local": null
+    },
+    "dev": {
+      "claude": {"role": "strong", "effort": null},
+      "agclaude": null,
+      "codex": {"role": "strong", "effort": null},
+      "gemini": null,
+      "grok": null,
+      "local": null
+    },
+    "heavy": {
+      "claude": {"role": "strong", "effort": null},
+      "agclaude": null,
+      "codex": null,
+      "gemini": null,
+      "grok": null,
+      "local": null
+    },
+    "long": {
+      "claude": null,
+      "agclaude": null,
+      "codex": null,
+      "gemini": null,
+      "grok": null,
+      "local": {"role": "strongest", "effort": null}
+    },
+    "design": {
+      "claude": {"role": "strongest", "effort": null},
+      "agclaude": null,
+      "codex": {"role": "strongest", "effort": null},
+      "gemini": null,
+      "grok": null,
+      "local": null
+    }
+  }
+}

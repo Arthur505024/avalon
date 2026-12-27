@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "quest-board.schema.json",
+  "title": "QUEST board snapshot (quest-board.json)",
+  "description": "Written atomically by orchestration/quest_board.py publish() after every scheduler tick; served as-is by /api/quest-board and read by hub-web/quest.html. Checked by tests/test_board_schema.py.",
+  "type": "object",
+  "required": ["updated_at", "lanes", "slots", "drain", "sky"],
+  "additionalProperties": false,
+  "properties": {
+    "updated_at": {"type": "number", "description": "Unix seconds of the scheduler tick that wrote this snapshot"},
+    "lanes": {
+      "type": "object",
+      "required": ["queued", "running", "review", "deploy", "live", "parked", "dropped"],
+      "additionalProperties": false,
+      "properties": {
+        "queued": {"type": "array", "items": {"$ref": "#/$defs/card"}, "description": "Scheduler order first, then drafts (reason says why each waits)"},
+        "running": {"type": "array", "items": {"$ref": "#/$defs/card"}},
+        "review": {"type": "array", "items": {"$ref": "#/$defs/card"}},
+        "deploy": {"type": "array", "items": {"$ref": "#/$defs/card"}},
+        "live": {"type": "array", "items": {"$ref": "#/$defs/card"}, "description": "Newest first"},
+        "parked": {"type": "array", "items": {"$ref": "#/$defs/card"}, "description": "Newest first; reason = park reason"},
+        "dropped": {"type": "array", "items": {"$ref": "#/$defs/card"}, "description": "Newest closed_at first, at most 30"}
+      }
+    },
+    "slots": {
+      "type": "object", "required": ["capacity", "used", "occupants", "model", "deploy"], "additionalProperties": false,
+      "properties": {
+        "capacity": {"type": "integer"}, "used": {"type": "integer"},
+        "model": {"$ref": "#/$defs/meter", "description": "used = cards in read / plan / build / review; limit = the WIP limit in force"},
+        "cpu": {"$ref": "#/$defs/meter", "description": "Optional, test slot (written by card c8b3659d); may carry waiting"},
+        "deploy": {"type": "object", "required": ["busy", "waiting"], "additionalProperties": false,
+                   "properties": {"busy": {"type": "boolean"}, "waiting": {"type": "integer", "description": "Cards waiting for the deploy gate"}}},
+        "occupants": {"type": "array", "items": {
+          "type": "object", "required": ["chain", "quests"], "additionalProperties": false,
+          "properties": {
+            "chain": {"type": ["string", "null"]},
+            "kind": {"enum": ["recheck", "system"], "description": "Only on slot work without a card: a cross-vendor recheck, or other system work"},
+            "card": {"type": ["string", "null"], "description": "recheck: the card it rechecks; system: the card in the job id, if any"},
+            "card_title": {"type": ["string", "null"]}, "merge": {"type": ["string", "null"]}, "vendor": {"type": ["string", "null"]},
+            "started": {"type": ["number", "null"]}, "label": {"type": "string", "description": "system: the work in words"},
+            "ref": {"type": ["string", "null"], "description": "system: what the job id names when it is not a card (a rule proposal id)"},
+            "quests": {"type": "array", "items": {"type": "object", "required": ["id", "title"], "additionalProperties": false,
+                                                  "properties": {"id": {"type": "string"}, "title": {"type": "string"}}}}}}}
+      }
+    },
+    "drain": {
+      "type": "object", "required": ["active", "unmerged", "threshold", "reason"], "additionalProperties": false,
+      "properties": {"active": {"type": "boolean"}, "unmerged": {"type": "integer"}, "threshold": {"type": "integer"},
+                     "reason": {"type": ["string", "null"]}}
+    },
+    "sky": {
+      "type": "object",
+      "description": "Home-page summary, also served by /api/quest-sky",
+      "required": ["working", "needs_owner", "repairing", "broken", "incident_id", "health"],
+      "additionalProperties": false,
+      "properties": {
+        "working": {"type": "integer"}, "needs_owner": {"type": "integer"}, "repairing": {"type": "boolean"},
+        "broken": {"type": "boolean"}, "incident_id": {"type": ["string", "null"]},
+        "health": {"type": "object", "required": ["site", "quota"], "additionalProperties": false, "properties": {"site": {"$ref": "#/$defs/health"}, "quota": {"$ref": "#/$defs/health"}}}
+      }
+    }
+  },
+  "$defs": {
+    "health": {
+      "type": "object",
+      "description": "Two-sample confirmation state; empty object until the first fresh sample",
+      "additionalProperties": false,
+      "properties": {
+        "sample": {"type": "number"}, "candidate": {"type": ["string", "null"]}, "streak": {"type": "integer"},
+        "incident": {"type": ["string", "null"]},
+        "since": {"type": ["number", "null"]}
+      }
+    },
+    "card": {
+      "type": "object",
+      "required": ["id", "title", "priority", "grade", "state", "step", "chain", "after", "excl",
+                   "needs_owner", "failed", "sealed", "stages", "run", "parent", "fleet_color"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"},
+        "priority": {"enum": ["P0", "P1", "P2", "P3"]},
+        "grade": {"type": "string"},
+        "state": {"enum": ["queued", "draft", "running", "review", "live", "closed", "awaiting_confirmation", "merged",
+                           "parked", "expired", "cancelled", "superseded", "merged_into"]},
+        "step": {"type": ["string", "null"], "description": "build/read/scope/test/review/merge/verify/deploy while working; owner = waits for the owner's merge/round/park answer"},
+        "owner_question": {"type": "object", "description": "Optional, step owner only: why the owner is asked and the blockers left",
+                           "required": ["why", "blockers", "since"], "additionalProperties": false,
+                           "properties": {"why": {"type": "string"}, "blockers": {"type": "array", "items": {"type": "string"}},
+                                          "since": {"type": ["number", "null"]}}},
+        "report": {"type": "string", "description": "Optional. A delivered report quest: path of the report in its project (reports/<id>.md)"},
+        "followup_of": {"type": "string", "description": "Optional. This is a review follow-up card of that card"},
+        "followups": {"type": "array", "description": "Optional. Follow-up cards opened from this card",
+                      "items": {"type": "object", "required": ["id", "title", "done"], "additionalProperties": false,
+                                "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "done": {"type": "boolean"}}}},
+        "chain": {"type": ["string", "null"]},
+        "after": {"type": "array", "items": {"type": "string"}},
+        "excl": {"type": "array", "items": {"type": "string"}},
+        "needs_owner": {"type": "boolean", "description": "Waiting on a decision only the owner can make"},
+        "failed": {"type": "boolean", "description": "Parked after a scheduler run (not a manual pause)"},
+        "sealed": {"type": "boolean", "description": "Contract sealed"},
+        "stages": {"type": "array", "items": {"$ref": "#/$defs/stage"}},
+        "run": {"$ref": "#/$defs/run"},
+        "parent": {"type": ["string", "null"], "description": "Mother card id when this is a child card"},
+        "fleet_color": {"$ref": "#/$defs/fleet_color", "description": "The mother card's colour, null when there is no mother"},
+        "fleet": {"$ref": "#/$defs/fleet"},
+        "reason": {"type": ["string", "null"], "description": "Optional. queued: why it waits; parked: park reason; dropped: closed_reason"},
+        "blocked_by": {"type": "object", "description": "Optional, queued lane only: why the scheduler holds it (code from docs/blocked-queue.md)",
+                       "required": ["code", "params", "since"], "additionalProperties": false,
+                       "properties": {"code": {"type": "string"}, "params": {"type": "object"}, "since": {"type": ["number", "null"]}}},
+        "reason_short": {"type": "string", "description": "Parked lane only: short English line for the card face"},
+        "holder": {"type": "object", "description": "Parked lane only: who moves it next (docs/api/quest-board.md)",
+                   "required": ["who", "reason", "used", "limit"], "additionalProperties": false,
+                   "properties": {"who": {"enum": ["owner", "auto", "avalon"]}, "reason": {"type": "string"},
+                                  "used": {"type": "integer"}, "limit": {"type": "integer"}}},
+        "closed_at": {"type": ["number", "null"], "description": "Optional, dropped lane only"},
+        "closed_into": {"type": "string", "description": "Optional, dropped lane only: the card it was folded into"},
+        "crew_override": {"type": "object", "description": "Optional. The card runs an owner-named model (contract crew_by) that differs from the rules matrix",
+                          "properties": {"crew": {"type": "array"}, "matrix": {"type": "array"}, "by": {"type": "string"}}},
+        "lights": {"type": "object", "additionalProperties": false, "required": ["state"],
+                   "description": "Stage lights from pipelines.slot_state: {slots, index, state}, or {progress, state} for a 'progress' pipeline; a mother card gets plan/children/final/done",
+                   "properties": {"slots": {"type": "array", "items": {"type": "string"}},
+                                  "index": {"type": "integer", "description": "Current slot; len(slots) when done (mother card: the done slot)"},
+                                  "progress": {"type": "number", "description": "0-1, share of steps finished"},
+                                  "state": {"enum": ["active", "done", "parked"]}}},
+        "env": {"type": "string", "description": "Optional. Only on cards that belong to an environment"},
+        "remote": {
+          "type": "object",
+          "description": "Optional, with env: hand-off state of the remote run",
+          "properties": {
+            "seq": {"type": ["integer", "null"]},
+            "lease_until": {"type": ["string", "number", "null"]},
+            "engine": {"type": ["string", "null"]},
+            "last_report_at": {"type": ["number", "null"]}
+          }
+        },
+        "brief": {
+          "type": ["object", "null"],
+          "description": "Optional. quest.html falls back to it when the detail record has no brief; quest_board.py does not write it today",
+          "properties": {
+            "what": {"type": "string"}, "why": {"type": "string"}, "scope": {"type": "string"},
+            "check": {"type": "string"}, "block": {"type": ["string", "null"]},
+            "steps": {"type": ["array", "string"]}, "see": {"type": ["array", "string"]}, "result": {"type": ["array", "string"]}
+          }
+        }
+      }
+    },
+    "fleet_color": {"enum": ["amber", "violet", "mint", "rose", null]},
+    "fleet": {
+      "type": "object",
+      "description": "Optional, mother cards only (cards with children): progress counts closed children; final = whole-change check",
+      "required": ["color", "total", "done", "final", "children"],
+      "additionalProperties": false,
+      "properties": {
+        "color": {"enum": ["amber", "violet", "mint", "rose"]},
+        "total": {"type": "integer"}, "done": {"type": "integer"},
+        "final": {"enum": ["waiting", "running", "passed", "failed"]},
+        "children": {"type": "array", "description": "Backlog children order", "items": {
+          "type": "object", "required": ["id", "title", "state", "step", "after", "wave", "fix"], "additionalProperties": false,
+          "properties": {
+            "id": {"type": "string"}, "title": {"type": "string"},
+            "state": {"type": ["string", "null"], "description": "Same as the child's board card; 'done' when closed and off the board"},
+            "step": {"type": ["string", "null"]}, "after": {"type": "array", "items": {"type": "string"}},
+            "wave": {"type": "integer", "description": "0 without predecessors in this fleet, else max predecessor wave + 1"},
+            "fix": {"type": "boolean", "description": "A fix card added after a failed final check"}}}}
+      }
+    },
+    "run": {
+      "type": "object",
+      "required": ["round", "started", "step_started", "agent", "files_changed", "lines_changed", "outside_scope",
+                   "event", "event_at", "ended"],
+      "additionalProperties": false,
+      "properties": {
+        "round": {"type": ["integer", "null"]}, "started": {"type": ["number", "null"]},
+        "step_started": {"type": ["number", "null"]}, "agent": {"type": ["string", "null"]},
+        "files_changed": {"type": ["integer", "null"]}, "lines_changed": {"type": ["integer", "null"]},
+        "outside_scope": {"type": ["boolean", "array", "integer", "null"]},
+        "event": {"type": ["string", "null"], "description": "Latest run event (launch, built, tests-ok, merged, verified, park, done, ...)"},
+        "event_at": {"type": ["number", "null"]},
+        "ended": {"type": ["number", "null"], "description": "Set when the latest event is park or done"},
+        "waiting": {"type": ["string", "null"], "description": "Optional (card c8b3659d): 'cpu' while the card waits for the test slot"},
+        "wait_since": {"type": ["number", "null"]}, "ahead": {"type": ["integer", "null"]}
+      }
+    },
+    "meter": {"type": "object", "required": ["used", "limit"], "additionalProperties": false,
+              "properties": {"used": {"type": "integer"}, "limit": {"type": "integer"}, "waiting": {"type": "integer"}}},
+    "stage": {
+      "type": "object",
+      "description": "One finished step written by quest_runner (log removed); older rows may carry extra keys",
+      "required": ["step"],
+      "properties": {
+        "step": {"type": "string"}, "round": {"type": ["integer", "null"]}, "actor": {"type": "string"},
+        "started": {"type": "number"}, "ended": {"type": "number"}, "seconds": {"type": "number"},
+        "outcome": {"type": "string"}, "summary": {"type": "string"},
+        "notes": {"type": "array"},
+        "blockers": {"type": "array", "items": {"type": "string"},
+                     "description": "Rejected reviews only: plain-language reasons taken from the summary, paths and commands removed"}
+      }
+    }
+  }
+}

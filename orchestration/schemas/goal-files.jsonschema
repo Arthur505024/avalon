@@ -1,0 +1,15 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "https://avalon.invalid/schemas/goal-files.jsonschema", "version": 1, "x-doc": "docs/settings/goals.md#files-json",
+ "title": "<PRIVATE>/goals/<id>/files.json: the goal's file list and linked folders; originals never live here",
+ "type": "object", "patternProperties": {"^_": {}}, "additionalProperties": false, "required": ["files", "links"],
+ "properties": {
+  "files": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+   "required": ["id", "name", "sha256", "size", "source", "description", "summary", "summary_hash", "added"],
+   "properties": {"id": {"type": "string"}, "name": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "size": {"type": "integer", "minimum": 0}, "source": {"type": "string"}, "description": {"type": "string"},
+    "summary": {"type": ["string", "null"]}, "summary_hash": {"type": ["string", "null"]}, "added": {"type": "string"},
+    "mtime": {"type": "integer"}, "available": {"type": "boolean"}}}},
+  "links": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+   "required": ["id", "path", "include", "exclude", "max_file_bytes", "max_files", "available"],
+   "properties": {"id": {"type": "string"}, "path": {"type": "string"}, "include": {"type": "array", "items": {"type": "string"}},
+    "exclude": {"type": "array", "items": {"type": "string"}}, "max_file_bytes": {"type": "integer", "minimum": 1},
+    "max_files": {"type": "integer", "minimum": 1}, "available": {"type": "boolean"}}}}}}

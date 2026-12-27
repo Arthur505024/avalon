@@ -1,0 +1,15 @@
+{
+  "interface_language": "en",
+  "work_language": "en",
+  "core": {
+    "repo": null,
+    "test": "tests/run.sh",
+    "test_timeout_s": "auto",
+    "test_runners": ["local"],
+    "build": "python3 hub-web/build.py",
+    "build_outputs": ["hub-web/index.html", "hub-web/talk.html", "hub-web/tasks.html"],
+    "deploy": "hub-web/deploy.sh",
+    "default_allowed": [],
+    "size_budget": {"max_lines": 1500, "ceilings_file": "orchestration/size-budget-ceilings.json"}
+  }
+}

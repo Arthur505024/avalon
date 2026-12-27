@@ -1,0 +1,9 @@
+{"_": "now = Taipei 2026-12-10 14:00; each tick moves now by step_s. scripts[id][attempt] = what the fake runner reports on each later tick. events[tick] edit the backlog before that tick (recheck puts a parked card back in the queue).",
+ "now": 1796882400, "step_s": 600, "ticks": 10, "unmerged_count": 0, "psi_cpu": 1.0, "psi_mem": 0.0,
+ "scripts": {"char-a": [["review", "close"]],
+             "char-b": [["review", "review", "review", "review", "close"]],
+             "char-g": [["review", "park"], ["review", "close"]],
+             "char-c": [["close"]],
+             "char-e": [["close"]],
+             "char-d": [["close"]]},
+ "events": {"7": [{"id": "char-g", "set": {"status": "todo"}, "unset": ["paused_reason"]}]}}
