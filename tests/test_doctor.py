@@ -3,6 +3,7 @@ import _util  # noqa: F401  replaces HOME first
 import json, os, subprocess, sys, tempfile, unittest
 from unittest.mock import patch
 
+import decide
 import doctor
 
 NOW = 1_800_000_000       # pinned clock
@@ -11,8 +12,10 @@ NOW = 1_800_000_000       # pinned clock
 def fakes(**over):
     """A safe machine; override one probe per test."""
     base = {'euid': lambda: 1000, 'admin': lambda: False, 'port': lambda: 8790, 'listen': lambda port: ['127.0.0.1'],
-            'front_login': lambda: False, 'sandbox': lambda: (True, 'bwrap works'), 'metadata': lambda: False,
-            'permission_mode': lambda: None, 'site_answer': lambda port: 401, 'ai_tools': lambda: (['claude'], '', 'x')}
+            'front_login': lambda: False, 'sandbox': lambda: (True, 'bwrap works'), 'test_sandbox': lambda: (True, 'ok', []),
+            'metadata': lambda: False,
+            'permission_mode': lambda: None, 'site_answer': lambda port: 401, 'ai_tools': lambda: (['claude'], '', 'x'),
+            'scheduler': lambda port: ('ok', 'ran', 'x')}
     base.update(over)
     return base
 
@@ -26,10 +29,15 @@ def level(name, **over):
 class Checks(unittest.TestCase):
     def test_safe_machine_all_ok(self):
         res = doctor.run_checks(fakes())
-        self.assertEqual([r['check'] for r in res], ['root', 'passwordless-root', 'site-bind', 'sandbox', 'metadata',
-                                                     'permission-mode', 'site-answers', 'ai-tools'])
+        self.assertEqual([r['check'] for r in res], ['root', 'passwordless-root', 'site-bind', 'sandbox', 'test-sandbox', 'metadata',
+                                                     'permission-mode', 'site-answers', 'ai-tools', 'scheduler'])
         self.assertEqual({r['level'] for r in res}, {'ok'})
         self.assertTrue(all(r['next'] for r in res))
+
+    def test_scheduler_gets_the_port_of_the_site(self):
+        got = []
+        doctor.main(['--port', '8791'], fakes(scheduler=lambda port: got.append(port) or ('ok', 'ran', 'x')), out=lambda text: None)
+        self.assertEqual(got, [8791])
 
     def test_root_fails(self):
         self.assertEqual(level('root', euid=lambda: 0), 'fail')
@@ -81,7 +89,7 @@ class Cli(unittest.TestCase):
     def test_text_and_exit_codes(self):
         rc, text = self.run_main([])
         self.assertEqual(rc, 0)
-        self.assertIn('doctor: 8 ok, 0 warn, 0 fail', text)
+        self.assertIn('doctor: 10 ok, 0 warn, 0 fail', text)
         rc, text = self.run_main([], admin=lambda: True)
         self.assertEqual(rc, 0)                         # warnings do not fail
         self.assertIn('next:', text)
@@ -123,6 +131,7 @@ class Probes(unittest.TestCase):
         open(plist, 'w').write('<key>HUB_WEB_PORT</key><string>8792</string>')
         env = {k: v for k, v in os.environ.items() if k != 'HUB_WEB_PORT'}
         with patch.dict(os.environ, env, clear=True):
+            self.assertIn('site-port', doctor.SITE_UNITS[0])          # an install without services comes before an old unit file
             for units, want in (((unit,), 8791), ((os.path.join(d, 'none'), plist), 8792), ((), 8790)):
                 with patch.object(doctor, 'SITE_UNITS', units):
                     self.assertEqual(doctor.probe_site_port(), want)
@@ -135,8 +144,34 @@ class Probes(unittest.TestCase):
             self.assertIn(words, str(r))
 
     def test_sandbox_needs_bwrap_not_sandbox_exec(self):
-        with patch.object(doctor.claude_sandbox, 'find_bwrap', lambda: None):     # e.g. macOS: sandbox-exec does not count
+        with patch.object(doctor.claude_sandbox, 'find_bwrap', lambda: None):
             self.assertEqual(doctor.probe_sandbox()[0], False)
+
+    def test_sandbox_on_a_mac(self):
+        with patch.object(doctor, 'MAC', True), patch.object(doctor.mac_sandbox, 'probe', lambda: (False, 'no Claude sign-in')):
+            look = lambda: {x['check']: x for x in doctor.run_checks({**fakes(), 'sandbox': doctor.probe_sandbox})}['sandbox']     # noqa: E731
+            r = look()
+            self.assertEqual(r['level'], 'fail')
+            self.assertIn('no Claude sign-in', r['detail'])
+            self.assertIn('docs/macos.md', r['next'])
+            with patch.object(doctor.mac_sandbox, 'probe', lambda: (True, 'x')):
+                r = look()
+            self.assertEqual(r['level'], 'ok')
+            for words in ('network stays open', 'keychain are closed', 'avalon doctor --sandbox'):
+                self.assertIn(words, r['next'])
+            self.assertNotIn('~/.claude', r['next'])                 # that is what Linux opens
+            with patch.object(doctor.mac_sandbox, 'look', side_effect=doctor.mac_sandbox.SandboxError('x')):
+                self.assertIsNone(doctor._in_worker_sandbox(['true'], 5))
+
+    def test_sandbox_flag_runs_the_self_check(self):
+        import mac_selfcheck
+        with patch.object(mac_selfcheck, 'main', return_value=7) as check, patch.object(doctor, 'run_checks', side_effect=AssertionError):
+            self.assertEqual(doctor.main(['--sandbox', '--files', '--yes']), 7)
+            self.assertEqual(check.call_args.args, (['--files', '--yes'],))
+            doctor.main(['--sandbox'])
+            self.assertEqual(check.call_args.args, ([],))
+        with self.assertRaises(SystemExit), patch('sys.stderr'):
+            doctor.main(['--yes'])
 
     def test_permission_mode_from_settings(self):
         d = tempfile.mkdtemp()
@@ -194,9 +229,13 @@ class Probes(unittest.TestCase):
                         json.dump({'checked_at': NOW - age, 'agents': [row]}, f)
                 return doctor.probe_ai_tools()
         self.assertEqual(look()[0], ['claude'])
+        was_full = {'windows': [dict(week, used_pct=100, resets_at=NOW - 60)], 'checked_at': NOW - 120}
+        self.assertEqual(look(quota=was_full)[0], ['claude'])      # reset since the reading: may start, as in scheduler.quota()
+        with patch.object(decide, 'verified_ok', lambda a: True):  # the roster still says not ready because of that window
+            self.assertEqual(look(ready=False, why_not='week 額度已用 100%', quota=was_full)[0], ['claude'])
         for want, kw in (('no reading', {'age': None}), ('20 minutes old', {'age': 1200}), ('none is installed', {'installed': False}),
                          ('none is installed', {'modes': ['read']}), ('not signed in', {'ready': False, 'logged_in': False}),
-                         ('used up', {'quota': {'windows': [dict(week, used_pct=100, resets_at=NOW - 60)], 'checked_at': NOW - 120}}),
+                         ('used up', {'quota': {'windows': [dict(week, used_pct=100, resets_at=NOW + 60)], 'checked_at': NOW - 120}}),
                          ('not verified', {'ready': False}), ('claude', {'quota': None})):
             can, why, step = look(**kw)
             self.assertEqual(can, [], kw)

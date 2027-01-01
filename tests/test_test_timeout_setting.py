@@ -193,6 +193,27 @@ class TestOldBranchHarness(unittest.TestCase):
         with mock.patch.object(qr, '_wt_path', return_value=self.wt(self.OLD)):
             self.assertEqual(qr._harness_cmd({'id': 'q'}, 'make test'), 'make test')
 
+    def test_a_run_sh_that_links_out_of_the_work_copy_is_not_read(self):
+        """The runner reads it outside the sandbox and would copy a hidden file into a folder that the tests can read."""
+        secret = os.path.join(self.wt(''), 'hidden')
+        with open(secret, 'w') as f:
+            f.write(self.OLD)
+        for kind in ('file', 'folder', 'work copy', 'gone'):
+            wt = self.wt(self.OLD)
+            sh = os.path.join(wt, 'tests', 'run.sh')
+            if kind in ('file', 'gone'):
+                os.remove(sh)
+                os.symlink(secret + ('-gone' if kind == 'gone' else ''), sh)
+            elif kind == 'folder':
+                shutil.rmtree(os.path.dirname(sh))
+                os.symlink(os.path.dirname(self.wt(self.OLD) + '/tests/run.sh'), os.path.dirname(sh))
+            else:
+                os.symlink(self.wt(self.OLD), wt := wt + '-link')
+                self.addCleanup(os.remove, wt)
+            with self.subTest(kind), mock.patch.object(qr, '_wt_path', return_value=wt), mock.patch.object(qr, 'state_dir') as made:
+                self.assertEqual(qr._harness_cmd({'id': 'q'}, 'tests/run.sh'), 'tests/run.sh')
+                made.assert_not_called()
+
     def test_baseline_on_old_main_gets_runner_limit(self):
         base, launched = tempfile.mkdtemp(prefix='tt-base-'), []
         self.addCleanup(shutil.rmtree, base, True)

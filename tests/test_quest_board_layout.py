@@ -10,7 +10,7 @@ three lanes, slots first on a phone, a card gliding to another lane, the opened 
 It is skipped only when the browser cannot start here (sandbox) or Playwright is not installed."""
 import _util
 import paths    # defaults for host paths are written only in paths.py
-import atexit, json, os, re, shutil, subprocess, sys, tempfile, time, unittest
+import atexit, json, os, re, shutil, subprocess, sys, tempfile, unittest
 
 sys.path.insert(0, f'{_util.CORE}/orchestration')
 import checks
@@ -22,7 +22,7 @@ BOARD_PROTO = f'{_util.CORE}/design/proposals/task-strip/prototypes/three-lane-2
 MATRIX_PROTO = f'{_util.CORE}/design/proposals/rules-matrix/prototypes/matrix-v9-2026-12-05.html'
 SKIP = ('sandbox', 'operation not permitted', 'eperm', 'eacces', 'namespace', 'permission denied', "executable doesn't exist",
         'cannot find module', 'requires node.js')
-NOW = int(time.time())
+NOW = 1_700_000_000    # pinned: the made-up data and the page's own clock (QUICK) both start here, whatever day the test runs
 
 
 def read(path):
@@ -229,13 +229,27 @@ RULES = {'days': 7, 'generated_at': NOW, 'grades': [
      'max_diff': 400, 'max_rounds': 2, 'ladder': [], 'est_5h': 6,
      'recent': {'closed': 0, 'parked': 0, 'first_pass_pct': None, 'climbs': 0, 'avg_usd': None, 'unpriced': 0}}]}
 
-DRIVER = r'''
+# Two costs that no assertion looks at: the page asks for the scheduler's answer every 3 s (here every 0.3 s), and the endless glow and breath
+# repaint all the time (here held still: name, duration and look stay readable). Every other timer and animation runs as on the site.
+# The page's Date starts at NOW and runs on from there, so ages on the page do not depend on the day or on a shifted process clock.
+QUICK = r'''
+const QUICK = () => {
+  const real = window.setTimeout, RealDate = Date, born = RealDate.now(), now = () => __NOW__ * 1000 + RealDate.now() - born;
+  window.Date = class extends RealDate { constructor(...a) { if (a.length) super(...a); else super(now()); } static now() { return now(); } };
+  window.setTimeout = (fn, ms, ...rest) => real(fn, ms === 3000 ? 300 : ms, ...rest);
+  setInterval(() => document.getAnimations().forEach(a => {
+    if (a.playState === 'running' && a.effect && a.effect.getComputedTiming().iterations === Infinity) a.pause(); }), 100);
+};
+'''.replace('__NOW__', str(NOW))
+
+DRIVER = QUICK + r'''
 const { chromium } = require('playwright');
 const fs = require('fs');
 const [pagePath, dataPath] = process.argv.slice(2);
 const DATA = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
 async function open(browser, options, url, phase) {
   const context = await browser.newContext(options), page = await context.newPage();
+  await page.addInitScript(QUICK);
   const st = {phase: phase || 'full', errors: [], posts: [], answer: {pending: true}};
   page.on('pageerror', e => st.errors.push(e.message));
   await page.route('**/*', route => {
@@ -278,6 +292,8 @@ async function dragTo(page, from, to) {
 (async () => {
   const out = {};
   const browser = await chromium.launch();
+  // the long run on one page, and at the same time the short ones on pages of their own: most of both is waiting
+  const main = (async () => {
   const {page, st} = await open(browser, {viewport: {width: 1280, height: 900}});
   out.wide = await page.evaluate(() => {
     const lanes = [...document.querySelectorAll('#board .lane')], r = lanes.map(l => l.getBoundingClientRect());
@@ -294,6 +310,8 @@ async function dragTo(page, from, to) {
       parked: b.querySelector('.card.held .m').textContent, feed: document.querySelectorAll('#feed li').length, feedShown: getComputedStyle(document.querySelector('.feedwrap')).display,
       escaped: !document.querySelector('#board .t b'), overflow: document.documentElement.scrollWidth - innerWidth, old: document.querySelectorAll('#running,#review,#deploy,.bays').length};
   });
+  const moving = () => page.evaluate(() => { const a = document.getAnimations().filter(a => a.effect && a.effect.getComputedTiming().iterations === Infinity); return [a.length > 0, a.filter(x => x.playState === 'running').length]; });
+  out.still = await until(moving, v => v[0] && v[1] === 0);
   // pointing at a card in each lane lifts it and thickens its frame
   out.hover = {};
   for (const [lane, sel] of [['queue', '.lane.queue > .card:not(.mini)'], ['slots', '.lane.build .card.run'], ['live', '.lane.live > .card']]) {
@@ -380,6 +398,8 @@ async function dragTo(page, from, to) {
   await page.reload(); await page.waitForSelector('#matrix .cell'); await when(page, () => document.getElementById('auto').getAttribute('aria-checked') === 'true');
   out.autoReload = await autoState();
   out.errors = st.errors;
+  })();
+  main.catch(() => {});                  // a failure is reported by the await below
   // reduced motion: nothing glides, the light stays
   const calm = await open(browser, {viewport: {width: 1280, height: 900}, reducedMotion: 'reduce'});
   calm.st.phase = 'live'; await calm.page.evaluate(() => window.__tower.refresh()); await calm.page.waitForSelector('.lane.live .card[data-id="r1aaaaaa"]', {timeout: 8000}).catch(() => {});
@@ -423,13 +443,23 @@ async function dragTo(page, from, to) {
   await ph.page.locator('.lane.build .stk .card.tp').tap();
   out.slotStackPhone.top = await until(title, v => v === 'Running now');
   await ph.page.locator('#pop [data-act="close"]').tap(); await when(ph.page, () => document.getElementById('pop').hidden); await settle(ph.page);
-  const pt = await box(ph.page, '.lane.build .stk .card.tp');
-  await ph.page.touchscreen.tap(pt.x + pt.width - 30, pt.y - 8);
-  out.slotStackPhone.listed = await until(() => ph.page.evaluate(() => [...document.querySelectorAll('.lane.build .open .card')].map(el => el.dataset.id)), v => v.join() === 's2aaaaaa,s3aaaaaa');
+  // the edge is a few pixels high: if the board moved between measuring and tapping, measure and tap again (listing twice changes nothing)
+  const listed = () => ph.page.evaluate(() => [...document.querySelectorAll('.lane.build .open .card')].map(el => el.dataset.id));
+  let under = null;
+  for (let tries = 0; tries < 3 && !(await listed()).length; tries++) {
+    if (await title()) { await ph.page.locator('#pop [data-act="close"]').tap(); await when(ph.page, () => document.getElementById('pop').hidden); await settle(ph.page); }     // the tap before opened a card
+    const pt = await box(ph.page, '.lane.build .stk .card.tp'), at = [pt.x + pt.width - 30, pt.y - 8];
+    under = await ph.page.evaluate(([x, y]) => { const el = document.elementFromPoint(x, y); return (el ? el.className : 'nothing') + (document.getElementById('pop').hidden ? '' : ', a card is still open'); }, at);
+    await ph.page.touchscreen.tap(...at);
+    await ph.page.waitForSelector('.lane.build .open .card', {timeout: 3000}).catch(() => {});
+  }
+  out.slotStackPhone.listed = await listed();
+  if (!out.slotStackPhone.listed.length) throw new Error('a tap on the edge behind did not list the cards; under the finger: ' + under);
   out.slotStackPhone.overflowListed = await overflow();
   await ph.page.locator('.lane.build .open .card[data-id="s3aaaaaa"]').tap();
   out.slotStackPhone.third = await until(title, v => v === 'Third in the slot');
   out.phoneErrors = phone.st.errors.concat(calm.st.errors, deep.st.errors, gone.st.errors, ins.st.errors, ph.st.errors);
+  await main;
   await browser.close();
   console.log(JSON.stringify(out));
 })().catch(error => { console.log(JSON.stringify({fail: String(error.stack || error.message || error)})); process.exit(0); });
@@ -458,8 +488,27 @@ def start_browser():
     return proc
 
 
+def runs_here(argv):
+    """This run includes this file. Other test files import it for its data; run alone, they must not start (and share the CPU with) its browser."""
+    named = [a for a in argv[1:] if 'test_' in a]
+    return '-k' not in argv and (not named or any('test_*' in a or 'test_quest_board_layout' in a for a in named))
+
+
 # a filtered run (-k) does not need the browser unless this class is picked; then it starts in setUpClass
-EARLY = start_browser() if NODE and '-k' not in sys.argv else None
+EARLY = start_browser() if NODE and runs_here(sys.argv) else None
+
+
+class EarlyStart(unittest.TestCase):
+    def test_the_browser_run_waits_for_states_not_for_fixed_delays(self):
+        """Fixed delays were most of this file's 28 s (the slowest file of the suite): they must not come back."""
+        self.assertNotIn('waitForTimeout', DRIVER)
+
+    def test_only_a_run_with_this_file_starts_the_browser_at_import(self):
+        for argv in (['unittest'], ['unittest', 'discover', '-p', 'test_*.py'], ['unittest', 'test_quest_board_layout'],
+                     ['unittest', 'discover', '-p', 'test_quest_board_layout.py']):
+            self.assertTrue(runs_here(argv), argv)
+        for argv in (['unittest', 'test_quest_round3'], ['unittest', 'discover', '-p', 'test_parked_red.py'], ['unittest', '-k', 'board']):
+            self.assertFalse(runs_here(argv), argv)
 
 
 @unittest.skipUnless(NODE, 'node is not installed')
@@ -477,6 +526,9 @@ class QuestBoardInBrowser(unittest.TestCase):
         if fail and any(mark in fail.lower() for mark in SKIP):
             raise unittest.SkipTest('browser cannot start here: ' + fail[:200])
         assert not fail, fail
+
+    def test_the_endless_glow_is_held_still_so_the_run_stays_fast(self):
+        self.assertEqual(self.out['still'], [True, 0])               # endless animations exist, none of them repaints
 
     def test_no_script_errors(self):
         self.assertEqual(self.out['errors'] + self.out['phoneErrors'], [])

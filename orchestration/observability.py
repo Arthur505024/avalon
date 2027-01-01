@@ -3,7 +3,8 @@
 Off, or packages missing: no import, no change of state files, same behaviour. On but missing: one warning in the action log.
 One trace per card: its W3C traceparent is stored at the start (st['trace']), so that all ticks and processes use the same trace.
 Steps become spans from their noted times. At the end the ledger gives a span per job (model, vendor, tokens, seconds, dollars) and the root span.
-Names follow the GenAI conventions of OpenTelemetry (gen_ai.*), else avalon.*. Export: OTLP over HTTP.
+Every attribute is in ATTRIBUTES: avalon.* is our own contract, gen_ai.* are the GenAI conventions of OpenTelemetry. Export: OTLP over HTTP.
+Prompt and reply text are never recorded, only token counts. See docs/tracing.md.
 """
 import json, os, re, secrets, sys, time
 
@@ -12,6 +13,7 @@ import paths
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.path.join(HERE, 'observability.json')
 MARKER = 'observability-missing.warned'          # on, but packages missing: warn once
+RUN_LOG_RE = re.compile(r'\.([\w-]+)\.r\d+\.(\d+)\.log$')    # name of a run's log, see quest_runner.launch: step, start time
 TP_RE = re.compile(r'00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}')
 _SDK = {}                                        # loaded once per process: {'tracer', 'ids', 'prop', 'otel'} or {'missing': reason}
 
@@ -113,9 +115,82 @@ def _span(sdk, st, name, start, end, attrs, root=False):
         ctx = None
     else:
         ctx = sdk['prop'].extract({'traceparent': tp})
-    span = sdk['tracer'].start_span(name, context=ctx, start_time=_ns(start), attributes={
-        k: v for k, v in attrs.items() if isinstance(v, (str, bool, int, float)) and v is not None})
+    span = sdk['tracer'].start_span(name, context=ctx, start_time=_ns(start), attributes=attrs)
     span.end(end_time=_ns(max(float(end), float(start))))
+
+
+# ---------- The mapping table: one row per attribute, (fact, name). Renamed in the conventions = change one name here ----------
+# checked: the day somebody compared the names with the published page, or None = not done yet (docs/tracing.md says how)
+GENAI_SPEC = {'version': '0.1.0', 'status': 'Development', 'checked': '2027-01-01',
+              'url': 'https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0'}
+ATTRIBUTES = (
+    ('operation', 'gen_ai.operation.name'), ('genai_provider', 'gen_ai.provider.name'), ('role', 'gen_ai.agent.name'),
+    ('request_model', 'gen_ai.request.model'), ('response_model', 'gen_ai.response.model'), ('tool', 'gen_ai.tool.name'),
+    ('input_total', 'gen_ai.usage.input_tokens'), ('output_total', 'gen_ai.usage.output_tokens'),
+    ('cache_read', 'gen_ai.usage.cache_read.input_tokens'), ('cache_write', 'gen_ai.usage.cache_write.input_tokens'),
+    ('quest', 'avalon.quest.id'), ('grade', 'avalon.quest.grade'), ('final_step', 'avalon.quest.final_step'),
+    ('step', 'avalon.step'), ('round', 'avalon.round'), ('actor', 'avalon.actor'), ('outcome', 'avalon.outcome'),
+    ('seconds', 'avalon.seconds'), ('provider', 'avalon.provider'), ('model', 'avalon.model'), ('model_source', 'avalon.model_source'),
+    ('input', 'avalon.usage.input_tokens'), ('output', 'avalon.usage.output_tokens'), ('thinking', 'avalon.usage.thinking_tokens'),
+    ('cache_read', 'avalon.usage.cache_read_tokens'), ('cache_write', 'avalon.usage.cache_write_tokens'),
+    ('usd', 'avalon.cost.equiv_usd'), ('plan', 'avalon.plan'), ('exit', 'avalon.exit'))
+# Values. Not listed: a vendor keeps its own id, a role is the name of the step
+PROVIDERS = {'claude': 'anthropic', 'codex': 'openai', 'grok': 'x_ai', 'aistudio': 'gcp.gemini',
+             'gemini': 'gcp.gen_ai', 'agclaude': 'gcp.gen_ai'}       # Antigravity: a Google service, its exact backend is not known to us
+ROLES = {'build': 'builder', 'review': 'reviewer', 'plan': 'planner'}
+TOOL_STEPS = ('test', 'verify', 'deploy')        # steps that run a command of ours, not a model: execute_tool
+
+
+def genai_enabled():
+    return config().get('gen_ai') is not False
+
+
+def attributes(facts):
+    """Facts -> attributes, by the table. A fact that is unknown, not in the table or not a plain value gives no attribute."""
+    on = genai_enabled()
+    return {name: facts[k] for k, name in ATTRIBUTES
+            if isinstance(facts.get(k), (str, bool, int, float)) and (on or not name.startswith('gen_ai.'))}
+
+
+def span_name(facts, plain):
+    """'{operation} {agent, workflow or tool}' as in the conventions; the plain name for other spans, and for all when gen_ai is off."""
+    op = facts.get('operation')
+    return f'{op} {facts.get("role") or facts.get("tool") or ""}'.strip() if op and genai_enabled() else plain
+
+
+def _ran(st, row):
+    """Did this step start its own command? A step that ended before that carries the log of an earlier run. The tests that a deploy step
+    runs first are no deploy: their start is noted in the history."""
+    m = RUN_LOG_RE.search(str(row.get('log') or ''))
+    return bool(m) and m[1] == row.get('step') and int(m[2]) >= int(row.get('started') or 0) and not (
+        m[1] == 'deploy' and any(e.get('event') == 'deploy-tests' and int(e.get('ts') or 0) == int(m[2]) for e in st.get('history') or []))
+
+
+def step_facts(st, row):
+    """A step of the card. Test and deploy steps whose command was started are tool runs; a step around a model call is not, its call
+    has a span of its own."""
+    f = {'quest': st.get('id'), **{k: row.get(k) for k in ('step', 'round', 'actor', 'outcome', 'seconds')}}
+    return dict(f, operation='execute_tool', tool=row['step']) if row.get('step') in TOOL_STEPS and _ran(st, row) else f
+
+
+def call_facts(st, s):
+    """One job of the ledger. Its token kinds do not overlap; the conventions count cached tokens as input, and thinking as output."""
+    tok = {k: v for k, v in (s.get('tokens') or {}).items() if k in TOKEN_KINDS and isinstance(v, (int, float))}
+    total = lambda k, *more: tok[k] + sum(tok.get(m, 0) for m in more) if k in tok else None
+    src, vendor = s.get('model_source'), s.get('provider')
+    asked = None if src == 'default' else s.get('model')             # 'default': no model is known, the name is a placeholder
+    return {**tok, **{k: s.get(k) for k in ('step', 'round', 'seconds', 'provider', 'model', 'model_source', 'plan', 'exit')},
+            'quest': st.get('id'), 'usd': s.get('equiv_usd'), 'operation': 'invoke_agent',
+            'genai_provider': PROVIDERS.get(vendor, vendor), 'role': ROLES.get(s.get('step'), s.get('step')),
+            ('response_model' if src == 'reported' else 'request_model'): asked,
+            'input_total': total('input', 'cache_read', 'cache_write'), 'output_total': total('output', 'thinking')}
+
+
+def quest_facts(st, end):
+    """The card: a workflow, the parent span of all others. Its name is the same for all cards; the id is an attribute."""
+    return {'operation': 'invoke_workflow', 'role': 'quest',       # the conventions keep the name of a workflow in gen_ai.agent.name too
+            'quest': st.get('id'), 'grade': st.get('grade'), 'final_step': st.get('step'), 'round': st.get('round'),
+            'usd': (st.get('ledger') or {}).get('equiv_usd_total'), 'seconds': int(end - (st.get('started') or end))}
 
 
 def step(st, row):
@@ -124,22 +199,10 @@ def step(st, row):
     if not traceparent(st) or not enabled() or not (sdk := _load()):
         return
     try:
-        _span(sdk, st, f'step {row.get("step")}', row['started'], row['ended'], {
-            'avalon.quest.id': st.get('id'), 'avalon.step': row.get('step'), 'avalon.round': row.get('round'),
-            'avalon.actor': row.get('actor'), 'avalon.outcome': row.get('outcome'), 'avalon.seconds': row.get('seconds')})
+        f = step_facts(st, row)
+        _span(sdk, st, span_name(f, f'step {row.get("step")}'), row['started'], row['ended'], attributes(f))
     except Exception:
         pass
-
-
-def call_attrs(s):
-    """One job of the ledger -> attributes of its span (GenAI conventions and avalon.*)."""
-    tok = s.get('tokens') or {}
-    return {'gen_ai.operation.name': 'invoke_agent', 'gen_ai.provider.name': s.get('provider'),
-            'gen_ai.request.model': s.get('model'), 'gen_ai.usage.input_tokens': tok.get('input'),
-            'gen_ai.usage.output_tokens': tok.get('output'), 'avalon.usage.thinking_tokens': tok.get('thinking'),
-            'avalon.usage.cache_read_tokens': tok.get('cache_read'), 'avalon.usage.cache_write_tokens': tok.get('cache_write'),
-            'avalon.step': s.get('step'), 'avalon.round': s.get('round'), 'avalon.seconds': s.get('seconds'),
-            'avalon.cost.equiv_usd': s.get('equiv_usd'), 'avalon.plan': s.get('plan'), 'avalon.exit': s.get('exit')}
 
 
 def close(st, now=None):
@@ -153,12 +216,11 @@ def close(st, now=None):
         led = st.get('ledger') or {}
         for s in led.get('steps') or []:
             if isinstance(s.get('ts'), (int, float)):
-                _span(sdk, st, f'{s.get("step")} {s.get("model") or s.get("provider") or ""}'.strip(), s['ts'],
-                      s['ts'] + float(s.get('seconds') or 0), dict(call_attrs(s), **{'avalon.quest.id': st.get('id')}))
-        _span(sdk, st, f'quest {st.get("id")}', st.get('started') or end, end, {
-            'avalon.quest.id': st.get('id'), 'avalon.quest.grade': st.get('grade'), 'avalon.quest.final_step': st.get('step'),
-            'avalon.round': st.get('round'), 'avalon.cost.equiv_usd': led.get('equiv_usd_total'),
-            'avalon.seconds': int(end - (st.get('started') or end))}, root=True)
+                f = call_facts(st, s)
+                _span(sdk, st, span_name(f, f'{s.get("step")} {s.get("model") or s.get("provider") or ""}'.strip()), s['ts'],
+                      s['ts'] + float(s.get('seconds') or 0), attributes(f))
+        f = quest_facts(st, end)
+        _span(sdk, st, span_name(f, f'quest {st.get("id")}'), st.get('started') or end, end, attributes(f), root=True)
         sdk['provider'].force_flush(timeout_millis=int(config().get('timeout_s') or 5) * 1000)
     except Exception:
         pass

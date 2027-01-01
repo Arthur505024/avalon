@@ -21,37 +21,100 @@ def cut(text, cap):
     return text
 
 
+def newest(rows, cap):
+    """rows (oldest first) as many as fit in cap tokens together: the oldest are left out whole, so that no id of a card is cut in two, and a first
+    row says how many. The newest stays, cut when it is too long alone."""
+    import goals
+    size = lambda x: goals.tokens(x + ', ')  # noqa: E731  the caller joins with this or a new line
+    said = '({} older left out)'
+    total, n = sum(map(size, rows)), 0
+    while n < len(rows) - 1 and total > cap - (size(said.format(n)) if n else 0):
+        total -= size(rows[n])
+        n += 1
+    keep = rows[n:]
+    if len(keep) == 1:
+        keep = [cut(keep[0], cap - (size(said.format(n)) if n else 0))]
+    return ([said.format(n)] if n else []) + keep
+
+
+SAID = 40                                               # tokens kept free for the line that says what memory_text left out
+LEAST = 20                                              # tokens an entry keeps when memory_text shortens it: enough to say what it is about
+
+
+def level(sizes, room):
+    """The largest size an entry may have so that all fit in room together, when only the longer ones are shortened."""
+    for i, size in enumerate(sorted(sizes)):
+        if size > (share := room // (len(sizes) - i)):
+            return share
+        room -= size
+    return max(sizes, default=0)
+
+
+def memory_text(mem, per, cap):
+    """Notes, decisions and what is ruled out, each entry within per tokens and all within cap. Too much: the oldest decisions go first, down to a
+    quarter of cap; then the oldest notes, then more decisions. The newest decision and all that is ruled out stay: the longest of them are
+    shortened. Only when not even LEAST tokens are left for each, the oldest of what is ruled out go."""
+    import goals
+    size = lambda x: goals.tokens(x + '\n')  # noqa: E731
+    rows = {'notes': [cut(f'- {s["topic"]}: {s["text"]}', per) for s in mem.get('summaries', [])],          # the limit counts the topic too
+            **{k: [cut(f'- {k.replace("_", " ")}: {d["title"]} — {d["words"]}', per) for d in mem.get(k, [])] for k in ('decided', 'not_doing')}}
+    text = lambda: '\n'.join(r for part in rows.values() for r in part)  # noqa: E731
+    if goals.tokens(text()) <= cap:
+        return text()
+    room = cap - SAID
+    total, left = sum(size(r) for part in rows.values() for r in part), dict.fromkeys(rows, 0)
+    for kind, floor, last in (('decided', cap // 4, 1), ('notes', 0, 0), ('decided', 0, 1)):
+        part, n = [size(r) for r in rows[kind]], 0
+        have = sum(part)
+        while total > room and len(part) - n > last and have - part[n] >= floor:
+            total, have, n = total - part[n], have - part[n], n + 1
+        rows[kind], left[kind] = rows[kind][n:], left[kind] + n
+    if total > room:                                    # the newest decision and what is ruled out are too long together
+        newest_one, ruled = [size(r) for r in rows['decided']], [size(r) for r in rows['not_doing']]
+        while (most := level(newest_one + ruled, room)) < LEAST and len(ruled) > 1:
+            ruled.pop(0)
+        left['not_doing'] = len(rows['not_doing']) - len(ruled)
+        rows['not_doing'] = rows['not_doing'][left['not_doing']:]
+        rows = {k: [r if size(r) <= most else cut(r, most - 1) for r in part] for k, part in rows.items()}
+    names = (('decided', 'decisions'), ('notes', 'notes'), ('not_doing', 'entries of not doing'))
+    said = ', '.join(f'{left[k]} older {name}' for k, name in names if left[k])
+    return (f'(left out for lack of room: {said})\n' if said else '') + text()
+
+
 def inputs(gid, backlog=None):
     """What the planner gets: {name: text}, each cut to the limits of the goal: background, instructions, file_list, and 'summary' for each
-    memory entry and each milestone line. The whole memory counts as background."""
+    memory entry and each milestone line. The whole memory counts as background (memory_text). Each card stands behind its id: a draft names it in after."""
     import goals
     g = goals.read(gid)
     lim, mem = {**goals.LIMITS, **(g['goal'].get('limits') or {})}, g['memory']
     per = lim['summary']
-    memory = [cut(f'- {s["topic"]}: {s["text"]}', per) for s in mem.get('summaries', [])]          # the limit counts the topic too
-    memory += [cut(f'- {k.replace("_", " ")}: {d["title"]} — {d["words"]}', per) for k in ('decided', 'not_doing') for d in mem.get(k, [])]
     prog = goals.progress(gid, backlog)
-    miles = [cut(f'{i}. {m["name"]} ({m["short"]}) — {m["state"]}; cards: '
-                 + (', '.join(f'{c["title"]} [{c["state"]}]' for c in m['cards']) or 'none'), per) for i, m in enumerate(prog['milestones'])]
+    card = lambda c: f'{c["id"]} {c["title"]} [{c["state"]}]'  # noqa: E731
+
+    def mile(i, m):
+        tail = f' — {m["state"]}; cards: '
+        head = f'{i}. ' + cut(f'{m["name"]} ({m["short"]})', per - (60 if m['cards'] else 20)) + tail
+        return head + (', '.join(newest([card(c) for c in m['cards']], per - goals.tokens(head))) or 'none')
+    miles = [mile(i, m) for i, m in enumerate(prog['milestones'])]
     plans = {t.get('id') for t in (_mod('nightly').rjson(str(backlog or _mod('nightly').BACKLOG)) or {}).get('tasks', []) if t.get('kind') == 'goal-plan'}
-    loose = [cut(f'- {c["title"]} [{c["state"]}]', per) for c in reversed(prog['unassigned']) if c['id'] not in plans]   # finished cards count too
+    loose = [cut(f'- {card(c)}', per) for c in prog['unassigned'] if c['id'] not in plans]   # finished cards count too
     wait = [cut(f'- {w["type"]}: ' + str(next(w['item'][k] for k in ('title', 'text', 'name', 'action') if w['item'].get(k))), per)
-            for w in reversed(_mod('goals_plan').waiting(gid))]
-    miles += [cut('\n'.join([title, *rows]), lim['background']) for title, rows in (
+            for w in _mod('goals_plan').waiting(gid)]
+    miles += ['\n'.join([title, *reversed(newest(rows, lim['background'] - goals.tokens(title + '\n')))]) for title, rows in (
         ('Cards without a milestone (newest first; do not propose them again):', loose),
         ('Already proposed and waiting for the owner (do not propose them again):', wait)) if rows]
     goal = g['goal']                                                    # a goal made from one sentence has only a name and a purpose
     head = cut(f'name: {goal.get("name") or gid}\npurpose: {goal.get("purpose") or goal.get("name") or "(none)"}'
                + (f'\nproject: {goal["project"]} (allowed_paths are relative to its repository, the folder you read)' if goal.get('project') else ''), lim['background'])
     return {'goal': head, 'background': cut(mem.get('background'), lim['background']), 'instructions': cut(g['instructions'], lim['instructions']),
-            'memory': cut('\n'.join(memory), lim['background']),
+            'memory': memory_text(mem, per, lim['background']),
             'milestones': f'{prog["done"]}/{prog["total"]} done, {prog["waiting"]} card(s) waiting\n' + '\n'.join(miles),
             'files': _mod('goals_files').file_list(gid)}
 
 
 def plan_prompt(task, st):
-    import goals
-    gid = task['goal']
+    import goals, requests
+    gid, words = task['goal'], R.language.prompts(R.language.work_language(task))
     parts = inputs(gid, P._backlog())
     st['goal_miles'] = [[m.get('name'), m.get('short')] for m in goals.milestones_of(gid) or []]   # positions in the plan refer to this list
     st['goal_inputs'] = {k: goals.tokens(v) for k, v in parts.items()}        # only token counts: the texts themselves stay out of git
@@ -61,6 +124,7 @@ def plan_prompt(task, st):
              'questions:[{text, options(2-4 個)}] 只問主人才能決定的事;drafts:[{title, kind, why, what, estimate(例 "$0.50"), '
              'contract: {done_when, allowed_paths, verify}, after: [], milestone(可省)}];milestones:[{action: add|reorder|mark, reason, …}]。'
              f'草稿最多 {R.PLAN_MAX_CARDS} 張,不要重提 Backlog 已有的卡或記憶裡不做的事;核准方式由目標設定決定。',
+             words['goal_after'], requests.never_rule(words),
              '最後輸出一個 JSON 區塊,前後各一行標記:', 'PLAN_BEGIN', '{"questions": [], "drafts": [], "milestones": []}', 'PLAN_END',
              R.guarded_words_rule(), *R.owner_words(task)]
     if st.get('fail'):
@@ -121,7 +185,7 @@ def _review(st, task, now):
             ap['owner'] = f'model: reviewer {v} is outside the goal\'s data boundary'
         else:
             body = (f'goal plan {st["id"]} review\nRead-only review of a proposed plan for goal {task["goal"]}; edit nothing. '
-                    f'Reply with one line VERDICT: APPROVE, REJECT or UNSURE, then why.\n{st.get("draft") or ""}\n')
+                    f'{proposals.VERDICT_ASK}\n{st.get("draft") or ""}\n')
             ap.update(vendor=v, **proposals._review_launch(pseudo, v, request=st['id'], body=body))   # the cost of the review counts for this card
             R._note(st, 'review-launch', f'goal plan review by {v}', now, agent=v)
         R.save(st)

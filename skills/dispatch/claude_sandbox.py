@@ -1,4 +1,4 @@
-"""OS sandbox for builds (work mode): bubblewrap makes the whole machine read-only and the home folder empty, then puts back HOME_READONLY.
+"""OS sandbox for builds (work mode): bubblewrap makes the whole machine read-only, the home folder and /run empty, then puts back HOME_READONLY.
 Writable: the work copy, its own conversation folder, the test slot folder, a private /tmp and (file sign-in) the sign-in file. Network stays.
 Only with this layer may the tool run commands (tests). What is not on the list cannot be seen.
 work jobs of other vendors (PROFILES) use it too: they do not see Claude's settings and sign-in, only their own settings folder and CLI.
@@ -33,6 +33,9 @@ HOME_READONLY = (
     '.claude.json', '.claude/settings.json', '.claude/settings.local.json', '.claude/CLAUDE.md', '.claude/plugins', '.claude/skills',
     '.claude/hooks', '.claude/agents', '.claude/commands', '.claude/remote-settings.json',
     '.claude/remote-settings.json.signature.json', '.claude/remote-settings.json.synced-at')
+# Usual places of sign-ins in the home folder. One list: setup looks whether they are hidden, and on macOS nothing may open them (mac_sandbox.NEVER)
+SIGN_INS = ('.ssh', '.config', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.netrc', '.git-credentials', '.npmrc',
+            '.codex', '.gemini', '.grok', '.claude')
 SLOTS = '.cache/avalon-cpu-slots'   # the machine-wide test slot (docs/test-slot.md): must be lockable and writable in the sandbox too
 PROJECTS = '.claude/projects'       # one conversation folder per work folder; only that of this job is put back (to continue a conversation)
 CREDENTIALS = '.claude/.credentials.json'
@@ -56,6 +59,9 @@ PROFILES = {'gemini': _AGY, 'agclaude': _AGY,
             'grok': {'env': 'GROK_HOME', 'dir': '.grok', 'mounts': (), 'keys': ('XAI_API_KEY', 'GROK_API_KEY')}}
 CONTROL = ('AGENTS.md', 'AGENTS.override.md', 'GEMINI.md', 'config.toml', 'settings.json', 'sandbox.toml', 'mcp_config.json', 'hooks.json', 'hooks',
            'rules', 'policies', 'skills', 'plugins', 'extensions', 'commands', 'agents', 'prompts', 'bin', 'downloads')
+
+RUN = '/run'                        # sockets of the machine's services (Docker, systemd, D-Bus, …): empty in the sandbox
+RESOLV = '/etc/resolv.conf'         # name lookup reads this file; on many systems it is a link to a file below RUN
 
 
 class SandboxError(Exception):
@@ -94,21 +100,27 @@ def project_dir(workdir, home):
     return os.path.join(home, PROJECTS, re.sub(r'[^a-zA-Z0-9]', '-', workdir))
 
 
-def _git_common(workdir, home):
-    """Git folder named by the .git file of a work copy. None unless a real worktree: outside writable paths, linked both ways, HEAD, not hidden."""
-    workdir, home = os.path.realpath(workdir), os.path.realpath(home)
+def _git_pointer(workdir):
+    """The folder that the .git file of workdir names, or None (no such file, or a link)."""
     pointer = os.path.join(workdir, '.git')
     if os.path.islink(pointer):
         return None
     try:
         with open(pointer) as f:
             line = f.read(4096).strip()
-        if not line.startswith('gitdir:'):
-            return None
-        raw = line.removeprefix('gitdir:').strip()
-        if not raw:
-            return None
-        own = os.path.realpath(os.path.join(workdir, raw))
+        raw = line.removeprefix('gitdir:').strip() if line.startswith('gitdir:') else ''
+        return os.path.realpath(os.path.join(workdir, raw)) if raw else None
+    except (OSError, ValueError):
+        return None
+
+
+def _git_common(workdir, home):
+    """Git folder named by the .git file of a work copy. None unless a real worktree: outside writable paths, linked both ways, HEAD, not hidden."""
+    workdir, home = os.path.realpath(workdir), os.path.realpath(home)
+    pointer, own = os.path.join(workdir, '.git'), _git_pointer(workdir)
+    if not own:
+        return None
+    try:
         with open(os.path.join(own, 'gitdir')) as f:
             if os.path.realpath(os.path.join(own, f.read(4096).strip())) != pointer:
                 return None
@@ -130,6 +142,13 @@ def find_bwrap():
     return shutil.which('bwrap', path=os.path.expanduser('~/.local/bin') + ':/usr/local/libexec/avalon:/usr/bin')
 
 
+def _helpers(program):
+    """Files beside the program named <program>-…: its helpers. Links are left out, they could open any file."""
+    folder, name = os.path.split(program)
+    beside = [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.startswith(f'{name}-')]
+    return [p for p in beside if os.path.isfile(p) and not os.path.islink(p)]
+
+
 def _vendor_args(vendor, home, cli):
     """What another vendor sees in addition: node, its own CLI (read-only) and its own settings folder."""
     own = config_dir(vendor, home)
@@ -141,11 +160,17 @@ def _vendor_args(vendor, home, cli):
     if (link := os.path.normpath(_config_path(vendor, home))) != own and _under(link, home):     # the folder is a link: it must work inside too
         args += ['--symlink', own, link]
     found = shutil.which(cli) if cli else None
-    for path in dict.fromkeys([found, os.path.realpath(found)] if found else []):
+    real = os.path.realpath(found) if found else None
+    for path in dict.fromkeys([found, real] if found else []):
         if _under(path, own):                                   # installed in its own settings folder: that level is read-only, a job cannot swap it
             path = os.path.join(own, os.path.relpath(path, own).split(os.sep)[0])
-        if _under(path, home) and not any(_under(path, p) for p in readonly):
+        if (_under(path, home) or _under(path, RUN)) and not any(_under(path, p) for p in readonly):
+            if path == found != real:       # a link stays a link (a chain becomes one): mounted as a file, the program looks for its helpers here
+                args += ['--symlink', real, found]
+                continue
             readonly.append(path)
+            if path == real and (found != real or vendor == 'codex'):
+                readonly += _helpers(real)
     for path in readonly:
         if os.path.isdir(path) or os.path.isfile(path):
             args += ['--ro-bind', path, path]
@@ -185,9 +210,33 @@ def _home_args(workdir, home, create, vendor, cli):
     if os.path.isdir(slots) and os.access(slots, os.W_OK):
         args += ['--bind', slots, slots]
     common = _git_common(workdir, home)    # install folder in the home: the git folder of the work copy is there too; read-only, for git diff
-    if common and _under(common, home):
+    if common and (_under(common, home) or _under(common, RUN)):
         args += ['--ro-bind', common, common]
     return args
+
+
+def _resolver_args():
+    """The file behind /etc/resolv.conf when it lies below /run, read-only: the file only, because its folder may hold sockets. Each link on the way
+    that lies below /run gets the file too. -try: a file that is missing for a moment gives a job without name lookup, not a sandbox that fails."""
+    args, real, hop = [], os.path.realpath(RESOLV), RESOLV
+    for _ in range(9):
+        hop = os.path.join(os.path.realpath(os.path.dirname(hop)), os.path.basename(hop))
+        if _under(hop, RUN):
+            args += ['--ro-bind-try', real, hop]
+        try:
+            hop = os.path.join(os.path.dirname(hop), os.readlink(hop))
+        except OSError:                     # not a link: the end
+            break
+    return args
+
+
+def _check_run(workdir, home, run_user):
+    """Refuse what would open /run again, or could not work without it."""
+    own = _git_pointer(workdir)
+    if _under(workdir, RUN) and (_under(run_user, workdir) or not os.path.lexists(os.path.join(workdir, '.git'))):
+        raise SandboxError(f'the work folder {workdir} is in {RUN}, where services keep their sockets; only a git checkout can be used there')
+    if own and _under(own, RUN) and not _under(own, workdir) and not _git_common(workdir, home):
+        raise SandboxError(f'the git folder {own} is in {RUN}, which is hidden, and is not that of a git worktree')
 
 
 def bwrap_args(workdir, home, bwrap, placeholders=True, vendor='claude', cli=None):
@@ -205,12 +254,16 @@ def bwrap_args(workdir, home, bwrap, placeholders=True, vendor='claude', cli=Non
     git = os.path.join(workdir, '.git')
     if os.path.islink(git):
         raise SandboxError(f'{git} is a symbolic link and cannot be protected')
+    run_user = f'{RUN}/user/{os.getuid()}'
+    _check_run(workdir, home, run_user)
     args = [bwrap, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp']
-    # Cover /run/user/<uid>: it holds the systemd user bus, the gpg agent, VNC (a virtual screen without a password) and other sockets.
-    # With access to the user's systemd, `systemd-run --user` could start a process outside the sandbox, without no_new_privs, and use sudo there.
-    run_user = f'/run/user/{os.getuid()}'
+    # /run is empty: it holds the sockets of system services (Docker) and, in /run/user/<uid>, the systemd user bus, the gpg agent, VNC (a virtual
+    # screen without a password) and others. A service that takes orders there would start a process outside the sandbox, without its limits.
+    # /run/user/<uid> stays as an empty private folder: programs keep temporary files there (XDG_RUNTIME_DIR).
+    args += ['--tmpfs', RUN]
     if os.path.isdir(run_user):
-        args += ['--tmpfs', run_user]
+        args += ['--perms', '0700', '--tmpfs', run_user]
+    args += _resolver_args()
     for path in hidden:
         if not _under(path, home) and not _under(path, workdir):
             args += ['--tmpfs', path]
@@ -261,6 +314,18 @@ def wrap(cmd, workdir, home=None, bwrap=None, vendor='claude'):
     if vendor == 'claude' and '--allowedTools' not in inner and '--allowed-tools' not in inner:
         inner += ['--allowedTools', *ALLOW_TOOLS]
     return bwrap_args(workdir, home or os.path.expanduser('~'), bwrap, vendor=vendor, cli=inner[0]) + inner
+
+
+def works(vendor='claude', cli=None):
+    """Does the sandbox of this vendor open on this machine now? The same test as before a job, in /tmp; makes no file in HOME, uses no quota."""
+    bwrap, cli = find_bwrap(), cli or vendor
+    if not bwrap:
+        return False
+    try:
+        boxed = bwrap_args('/tmp', os.path.expanduser('~'), bwrap, placeholders=False, vendor=vendor, cli=cli) + [cli]
+    except SandboxError:
+        return False
+    return preflight(boxed, PROFILES.get(vendor, {}).get('probe')) is None
 
 
 CHECK_TEMPLATE = r'''

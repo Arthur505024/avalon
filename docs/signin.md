@@ -25,7 +25,7 @@ Then run `avalon setup` or `avalon doctor` to see the result.
 
 ## Sign in on the site
 
-The site can start the same commands and remind you before a sign-in expires. This needs the home page and a browser sign-in, which a local install does not have yet. It works like this:
+The site can start the same commands and remind you before a sign-in expires. This needs the home page, which is [not in the public copy](public-edition.md#what-is-missing). **On a local install, sign in in the terminal**, as above: the board that [`avalon open`](install.md#good-to-know) shows has no button for it. Where the home page exists, it works like this:
 
 1. "Sign in" runs the vendor's command in a terminal on the machine (with `tmux`), or shows you the command and the page to open.
 2. You finish the sign-in in the vendor's own window.

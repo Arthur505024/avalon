@@ -104,16 +104,16 @@ class EnabledWithSdk(Base):
         st = self.run_card()
         tid, sid = obs.TP_RE.fullmatch(st['trace']['traceparent']).groups()
         spans = {s.name: s for s in mem.get_finished_spans()}
-        self.assertEqual(set(spans), {'step build', 'build m1', 'quest q1'})
+        self.assertEqual(set(spans), {'step build', 'invoke_agent builder', 'invoke_workflow quest'})
         self.assertEqual({f'{s.context.trace_id:032x}' for s in spans.values()}, {tid})
-        root = spans['quest q1']
+        root = spans['invoke_workflow quest']
         self.assertEqual(f'{root.context.span_id:016x}', sid)
         self.assertIsNone(root.parent)
         self.assertEqual(f'{spans["step build"].parent.span_id:016x}', sid)
         self.assertEqual((spans['step build'].start_time, spans['step build'].end_time), (1_800_000_000 * 10 ** 9, 1_800_000_060 * 10 ** 9))
-        a = spans['build m1'].attributes
+        a = spans['invoke_agent builder'].attributes
         self.assertEqual((a['gen_ai.request.model'], a['gen_ai.provider.name'], a['gen_ai.usage.input_tokens'],
-                          a['gen_ai.usage.output_tokens'], a['avalon.cost.equiv_usd']), ('m1', 'claude', 10, 20, 0.5))
+                          a['gen_ai.usage.output_tokens'], a['avalon.cost.equiv_usd']), ('m1', 'anthropic', 15, 20, 0.5))
 
 
 class Metrics(Base):

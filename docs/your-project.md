@@ -16,9 +16,11 @@ You need:
 
 Read these three points first. They are the ones that surprise people:
 
-1. **Your tests run as you, without a sandbox**, on code a model has just written. See [Security model](security-model.md).
-2. **Avalon merges into the folder you register**, into whatever branch is checked out there. Use a separate clone, not the folder you
-   work in.
+1. **Your tests run in a sandbox** on Linux, on code a model has just written. By default, with a fully working `bwrap`, they cannot read the sign-ins in your home
+   folder or change your files outside the work copy. With `test_sandbox.mode` `off`, or only the basic part of `bwrap`, they can read them and change other files. If they need more, such as the network, allow it in the [project's settings](settings/projects.md#test-sandbox). Without a working `bwrap`
+   there is no sandbox. See [Security model](security-model.md#the-test-sandbox-linux).
+2. **Avalon merges into the folder you register**, into the project's `default_branch`. While another branch is checked out there, or a tracked file has
+   uncommitted changes, cards wait. Use a separate clone, not the folder you work in.
 3. **A card without a `project` changes Avalon itself.** Always name your project.
 
 ## 1. Make a clone for Avalon
@@ -30,40 +32,71 @@ git checkout main
 git status --short        # must print nothing
 ```
 
-Use the address on your Git host. The path of a folder on this machine works too. The rest of this page uses the project name `shop`.
+Use the address on your Git host. The path of a folder on this machine works too. The rest of this page uses the project name `shop`, and `~/code/shop` for your own folder.
 
-If your default branch is not `main`, remember its name for step 3.
+If your default branch is not `main`, use its name here, in step 3, and wherever else a command on this page says `main`.
+
+Git should ignore what your tools leave behind. If the repository has no `.gitignore` for that yet, add these lines, without the names your
+repository keeps on purpose, and commit the file:
+
+```sh
+cat >> .gitignore <<'EOF'
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+.venv/
+.DS_Store
+EOF
+git add .gitignore && git commit -m "Ignore what tools leave behind"
+```
+
+Avalon leaves new files with these names out of its commits in any case, unless `allowed_paths` of the card names them. It never changes your `.gitignore`. But
+without it, `git status` in your own folder keeps listing them, and other tool files, such as `build/`, do end up in a change.
+
+Python writes no `__pycache__` while Avalon builds and tests: `PYTHONDONTWRITEBYTECODE` is `1`, unless the scheduler's own environment has a value for it. To decide that yourself, add the name to `test_sandbox.env` in step 3
+(then the value of the scheduler's own environment counts, also none), or set it in your test command.
 
 ## 2. Check the test command the way Avalon runs it
 
 Avalon tests each change in a **new git worktree**. A worktree has only the files that are in git. Ignored files, such as `node_modules`, `.venv` or
-`.env`, are not there. Try it:
+`.env`, are not there. And on Linux **Avalon's tests have no network** by default, only `127.0.0.1`. On a Mac your
+tests run without a sandbox, so they do have the network, and the `bwrap` line below does not work there. Try both:
 
 ```sh
 cd ~/avalon-projects/shop
 git worktree add /tmp/shop-check HEAD
-cd /tmp/shop-check && python3 -m unittest; echo "exit code $?"
+cd /tmp/shop-check
+bwrap --dev-bind / / --unshare-net python3 -m unittest; echo "exit code $?"
 cd ~/avalon-projects/shop && git worktree remove --force /tmp/shop-check
 ```
 
-Use your own test command instead of `python3 -m unittest`. If it fails here, it fails in Avalon.
+Use your own test command instead of `python3 -m unittest`. `bwrap … --unshare-net` takes the network away. If the tests fail here, they fail in Avalon. The real sandbox also hides
+[your home folder](settings/projects.md#test-sandbox).
 
-If your tests need installed packages, put the steps in a script, commit it, and use the script as the test command:
+If your tests need packages, download them with a command of its own, `test_sandbox.fetch`. It runs before the tests, in the same work copy, and has the network. The project's
+entry for step 3 is then, for example:
 
-```sh
-cat > avalon-test.sh <<'EOF'
-#!/bin/sh
-set -e
-npm ci
-npm test
-EOF
-git add avalon-test.sh && git commit -m "Test script for Avalon"
+```json
+{
+  "shop": {
+    "repo": "/path/to/avalon-projects/shop",
+    "test": "npm test",
+    "default_branch": "main",
+    "test_sandbox": {"fetch": "npm ci"}
+  }
+}
 ```
 
-The test command would then be `sh avalon-test.sh`.
+The packages must be in the work copy, in a folder that Git ignores: the sandbox's home folder is emptied after each command. For
+Python that is, for example, a virtual environment in `.venv`. To try it, run the `fetch` command in the worktree first, without `bwrap`.
 
-Use a script as well when you need `&&`, `|`, `cd` or variables. **Do not put shell syntax in the test command itself.** The command runs twice: on the branch
-through a shell, and after the merge without one. The check after the merge then fails or checks nothing, whatever the state of your code.
+The scheduler service finds programs only in `~/.local/bin`, `~/.local/node/bin` and the system folders. If `npm` is somewhere else, for example under `nvm`, [give the service your `PATH`](troubleshooting.md#5-waiting-for-claude-quota-until--although-there-is-quota-left).
+
+Short shell syntax can go into the test command itself, for example `cd backend && python3 -m unittest`. It runs through `bash -c` in the top folder of the
+repository, on the branch and after the merge alike. See [Test command](settings/projects.md#test-command), also before you use a pipe.
 
 ## 3. Register the project
 
@@ -78,7 +111,8 @@ data = json.load(open(path))
 data['shop'] = {
     'repo': os.path.expanduser('~/avalon-projects/shop'),   # full path of the clone
     'test': 'python3 -m unittest',                          # your test command
-    'default_branch': 'main',
+    'default_branch': 'main',                               # work copies start here and are merged into it
+    # 'test_sandbox': {'fetch': 'npm ci'},                  # only if the tests need packages (step 2)
 }
 with open(path, 'w') as f:
     f.write(json.dumps(data, indent=1) + '\n')
@@ -92,7 +126,7 @@ python3 ~/.local/share/avalon/core/orchestration/schema_check.py    # every line
 git -C ~/.config/avalon/private commit -am "Register shop"
 ```
 
-An invalid file is not used: Avalon falls back to its own defaults, and your project is then "unknown".
+An invalid file is not used: Avalon goes on with the last valid version that was committed, so your last edit is not in force.
 
 All fields are described in [Projects](settings/projects.md). Leave out `deploy` for now.
 
@@ -159,26 +193,27 @@ With the background services, the scheduler looks at the queue once a minute and
 ```sh
 avalon get quests                  # the board as a table
 avalon get blocked                 # why a waiting card is waiting
-avalon get events --since 1h       # every decision
+avalon -o wide get events --since 1h     # every decision, with the reason
 avalon describe quest 27da29a7     # one card; the first 8 characters of the id are enough
 ```
 
-The events of a card that works the first time look like this:
+For a card that works the first time, `avalon -o wide get events` prints:
 
 ```
-start    build    build launched
-advance  scope    build done in wt-cf0ff500
-advance  test     2 file(s) in scope; tests launched, limit 900 s (fallback)
-advance  review   tests passed; review by claude
-advance  merge    review ACCEPT
-merge    verify   merged wt-cf0ff500 at 3d6bd875; tests launched on main
-advance  done     tests passed on main
-close    done     same-vendor review; scheduler: merged (no hub-web change, no deploy) at 3d6bd87 after 1 round(s); files: shop/cart.py, tests/test_cart.py
+TS                        ID                ACTION   STEP    REASON                                                        ACTOR
+2026-12-31T03:07:44+0000  27da29a75d83cada  start    build   build launched (pid 2747641)                                  -
+2026-12-31T03:07:50+0000  27da29a75d83cada  advance  scope   build done in wt-fabc3248                                     -
+2026-12-31T03:07:56+0000  27da29a75d83cada  advance  test    2 file(s) in scope; tests launched, limit 900 s (fallback)    -
+2026-12-31T03:08:01+0000  27da29a75d83cada  advance  review  tests passed; review by claude                                -
+2026-12-31T03:08:07+0000  27da29a75d83cada  advance  merge   review ACCEPT                                                 -
+2026-12-31T03:08:13+0000  27da29a75d83cada  merge    verify  merged wt-fabc3248 at 33418b0e456e4b695c726c02ab7732d34cf0c…  -
+2026-12-31T03:08:20+0000  27da29a75d83cada  advance  done    tests passed on main                                          -
+2026-12-31T03:08:26+0000  27da29a75d83cada  close    done    same-vendor review; scheduler: merged (no hub-web change, n…  -
 ```
 
-`no hub-web change, no deploy` is internal wording. It means: merged, and this project has no deploy command.
+Without `-o wide` the reasons are missing. `avalon -o json get events` prints them in full. The last one says `no hub-web change, no deploy`, which is internal wording. It means: merged, and this project has no deploy command.
 
-The board in the browser does not work on a local install yet. Use the commands.
+`avalon open` shows the same cards on the board, in a browser on this machine.
 
 ## 7. Look at the result
 
@@ -189,22 +224,49 @@ git show HEAD^2                    # the change itself
 ```
 
 ```
-*   3d6bd87 Merge branch 'avalon/wt-cf0ff500'
+*   33418b0 Merge branch 'avalon/wt-fabc3248'
 |\
-| * b175422 Edit cart.py, test_cart.py (+5 -1)
+| * 1aae050 Edit cart.py, test_cart.py (+6 -1)
 |/
-* d083f15 Shop library
+* 221dede Ignore generated files
+* 9c514d3 Shop library
 ```
 
-**The change is only in this clone.** Avalon has not pushed anything. Push it when you agree with it:
+**The change is only in this clone.** Avalon has not pushed anything. The next section brings it into your own folder.
+
+## Keep the two folders in step
+
+In the mode `local`, which is the default, Avalon never fetches: it builds on what is in the clone. So bring your new commits into the clone **before you open a card**:
 
 ```sh
-git push origin main
+cd ~/avalon-projects/shop
+git pull --no-rebase --no-edit
 ```
 
-If you cloned a folder on this machine, Git refuses this push. Fetch the change from your own folder instead: `git pull ~/avalon-projects/shop main`.
+If you cloned from a Git host, this brings only what you have pushed there.
 
-If you do not want the change, undo the merge: `git revert -m 1 HEAD`.
+**After the card is merged**, take the change into your own folder, and push from there:
+
+```sh
+cd ~/code/shop
+git pull --no-rebase --no-edit ~/avalon-projects/shop main
+```
+
+With new commits on both sides, a plain `git pull` can stop with `Need to specify how to reconcile divergent branches`. `--no-rebase` merges them.
+
+## Undo a change
+
+Find the merge of the card in the clone, and revert it by its id:
+
+```sh
+cd ~/avalon-projects/shop
+git log --merges --oneline -5
+git revert --no-edit -m 1 33418b0
+```
+
+The line of a card says `Merge branch 'avalon/wt-…'`. Then bring the undo into your own folder, as in the section before. `HEAD` instead of the id is right only while nothing came after the merge.
+
+**Send back** (退回重做) on a finished card does not take the change off the branch. It puts the card into the queue again, with your words, and the builder goes on from the merged change.
 
 ## Work with pull requests instead
 
@@ -225,8 +287,9 @@ helper.
 |---|---|
 | `parked` | The card gave up. `avalon describe quest ID` shows why, and `avalon logs ID --fail` shows the failed tests |
 | `escalate … files outside allowed_paths` | The change went outside the contract. **Avalon widened the scope and went on**: check the diff. See [How it works](how-it-works.md#the-scope-check-is-not-a-wall) |
-| `merge failed` | Usually uncommitted changes in the clone, or a conflict |
-| `tests on main after merge failed`, and a commit `Revert "Merge branch …"` | The change passed on its branch and failed after the merge. Avalon undid the merge, and may, after another new commit on `main`, [try it again](rescue.md#a-change-that-was-undone) |
+| `project shop waits: …` | The clone is on another branch, has uncommitted changes, or has no branch with the name in `default_branch`. Put that right, and the card goes on by itself |
+| `merge failed` | Usually a conflict with a change that was merged in the meantime |
+| `tests on main after merge failed`, and a commit `Revert "Merge branch …"` | The change passed on its branch and failed after the merge. Avalon undid the merge, and may, after another new commit on the project's `default_branch`, [try it again](rescue.md#a-change-that-was-undone) |
 
 To start a parked card again, after you have fixed the cause:
 
@@ -243,9 +306,27 @@ avalon delete quest ID --reason "not needed"
 This leaves the card's branch and work copy behind. Remove them in the clone:
 
 ```sh
+cd ~/avalon-projects/shop
 git worktree list
 git worktree remove --force ~/.local/share/avalon/worktrees/wt-76d6e812
 git branch -D avalon/wt-76d6e812
 ```
 
 More in [Troubleshooting](troubleshooting.md).
+
+## Remove a project
+
+Keep this order:
+
+1. Finish the project's cards, or delete them. A running card cannot be deleted: let it finish or park.
+
+   ```sh
+   avalon get quests -l project=shop --state draft,queued,running,parked,awaiting_confirmation
+   avalon delete quest ID --reason "project removed"
+   ```
+
+2. Remove the entry `shop` from `~/.config/avalon/private/settings/projects.json`, and check the file as in [step 3](#3-register-the-project).
+3. Commit the settings: `git -C ~/.config/avalon/private commit -am "Remove shop"`.
+4. Remove the work copies and the branches `avalon/wt-…` that are left in the clone, as [above](#when-it-does-not-work). `git branch --list 'avalon/wt-*'` lists the branches. After that you can delete the clone.
+
+If you remove the entry first, waiting cards park with `unknown project shop`, and running ones wait. Both go on when the entry is back.

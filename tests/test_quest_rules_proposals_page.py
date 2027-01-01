@@ -33,12 +33,13 @@ def listing():
         'recently_closed': [proposal('p5', 'value', 'start', 'slots', 'wip', 2, 4, 'looser', 'Refused', reason='simulation FAIL: parked rate rose')]}}
 
 
-DRIVER = r'''
+DRIVER = qb.QUICK + r'''
 const { chromium } = require('playwright'), fs = require('fs'), [pagePath, dataPath, shots] = process.argv.slice(2);
 const DATA = JSON.parse(fs.readFileSync(dataPath, 'utf8')), posted = [];
 async function open(browser, width, P) {
   const page = await (await browser.newContext({viewport: {width, height: 900}})).newPage(), errors = [];
   page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(QUICK);
   await page.route('**/*', route => {
     const req = route.request(), path = new URL(req.url()).pathname, json = (o, s) => route.fulfill({status: s || 200, contentType: 'application/json', body: JSON.stringify(o)});
     if (path === '/quests') return route.fulfill({contentType: 'text/html', body: fs.readFileSync(pagePath, 'utf8')});

@@ -120,13 +120,16 @@ def _outcomes(started):
     import scheduler
     bad = {q['id'] for q in scheduler.load_quests() if q['id'] in started and q['state'] == 'parked'}
     try:
-        with open(os.path.join(paths.get('STATE'), 'scheduler-actions.jsonl'), encoding='utf-8') as f:
+        with open(os.path.join(paths.get('STATE'), 'scheduler-actions.jsonl'), encoding='utf-8', errors='replace') as f:
             for line in f:
-                a = json.loads(line)
-                if a.get('id') in started and a.get('action') in HARMFUL_ACTIONS and \
-                        datetime.datetime.strptime(a['ts'], TS_FMT) >= datetime.datetime.strptime(started[a['id']], TS_FMT):
-                    bad.add(a['id'])
-    except (OSError, ValueError):
+                try:
+                    a = json.loads(line)
+                    if a.get('id') in started and a.get('action') in HARMFUL_ACTIONS and \
+                            datetime.datetime.strptime(a['ts'], TS_FMT) >= datetime.datetime.strptime(started[a['id']], TS_FMT):
+                        bad.add(a['id'])
+                except (ValueError, KeyError, TypeError, AttributeError):      # a cut or foreign line: only that one is skipped
+                    continue
+    except OSError:
         pass
     return sorted(bad)
 

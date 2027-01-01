@@ -50,11 +50,49 @@ class TestSettings(Fresh):
         self.assertTrue(all(a['on'] for a in c['automations']))
         self.assertTrue(os.path.exists(so.config_store.path(so.NAME)))      # written to the settings repository, and followed from then on
 
+    def test_broken_file_is_not_taken_for_a_missing_one(self):
+        os.makedirs(os.path.join(self.state, 'conductor-ledgers'))             # an old host: a missing file would be seeded "all on"
+        with open(os.path.join(self.state, 'conductor-ledgers', 'dispatch.jsonl'), 'w') as f:
+            f.write(json.dumps({'ts': NOW - 7 * 86400}) + '\n')
+        p = so.config_store.path(so.NAME)
+        cases = (('{"mode": "enforce", "automations": [],}', 'not valid JSON'),
+                 ('{"mode": "enforced", "automations": []}', 'did you mean'), ('null', 'got null'))
+        with self.assertLogs('avalon.settings', 'WARNING') as logs:
+            for body, word in cases:
+                with self.subTest(body=body):
+                    with open(p, 'w') as f:
+                        f.write(body)
+                    c = so.settings()
+                    self.assertEqual((c['mode'], [a['id'] for a in c['automations'] if a['on']]), ('enforce', []))
+                    with open(p) as f:
+                        self.assertEqual(f.read(), body)
+                    for frm, unit in (('claude', 'avalon-improve'), ('hub', None)):
+                        r = so.resolve(frm, 'claude', None, FLOW, {}, c, unit=unit)
+                        self.assertFalse(r['valid'])
+                        self.assertIn(f'settings/{so.NAME} is broken', r['reason'])
+                        self.assertIn(word, r['reason'])
+                    for flow, env in ((dict(FLOW, request='q1'), {}), (FLOW, {'CLAUDECODE': '1'})):
+                        self.assertTrue(so.resolve('claude', 'claude', None, flow, env, c)['valid'])
+        self.assertEqual(len(logs.records), 1)                                 # one warning a day
+        self.assertEqual(len([r for r in self.log() if 'warning' in r]), 1)
+
+    def test_warning_stays_when_the_first_reader_drops_its_messages(self):
+        with open(so.config_store.path(so.NAME), 'w') as f:
+            f.write('{"mode": "enforce", "automations": [],}')
+        with mock.patch.object(so.schema_check.logging.Logger, 'warning'):      # like the quota refresh: stderr is thrown away
+            so.gate('usage', 'claude', None, FLOW)
+        so.gate('usage', 'claude', None, FLOW)
+        kept = [r['warning'] for r in self.log() if 'warning' in r]
+        self.assertEqual(len(kept), 1)
+        self.assertIn(f'settings/{so.NAME} is broken', kept[0])
+        self.assertIn('not valid JSON', kept[0])
+
     def test_existing_settings_gain_usage_off_without_changing_configured_automations(self):
         conf = so.defaults(on=True, mode='record')
         conf['automations'] = [a for a in conf['automations'] if a['id'] != 'usage']
-        with mock.patch.object(so, 'rjson', return_value=conf):
-            settings = so.settings()
+        with open(so.config_store.path(so.NAME), 'w') as f:
+            json.dump(conf, f)
+        settings = so.settings()
         self.assertEqual(settings['mode'], 'record')
         self.assertEqual([a['id'] for a in settings['automations'] if not a['on']], ['usage'])
 

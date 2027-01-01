@@ -1,7 +1,7 @@
 """One connected tool is enough, whichever it is: the shipped settings name claude, the machine only has gemini, codex or grok.
 Same fakes as test_single_vendor_e2e.py (the dispatch CLI, Git, pressure), but with the frozen scheduler.json (every vendor on the ladder,
 as shipped), the shipped model matrix and a roster shaped like `dispatch who` writes it. With every tool connected, nothing may change (this host)."""
-import _util  # noqa: F401  first: replaces HOME
+import _util  # first: replaces HOME
 import itertools, json, os, shutil, tempfile, unittest
 from unittest import mock
 
@@ -97,6 +97,7 @@ class OneTool(Base):
         self.settings = os.path.join(d, 'scheduler.json')
         self.configure(CFG)
         for p in (mock.patch.object(scheduler, 'HERE', d), mock.patch.object(qr, 'Popen', side_effect=self.fake_cli), mock.patch.object(qr, 'run', side_effect=self.fake_run),
+                  mock.patch.object(qr.test_sandbox, 'launch_line', _util.plain_launch_line),        # the work copy is made up
                   mock.patch.object(qr, '_alive', return_value=False), mock.patch.object(qr, '_kill'),
                   mock.patch.object(qr, 'BACKLOG', self.backlog), mock.patch.object(scheduler, 'BACKLOG', self.backlog),
                   mock.patch.object(scheduler, 'unmerged_count', return_value=0), mock.patch.object(scheduler, 'git_files', return_value=[]),

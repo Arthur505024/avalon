@@ -1,0 +1,99 @@
+{
+"_note": "Texts with Chinese or Japanese in public program files that are not in a language table; see tests/test_english_install.py. read = patterns that read old or Chinese text besides English; by language = the code around it chooses the language; names = names of languages and of the owner's agent; to do = an English install still meets it. Numbers count characters and only go down. One file per line with an empty line between: two branches that lower different files merge.",
+
+"hub-web/avalon/card_writer.py": {"to do": 4},
+
+"hub-web/avalon/decisions.py": {"to do": 165},
+
+"hub-web/avalon/test_util.py": {"test data": 12},
+
+"hub-web/i18n/__init__.py": {"names": 11},
+
+"hub-web/quality/shots.py": {"read": 27, "to do": 9},
+
+"hub-web/server.py": {"read": 45, "to do": 217},
+
+"orchestration/brief.py": {"read": 14, "by language": 66, "to do": 9},
+
+"orchestration/clock_shift.py": {"to do": 12},
+
+"orchestration/decide.py": {"to do": 62, "read": 12},
+
+"orchestration/drive_context.py": {"read": 9, "to do": 268},
+
+"orchestration/drive_jobs.py": {"to do": 99},
+
+"orchestration/drive_research.py": {"read": 30, "to do": 29},
+
+"orchestration/estimate.py": {"to do": 4},
+
+"orchestration/frontend_quality.py": {"to do": 19},
+
+"orchestration/frontend_rules.py": {"read": 6, "to do": 181},
+
+"orchestration/goals.py": {"to do": 5},
+
+"orchestration/goals_plan.py": {"to do": 52},
+
+"orchestration/heal.py": {"read": 56, "to do": 217},
+
+"orchestration/language.py": {"read": 12, "by language": 480},
+
+"orchestration/messages.py": {"by language": 439},
+
+"orchestration/node.py": {"to do": 34},
+
+"orchestration/quest_board.py": {"to do": 8},
+
+"orchestration/quest_requests.py": {"to do": 4},
+
+"orchestration/quest_runner.py": {"read": 64, "to do": 368},
+
+"orchestration/recheck.py": {"to do": 106},
+
+"orchestration/rescue.py": {"read": 7, "to do": 15},
+
+"orchestration/review_findings.py": {"read": 81},
+
+"orchestration/rules/blocked_replay.py": {"read": 5, "to do": 60},
+
+"orchestration/scheduler.py": {"to do": 9},
+
+"orchestration/sim/andon_replay.py": {"read": 21},
+
+"orchestration/sim/host_coupling.py": {"to do": 6},
+
+"orchestration/steps/build.py": {"read": 7},
+
+"orchestration/steps/crew.py": {"read": 4},
+
+"orchestration/steps/deploy.py": {"to do": 34},
+
+"orchestration/steps/goal_plan.py": {"to do": 121},
+
+"orchestration/steps/merge_verify.py": {"to do": 199},
+
+"orchestration/steps/read_remote.py": {"to do": 5},
+
+"orchestration/steps/review.py": {"to do": 4},
+
+"orchestration/steps/scope.py": {"to do": 17},
+
+"orchestration/test_rules.py": {"by language": 55},
+
+"orchestration/tests/test_failure_cause.py": {"test data": 48},
+
+"orchestration/tune.py": {"read": 15},
+
+"orchestration/xagent.py": {"names": 4},
+
+"skills/claude-usage/claude_usage.py": {"to do": 55},
+
+"skills/dispatch/dispatch": {"to do": 1364},
+
+"skills/dispatch/readiness.py": {"to do": 18},
+
+"skills/dispatch/vendors.py": {"to do": 52},
+
+"skills/jev/gate.py": {"read": 26, "to do": 13}
+}

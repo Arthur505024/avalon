@@ -94,14 +94,15 @@ def last_runs(state_dir, vendor, aliases):
 
 def read(state_dir, test_mode=False):
     with _layers(state_dir, test_mode):
-        cells = model_matrix.matrix()
+        cells = model_matrix.matrix(chosen=True)
     with _layers(state_dir, test_mode, mine=False):
-        base = model_matrix.matrix()
-    catalogue = model_catalogue.resolve()['vendors']
+        base = model_matrix.matrix(chosen=True)
+    catalogue, gone = model_catalogue.resolve()['vendors'], model_matrix.connections()[1]
     vendor_ids = list(dict.fromkeys(v for row in cells.values() for v in row))
     vendors, as_of = [], [v.get('as_of') for v in catalogue.values() if v.get('as_of')]
     for vid in vendor_ids:
-        info = catalogue.get(vid) or {}
+        # no public list yet: the models that the connected tool lists itself can be chosen, without an order
+        info = catalogue.get(vid) or {'unranked': [] if vid in gone else model_matrix._own_names(vid)[0]}
         roles, unranked = info.get('roles') or {}, info.get('unranked') or []
         vendors.append({'id': vid, 'connected': bool(roles or unranked), 'roles': roles, 'unranked': unranked,
                         'efforts': info.get('efforts') or [], 'source': info.get('source'),
@@ -129,7 +130,7 @@ def set_square(state_dir, body, test_mode=False):
             model_matrix.clear_cell(grade, vendor)
         else:
             model_matrix.set_cell(grade, vendor, value, effort)
-        return model_matrix.matrix()[grade][vendor]
+        return model_matrix.cell(grade, vendor)
 
 
 def reset(state_dir, test_mode=False):

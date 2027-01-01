@@ -1,6 +1,6 @@
 """Merge (here, or by a push), landing (wait until the remote merged it), and what to do when tests fail after a merge.
 Runner names are written R.<name>, also between functions of this file, because tests patch them on quest_runner."""
-import contextlib, fcntl, json, os, re, shlex
+import contextlib, fcntl, json, os, re, shlex, shutil, tempfile
 import quest_runner as R
 import wt_git
 
@@ -8,12 +8,18 @@ def _verifying_other(st):
     """Id of another card that is being verified on main (verify, or a running deploy). State files that cannot be read are skipped."""
     for qid in R.active():
         o = R.load(qid) if qid != st['id'] else None
-        if isinstance(o, dict) and (o.get('step') in ('verify', 'post') or (o.get('step') in ('deploy', 'final') and o.get('pid') and R._alive(o['pid']))):
+        if isinstance(o, dict) and _waits_elsewhere(o, st):
+            continue
+        if isinstance(o, dict) and (o.get('step') in ('verify', 'post') or (o.get('step') in ('deploy', 'final') and (pid := R.run_pid(o)) and R._alive(pid))):
             return qid
     return None
 
+def _waits_elsewhere(o, st):
+    """o waits for its owner's folder, maybe for days, and st works in another one: only cards of that folder wait with it."""
+    return o.get('folder_wait', 0) == o.get('step') and R._repo(o) != R._repo(st)
+
 def _merge_env_timeout(st, now, what, key, abort_cwd=None):
-    """Git hit a time limit in the merge: clean up, keep the branch and its review, try once more, then park as an environment problem."""
+    """Git hit a time limit or gave no answer in the merge: clean up, keep the branch and its review, try once more, then park as an environment problem."""
     if abort_cwd:
         with contextlib.suppress(R.subprocess.TimeoutExpired, OSError):
             R._git('merge', '--abort', cwd=abort_cwd)
@@ -57,6 +63,8 @@ def _refresh(st, head, now, slot=None):
     st.pop('fix_offer', None)                     # main is newer: compare its failures again
     st.update(step=R.next_step(st, 'refresh'), pid=None, refreshed=st['round'], refresh_head=head)
     R._launch_tests(st, st.get('files') or [], now, slot)
+    if not st.get('pid'):                         # the place of the tests is chosen in the next tick
+        R.cpu_queue.keep(st, 'refresh', now, R.BACKLOG)
     R._note(st, 'refresh', f'{fork[:12]} -> {head[:12]} ({n} commit(s))', now)
     R.save(st)
     return R._act(st, 'refresh', f'branch was {n} commit(s) behind main; merged main in, tests rerun before merging')
@@ -103,11 +111,24 @@ def _step_landing(st, task, cfg, quota_ok, now):
         return R._act(st, 'advance', f'new commits on {remote}/{br} ({r["sha"][:12]}); re-running scope and tests')
     return R._act(st, 'wait', wait)
 
+def _hooks_again(st, task, now):
+    """The question of the scope step about git hooks, asked again right before the push or merge: the project may have set core.hooksPath since then."""
+    names = R._changed_names(st, True)                         # None after a merge whose end was not saved: the branch is gone
+    if names is None and not st.get('merging'):
+        R.test_loops.unqueue(st)                               # once more, then park: the work copy may have been thrown away meanwhile
+        return _merge_env_timeout(st, now, f'git could not list the changed files of avalon/{st["wt"]}', 'hooks')
+    if hits := R.unnamed_hooks(st, task, names or []):
+        return R.park(st, 'scope check failed: files in a locked area: ' + ', '.join(f'{R.shown(f)} ({r})' for f, r in hits), now, cause='guard')
+    return None
+
 def _step_merge(st, task, cfg, quota_ok, now):
-    if remote := R._remote_mode(st):                           # remote mode only pushes
-        return R._push(st, remote, now)
+    remote = R._remote_mode(st)
+    if a := R.folder_hold(st, 'not pushing' if remote else 'not merging'):      # the owner works in that folder: leave it alone
+        return a
+    if remote:                                                 # remote mode only pushes
+        return _hooks_again(st, task, now) or R._push(st, remote, now)
     if waiting := st.get('refresh_wait'):
-        head = (R._rgit(st, 'rev-parse', 'HEAD') or '').strip()
+        head = R.main_head(st)
         if not head or head == st.get('refresh_head'):
             return R.test_loops.unqueue(st) or R._act(st, 'wait', waiting)   # main is broken too: wait until it moves
         if R.ROOM is not None and not R.ROOM(st):
@@ -115,12 +136,14 @@ def _step_merge(st, task, cfg, quota_ok, now):
     other = R._verifying_other(st)
     if other:                                                  # one at a time: the tests of card A must not see the change of card B
         return R.test_loops.unqueue(st) or R._act(st, 'wait', f'waiting for {other} to finish verifying on main before merging')
+    if a := _hooks_again(st, task, now):
+        return a
     return R._with_cpu(st, cfg, now, lambda slot: R._merge_with_slot(st, now, slot))     # the tests after the merge need a test slot
 
 def _merge_with_slot(st, now, slot):
     repo = R._repo(st)
     try:
-        base = (R._rgit(st, 'rev-parse', 'HEAD') or '').strip()
+        base = R.main_head(st)
         sha = _merge_done(st)
     except R.subprocess.TimeoutExpired:
         return _merge_env_timeout(st, now, 'reading main HEAD before merge timed out', 'merge:head')
@@ -138,7 +161,7 @@ def _merge_with_slot(st, now, slot):
     st['merging'] = base                                       # saved first, so that a later tick finds the merge; empty = main unreadable
     R.save(st)
     try:
-        r = R.run([R.DISPATCH, 'wt', 'merge', st['wt'], '--dir', repo], capture_output=True, text=True, timeout=300, env=R._git_env())
+        r = R.run([R.DISPATCH, 'wt', 'merge', st['wt'], '--dir', repo, '--request', st['id'], *R.branch_args(st)], capture_output=True, text=True, timeout=300, env=R._git_env())
     except R.subprocess.TimeoutExpired:
         return _merge_env_timeout(st, now, 'git merge command timed out', f'merge:{base or "main"}', repo)
     st.pop('merge_env_retry', None)
@@ -152,9 +175,10 @@ def _merge_with_slot(st, now, slot):
     return _merged(st, _merge_point(st, base), now, slot)
 
 def _merge_point(st, base):
-    """First merge commit on main after base that names this work copy. Not the present HEAD: others may commit while dispatch cleans up."""
-    mine = (R._rgit(st, 'log', '--merges', '--first-parent', '--reverse', '--format=%H', f'--grep={st["wt"]}',
-                 f'{base}..HEAD' if base else 'HEAD') or '').split()
+    """First merge with the work copy's branch line, in the subject or body. Card titles may mention other work copies."""
+    branch_line = f"^Merge branch 'avalon/{st['wt']}'$"
+    mine = (R._rgit(st, 'log', '--merges', '--first-parent', '--reverse', '--format=%H', f'--grep={branch_line}',
+                 f'{base}..{R.main_ref(st)}' if base else R.main_ref(st)) or '').split()
     return mine[0] if mine else None
 
 def _merge_done(st):
@@ -163,7 +187,7 @@ def _merge_done(st):
     if not (base := st.get('merging')):
         return None
     tip = R._rgit(st, 'for-each-ref', '--format=%(objectname)', f'refs/heads/avalon/{st["wt"]}')
-    if tip is None or tip.strip() and R._rgit(st, 'merge-base', '--is-ancestor', tip.strip(), 'HEAD') is None:
+    if tip is None or tip.strip() and R._rgit(st, 'merge-base', '--is-ancestor', tip.strip(), R.main_ref(st)) is None:
         return None
     return _merge_point(st, base)
 
@@ -176,8 +200,13 @@ def _merged(st, sha, now, slot):
     R._clear_verify(st)                                          # results of an earlier undo must not be read as this run
     R._note(st, 'merged', st['merge_sha'] or '', now)
     R.save(st)
-    repo, test_cmd = R._repo(st), R._proj(st)['test']
-    reused = R.test_loops.same_tree(st, repo, R.state_dir('logs'), R._note, now) or R.launch(st, shlex.split(test_cmd), cwd=repo, now=now, slot=slot, full=test_cmd == 'tests/run.sh')
+    if not (reused := R.test_loops.same_tree(st, R._repo(st), R.state_dir('logs'), R._note, now)):
+        cwd, err = R.main_copy(st, sha or R.main_ref(st))
+        if err:                                                  # no log yet: the next tick starts at _verify_suite
+            st.pop('full_tree', None)
+            a = _no_copy(st, err, now)
+            return dict(a, action='merge') if a['action'] == 'wait' else a      # the merge itself is done
+        R.launch(st, R.main_cmd(st), cwd=cwd, now=now, slot=slot, full=not R.runs_whole(st))
     st.pop('full_tree', None)                                    # the tree tested on the branch counts for this one merge only
     R.save(st)
     return R._act(st, 'merge', f'merged {st["wt"]} at {st["merge_sha"]}; ' + (R.test_loops.SAME_TREE if reused else 'tests launched on main'))
@@ -208,10 +237,15 @@ def quarantined():
     except (OSError, ValueError):
         return {}
 
+def _listed(st, tid):
+    """The name of a test in the quarantine list: with its project, unless that is Avalon itself. Two projects can have a test of the same name."""
+    name = st.get('project') or R.projects.DEFAULT
+    return tid if name == R.projects.DEFAULT else f'{name}:{tid}'
+
 def quarantine(tids, st, card, why, now):
     d = R.quarantined()
     for t in tids:
-        d.setdefault(t, {'since': int(now), 'quest': st['id'], 'card': card, 'why': why})
+        d.setdefault(_listed(st, t), {'since': int(now), 'quest': st['id'], 'card': card, 'why': why})
     os.makedirs(R.paths.STATE, exist_ok=True)
     tmp = os.path.join(R.paths.STATE, f'{R.QUARANTINE}.{os.getpid()}.tmp')
     with open(tmp, 'w') as f:
@@ -224,7 +258,7 @@ def _blocking(st, text):
     if not tids:
         return None
     q, mine = R.quarantined(), R._own_tests(st, tids)
-    return [t for t in tids if t in mine or t not in q]
+    return [t for t in tids if t in mine or _listed(st, t) not in q]
 
 # Public edition: no card for tests this quest did not break; the owner decides. A ready card file waits in the state folder and the
 # quest's summary gives the command that opens it (fix_note). The brief is in the interface language: a card without one never starts.
@@ -250,18 +284,24 @@ def _offer_fix(tids, why, st):
     offer = st.setdefault('fix_offer', {})
     offer.update({t: why for t in tids if why == 'pre-existing' or t not in offer})
     what, reason, steps, see, limit = FIX_BRIEF[R.projects.interface_language()]
-    name, scope = st.get('project') or R.projects.DEFAULT, ['orchestration/', 'tests/']
-    if name != R.projects.DEFAULT:              # another project's layout is unknown here: all of it
-        scope = [p for p in (R._rgit(st, 'ls-tree', '--name-only', 'HEAD') or '').splitlines() if re.fullmatch(r'\w[\w .-]*', p)] or ['tests/']
+    name, scope = st.get('project') or R.projects.DEFAULT, _fix_scope(st, ['orchestration/', 'tests/'])
     names = ' '.join(offer)
     card = {'project': name, 'title': f'Fix {" and ".join(k for k in SEEN if k in offer.values())} test(s): {names}'[:200], 'origin': f'quest {st["id"]}',
             'priority': 'P1', 'grade': 'simple', 'note': f'Seen at {st.get("merge_sha") or st.get("refresh_head")}: {_offered(offer)}',
             'brief': {'what': what, 'why': reason, 'steps': steps, 'see': [see], 'scope': limit},
             'contract': {'done_when': f'{names} pass every time on main', 'allowed_paths': scope, 'max_diff_lines': 150,
-                         'verify': f'{R._proj(st)["test"]} passes three times in a row', 'wide_scope_why': 'the cause of the failing tests is not known yet'}}
+                         'verify': f'{R._proj(st)["test"]} passes three times in a row', 'wide_scope_why': WIDE_WHY}}
     path = _offer_path(st)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     nightly.wjson(path, card)
+
+WIDE_WHY = 'the cause of the failing tests is not known yet'
+
+def _fix_scope(st, core):
+    """What a card that repairs tests may change: core in Avalon itself; the layout of another project is unknown here, so all of it."""
+    if (st.get('project') or R.projects.DEFAULT) == R.projects.DEFAULT:
+        return core
+    return [p for p in (R._rgit(st, 'ls-tree', '--name-only', R.main_ref(st)) or '').splitlines() if re.fullmatch(r'\w[\w .-]*', p)] or ['tests/']
 
 def _offer_path(st):
     return os.path.join(R.paths.STATE, 'fix-quests', f'{st["id"]}.json')
@@ -283,21 +323,102 @@ def fix_note(st):
     cmd = shlex.join([os.path.join(R.paths.CORE, 'bin', 'avalon'), 'apply', '-f', _offer_path(st)])
     return f'to open a quest that fixes them, run `{cmd}`; {_offered(offer, 90)}'
 
+def backlog_with(path, task):
+    """nightly.backlog_read, for a writer that adds to or changes a card it has already read: a missing list starts with that card."""
+    import nightly
+    return nightly.backlog_read(path) if os.path.exists(path) or not task else {'tasks': [dict(task)]}
+
+
+def card_gone(qid):
+    """The tick did not see this card: is it really gone? Asks the Backlog as it is now, because the tick may have read a broken one.
+    A Backlog that is missing or no task list says nothing about a card, so it is not known to be gone."""
+    import nightly
+    path = R.BACKLOG or nightly.BACKLOG
+    try:
+        return os.path.exists(path) and all(t.get('id') != qid for t in nightly.backlog_read(path)['tasks'])
+    except ValueError:
+        return False
+
+
+def _unfinished():
+    return os.path.join(R.paths.STATE, 'quest-runs', 'unfinished')
+
+
+_SEEN = (None, {})      # (path, {id: card}) of the Backlog as the tick read it, set by finish_kept()
+
+
+def _missing_list(path, qid):
+    """The list to start when the Backlog is gone at a close: the cards this tick has read, so that the other running cards do not
+    look removed at the next tick; without them, only the closed card."""
+    seen = _SEEN[1] if _SEEN[0] == path and qid in _SEEN[1] else {qid: {'id': qid, 'title': (R.load(qid) or {}).get('title') or qid}}
+    return {'tasks': [dict(t) for t in seen.values()]}
+
+
+def _finish_once(path, qid, result):
+    """finish_task on a private copy, under the Backlog lock: the file is read once and replaced once, so it cannot turn unreadable
+    between a check and the write, with the result lost in silence. Raises ValueError, file untouched, when it is no task list."""
+    import nightly
+    with open(f'{path}.lock', 'a') as lk, tempfile.TemporaryDirectory() as tmp:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        data = nightly.backlog_read(path) if os.path.exists(path) else _missing_list(path, qid)
+        copy = os.path.join(tmp, 'tasks.json')
+        nightly.wjson(copy, data)
+        R.finish_task(copy, qid, **result)
+        if (new := nightly.backlog_read(copy)) != data:
+            nightly.wjson(path, new)
+
+
+def finish_or_keep(qid, **result):
+    """finish_task; while the Backlog cannot be read, keep what it would write, for finish_kept()."""
+    import nightly
+    kept = os.path.join(_unfinished(), f'{qid}.json')
+    try:
+        _finish_once(R.BACKLOG or nightly.BACKLOG, qid, result)
+    except ValueError:
+        os.makedirs(_unfinished(), exist_ok=True)
+        nightly.wjson(kept, result)
+        return
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(kept)
+
+
+def finish_kept(tasks_by_id=None):
+    """Write the kept closing results once the Backlog can be read; a card that runs again drops its old one. Returns a close or park
+    action for each result, also one that has to wait longer: the tick has read these cards as open, and must not start them again."""
+    global _SEEN
+    import nightly
+    _SEEN, acts = (R.BACKLOG or nightly.BACKLOG, tasks_by_id or {}), []
+    names = os.listdir(_unfinished()) if os.path.isdir(_unfinished()) else []
+    for name in sorted(n for n in names if n.endswith('.json')):
+        with contextlib.suppress(Exception):     # one bad record stays for the next tick and stops nothing
+            qid, kept = name[:-len('.json')], os.path.join(_unfinished(), name)
+            if qid in R.active():
+                os.remove(kept)
+                continue
+            result = nightly.rjson(kept)
+            why = result.get('paused')
+            acts.append(R._act({'id': qid, 'step': 'parked' if why else 'done'}, 'park' if why else 'close', why or result.get('summary') or ''))
+            finish_or_keep(qid, **result)
+    return acts
+
+
 def open_test_card(tids, why, st, now, priority='P2'):
     """Open a card for test failures that are not this card's fault: unstable, or already broken on main (P0: they hold up every card). An open
-    card for
-    the same tests is used again. Returns its id. The public edition opens none: _offer_fix writes a card file, fix_note shows the command."""
+    card of the same project for the same tests is used again. Returns its id. The public edition opens none: _offer_fix writes a card file, fix_note
+    shows the command."""
     if _public():
         return _offer_fix(tids, why, st)
     import nightly
     path, key, pre = R.BACKLOG or nightly.BACKLOG, ' '.join(sorted(tids)), why == 'pre-existing'
+    proj = st.get('project') or R.projects.DEFAULT
     with open(f'{path}.lock', 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        d = nightly.rjson(path) or {}
+        d = nightly.backlog_read(path)       # a broken file raises and is left as it is
         tasks = d.setdefault('tasks', [])
-        old = next((t for t in tasks if t.get('test_fix') == key and t.get('status') != 'done'), None)
+        old = next((t for t in tasks if t.get('test_fix') == key and t.get('status') != 'done' and (t.get('project') or R.projects.DEFAULT) == proj), None)
         # the cause can be code or settings, so the scope is more than tests
         what, see, scope = (('主線上有測試在這次合併前就已失敗,擋住所有上線與每張卡的測試,要修好讓主線恢復綠燈', '排程頁上這張卡完成後,主線測試恢復全部通過', ['orchestration/', 'tests/']) if pre else ('有測試偶爾失敗、重跑會過,已先隔離,要把它改成穩定通過再解除隔離', '排程頁上這張卡完成後,隔離清單裡不再有這幾個測試', ['tests/']))
+        scope = _fix_scope(st, scope)
         brief = {'what': what, 'why': '主線紅燈或測試不穩時,上線與正常的合併都會被擋下或誤判', 'see': [see], 'scope': '只修這幾個失敗的測試與它們直接牽涉的地方', 'steps': ['在主線上重跑這幾個測試確認失敗原因', '修正造成失敗的程式、設定或測試', '整套測試連跑三次都通過']}
         if old:
             priority == 'P0' != old.get('priority') and (old.update(priority='P0', brief=old.get('brief') or brief, contract=dict(
@@ -311,6 +432,9 @@ def open_test_card(tids, why, st, now, priority='P2'):
                                          'waits, no wall-clock bounds); the test ids are removed from the quarantine list', 'allowed_paths': scope,
                             'verify': 'tests/run.sh passes three times in a row', 'max_diff_lines': 150},
                'note': f'Opened by the scheduler: {when}, these tests failed on main ({why}, baseline {st.get("baseline_sha") or st.get("refresh_head")}).'}
+        if proj != R.projects.DEFAULT:                       # it works in the repository where the tests fail, and runs the tests of that project
+            new['project'] = proj
+            new['contract'].update(verify=f'{R._proj(st)["test"]} passes three times in a row', wide_scope_why=WIDE_WHY)
         tasks.append(new)
         nightly.wjson(path, d)
         return new['id']
@@ -321,7 +445,13 @@ def _detached_wt(st, tag, rev=None):
     cwd = os.path.join(R.paths.WORKTREES, f'{tag}-{st["id"]}')
     git = lambda *a: wt_git.run(R._repo(st), 'worktree', *a, runner=R.run, timeout=120)
     try:
-        git('remove', '--force', cwd)
+        r = git('remove', '--force', '--force', cwd)   # twice: also one that a stopped "add" left locked
+        if r.returncode and os.path.isdir(cwd) and not os.path.islink(cwd):   # git gave up on it, for example on a folder the tests made read-only
+            for top, _, _ in os.walk(cwd):
+                with contextlib.suppress(OSError):
+                    os.chmod(top, 0o700)
+            shutil.rmtree(cwd, ignore_errors=True)
+            git('remove', '--force', '--force', cwd)
         if rev is None:
             return cwd, None
         r = git('add', '--detach', '--force', cwd, rev)
@@ -330,6 +460,36 @@ def _detached_wt(st, tag, rev=None):
     except OSError as e:
         return cwd, str(e)
     return cwd, ((r.stderr or '').strip()[-300:] or 'git worktree add failed') if r.returncode else None
+
+def main_copy(st, rev):
+    """A temporary work copy of main at rev for a test run, which may write into its folder: (path, None), or (path, why it could not be made)
+    with the failures in a row in st['copy_fails']. Whoever sees the end of the run calls drop_main_copy; a park does it too."""
+    st['main_copy'] = True                     # first, so that a half-made one is removed too
+    cwd, err = R._detached_wt(st, 'main', rev)
+    if not err:
+        st.pop('copy_fails', None)
+        return cwd, None
+    drop_main_copy(st)
+    st['copy_fails'] = st.get('copy_fails', 0) + 1
+    return cwd, f'no temporary work copy of main {rev[:12]} to run the tests in ({err[:200]})'
+
+def drop_main_copy(st):
+    if st.pop('main_copy', None):
+        R._detached_wt(st, 'main')
+
+def copy_failed(st, why, now, give_up):
+    """main_copy failed: wait for the next tick once, then give_up(text). An environment problem, never a failed test."""
+    if st['copy_fails'] > 1:
+        del st['copy_fails']
+        return give_up(f'{why} twice')
+    st['pid'] = None
+    R._note(st, 'copy-retry', why, now)
+    R.save(st)
+    return R._act(st, 'wait', f'{ENV_TEXT}: {why}; retrying once')
+
+def _no_copy(st, err, now):
+    return R.copy_failed(st, err, now, lambda why: R._undo_merge(
+        st, f'{ENV_TEXT}: tests on main after merge could not be started, {why}', 'not caused by this card', now, cause='timeout'))
 
 def _refresh_timed_out(rc, text):
     return rc in ('timeout', 124) or re.search(r'Timeout \(0:[\d:.]+\)!|Timeout: test limit ', text)
@@ -357,6 +517,12 @@ def clear_refresh_check(st):
     st.pop('refresh_tests', None)
     if st.pop('refresh_running', None):
         R._detached_wt(st, 'refresh')
+    if st.get('verify_phase') == 'baseline' and (R._rc(st) is not None or R.test_sandbox.not_run(st)):      # parked with the comparison run over, or never started
+        R._detached_wt(st, 'baseline')
+    if st.get('main_copy'):                    # parked while the tests on main run: nothing may write into the copy any more
+        if st.get('pid') and R._rc(st) is None:
+            R._kill(R.run_pid(st))
+        drop_main_copy(st)
 
 ENV_TEXT = 'environment (host busy or test process lost), not this card'
 
@@ -409,7 +575,7 @@ def _refresh_check(st, cfg, now, task=None):
             cwd, err = R._detached_wt(st, 'refresh', head)
             if err:                            # no checkout of main: not the card's fault
                 return _main_env(st, cfg, now, task, f'{" ".join(tids)} (could not check out main {head[:12]}: {err})', head, later=True)
-            cmd = shlex.join(shlex.split(R._proj(st)['test']) + [a for t in tids for a in ('-k', t)])
+            cmd = shlex.join(R.main_cmd(st, tids))
             try:
                 R.launch(st, ['bash', '-c', R._harness_cmd(st, cmd, cwd, '.refresh')], cwd=cwd, now=now, slot=slot)
             except OSError as e:
@@ -442,9 +608,9 @@ def _refresh_check(st, cfg, now, task=None):
     return R._act(st, 'wait', st['refresh_wait'])
 
 def _verify_run(st, cfg, now, phase, tids):
-    """Failures on main outside this card's files. rerun = again on main; baseline = on the version before the merge. Needs a test slot."""
+    """Failures on main outside this card's files. rerun = again on the merge; baseline = on the version before it. Needs a test slot."""
     def go(slot):
-        cmd, cwd = shlex.split(R._proj(st)['test']) + [a for t in tids for a in ('-k', t)], R._repo(st)
+        cmd = R.main_cmd(st, tids)
         if phase == 'baseline':
             cwd, err = R._detached_wt(st, 'baseline', f'{st["merge_sha"]}^1')
             if err:                            # no checkout of the old version: environment, try again next tick
@@ -458,6 +624,10 @@ def _verify_run(st, cfg, now, phase, tids):
                                      f'not caused by this card: {" ".join(tids)[:300]}', now, cause='timeout')
             st['baseline_sha'] = (wt_git.run(cwd, 'rev-parse', 'HEAD', runner=R.run, timeout=30).stdout or '').strip() or None
             cmd = cmd if (h := R._harness_cmd(st, shlex.join(cmd), cwd, '.baseline')) == shlex.join(cmd) else ['bash', '-c', h]  # with a time limit
+        else:
+            cwd, err = R.main_copy(st, st.get('merge_sha') or R.main_ref(st))
+            if err:                            # verify_next is still set: the next tick comes back here
+                return _no_copy(st, err, now)
         st.update(verify_phase=phase, pid=None, log=None)      # drop the last log: if the start fails, the next tick must not judge by it
         st.pop('verify_next', None)
         R.launch(st, cmd, cwd=cwd, now=now, slot=slot)
@@ -474,7 +644,7 @@ def _verify_run(st, cfg, now, phase, tids):
     return R._with_cpu(st, cfg, now, go)
 
 def _clear_verify(st):
-    for k in ('verify_phase', 'verify_tests', 'verify_next', 'baseline_sha', 'verify_env_retry', 'verify_errors'):
+    for k in ('verify_phase', 'verify_tests', 'verify_next', 'baseline_sha', 'verify_env_retry', 'verify_errors', 'held_rc'):
         st.pop(k, None)
 
 def _verify_suite(st, cfg, now):
@@ -483,9 +653,11 @@ def _verify_suite(st, cfg, now):
         R._keep_reverted_branch(st, now)
         return R.park(st, f'merge point {sha} is no longer in main or was reverted; merge undone, nothing to verify', now, rollback=True)
     def go(slot):
-        cmd = R._proj(st)['test']
         st.pop('verify_phase', None)
-        R.launch(st, shlex.split(cmd), cwd=R._repo(st), now=now, slot=slot, full=cmd == 'tests/run.sh')
+        cwd, err = R.main_copy(st, sha or R.main_ref(st))
+        if err:
+            return _no_copy(st, err, now)
+        R.launch(st, R.main_cmd(st), cwd=cwd, now=now, slot=slot, full=not R.runs_whole(st))
         R._note(st, 'verify-relaunch', st.get('merge_sha') or '', now)
         R.save(st)
         return R._act(st, 'verify', 'no finished test run on main for this merge; tests launched on main')
@@ -495,12 +667,14 @@ LANDING_ERRORS_MAX = 3
 
 def landing_error(st, why, now):
     """The runner failed during a merge or the check after it: the code may be on main unverified, so do not just park. Try again next tick;
-    the 3rd time a card in verify is undone and parked; in merge: None (the caller parks; merging stays for a resume). Other steps: None."""
+    the 3rd time a card in verify is undone and parked; in merge: None (the caller parks; merging stays for a resume). Other steps: None.
+    A Backlog that cannot be read (nightly.backlog_read, so no fix card) is not counted: a card in verify waits for the file."""
     verify = st.get('step') == 'verify'
     if not verify and not (st.get('step') == 'merge' and st.get('merging')):
         return None
-    st['verify_errors'] = st.get('verify_errors', 0) + 1
-    if st['verify_errors'] >= LANDING_ERRORS_MAX:
+    unread = verify and 'cannot read the Backlog' in why
+    st['verify_errors'] = st.get('verify_errors', 0) + (not unread)
+    if not unread and st['verify_errors'] >= LANDING_ERRORS_MAX:
         return R._undo_merge(st, f'{why}, {LANDING_ERRORS_MAX} times; tests on main could not be run', 'not caused by a test', now, cause='crash') if verify else None
     R._CTX.pop(st['id'], None)
     R._note(st, 'landing-error', why, now)
@@ -508,21 +682,39 @@ def landing_error(st, why, now):
         R.save(st)
     return R._act(st, 'wait', f'{why}; retrying next tick, the card is not parked while its change may be on main')
 
+def _passed_on_main(st):
+    """All tests passed after the merge: main_tree for Avalon itself. Another project has no record in its log; the run was on its merge, so the deploy
+    step finds that tree in full_verified."""
+    if not R.branch_args(st):
+        return R.test_loops.main_pass(st, R._repo(st))
+    if st.get('merge_sha'):
+        st['full_verified'] = R.test_loops.tree(R._repo(st), st['merge_sha'])
+    return None
+
 def _step_verify(st, task, cfg, quota_ok, now):
     phase, tids = st.get('verify_phase'), st.get('verify_tests') or []
     if st.get('verify_next'):                               # waited for a test slot last time
         return _verify_run(st, cfg, now, st['verify_next'], tids)
     if not st.get('log'):                                   # no log, so no test has run: not a failure. A rerun or comparison repeats that phase
+        st.pop('held_rc', None)
         return _verify_run(st, cfg, now, phase, tids) if phase and tids else _verify_suite(st, cfg, now)
-    lost = not R._alive(st.get('pid')) and R._rc(st) is None     # ask for the process first: past the limit poll only says timeout (and ends it)
-    if (rc := R.poll(st, R._test_poll_s(st), now)) is None:
+    held = st.get('held_rc')                                 # the run is over, but the folder was not free for an undo
+    lost = held is None and not R._alive(R.run_pid(st)) and R._rc(st) is None     # ask for the process first: past the limit poll only says timeout (and ends it)
+    if (rc := R.poll(st, R._test_poll_s(st), now) if held is None else held) is None:
         return None
+    R.drop_main_copy(st)
+    passed = rc == 0 and (not phase or phase == 'rerun' and R.runs_whole(st))      # all tests, and not one failed: not so when only known failures are left
     if lost and rc == 'timeout':
         rc = 'died'
     if rc == 'died' and not phase and st.get('verify_env_retry') != 'suite':     # process gone (reboot): environment, run the suite once more
         st.update(verify_env_retry='suite', pid=None, log=None)
         R._note(st, 'verify-env-retry', 'the run on main ended without an exit code', now)
         return _verify_suite(st, cfg, now)
+    if rc != 0:                                              # the tests ran in a copy, but an undo needs the owner's folder
+        st['held_rc'] = rc
+        if a := R.folder_hold(st, 'the tests after the merge failed; the result is judged once the folder is free'):
+            return a
+        del st['held_rc']
     text, note = R._tail(st['log'], R.ALL_LINES), ''
     if phase in ('rerun', 'baseline') and ((timed_out := _refresh_timed_out(rc, text)) or not isinstance(rc, int)):
         if phase == 'baseline':
@@ -545,6 +737,14 @@ def _step_verify(st, task, cfg, quota_ok, now):
                                f'rc={rc}; failed there: {" ".join(sorted(failed))[:200]}' + (f'; P0 fix card {card} for the pre-existing ones' if card else ''), now)
         note = f'pre-existing failure(s) also on the pre-merge commit {at[:12]}, not reverted; {f"P0 fix card {card}" if card else NO_CARD}: {" ".join(tids)[:300]}'
     elif phase == 'rerun':
+        if rc != 0 and R.runs_whole(st):                     # the whole command ran again: judged like the first run, so another test that fails now counts too
+            block = R._blocking(st, text)
+            if not block and block is not None:
+                rc = 0
+            elif not block or R._own_tests(st, block):
+                return R._undo_merge(st, f'tests on main after merge failed again on rerun ({rc})', f'last lines: {R._tail(st["log"], 10)[-500:]}', now)
+            else:
+                tids = block
         if rc != 0:
             return _verify_run(st, cfg, now, 'baseline', tids)
         card = R.open_test_card(tids, 'flaky', st, now)
@@ -566,7 +766,7 @@ def _step_verify(st, task, cfg, quota_ok, now):
         st['landed'] = f'{live} ({offered})'
     c = task.get('contract') or {}
     nxt = R.next_step(st, 'ok') if c.get('post_merge') or (c.get('live_checks') and not R._deploys(st)) else R._to_deploy(st, task, now) if R._deploys(st) else 'done'
-    st.update(step=nxt, pid=None, log=None, main_tree=R.test_loops.main_pass(st, R._repo(st)) if rc == 0 and not phase else None, **({'live_checks': c['live_checks']} if c.get('live_checks') else {}))
+    st.update(step=nxt, pid=None, log=None, main_tree=_passed_on_main(st) if passed else None, **({'live_checks': c['live_checks']} if c.get('live_checks') else {}))
     R._note(st, 'verified', '', now)
     R.save(st)
     return R._act(st, 'advance', (note or 'tests passed on main') + (f'; {nxt} next' if nxt != 'done' else ''))

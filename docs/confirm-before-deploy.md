@@ -4,9 +4,9 @@ Status: **experimental**
 
 A card can stop after its merge and wait for you before it is deployed. You look at the result and then let it go live, or undo it. This is meant for changes to how something looks, which tests do not judge.
 
-It only matters for a project that has a [`deploy`](settings/projects.md) command.
+It only matters for a project that has a [`deploy`](settings/projects.md) command. On this page `main` means the project's `default_branch`, whatever its name is.
 
-> You answer on the site, and a local install has no browser sign-in yet. **On a local install do not use this:** the card would wait for ever, and hold back every other deploy of the project.
+> You answer on the site. On a local install, [`avalon open`](install.md#good-to-know) signs your browser in. There is no command for the answer, and until you give it the card holds back every other deploy of the project.
 
 ## Switch it on
 
@@ -34,7 +34,7 @@ For your own projects "left out" therefore means "does not wait".
 
 An answer counts for one merge. If the card is undone and merged again, it waits for a new answer.
 
-While a card waits here, its change is already on `main`. Another deploy would publish it too. So other cards of the same project are built, tested and merged as usual, but wait before their deploy with `an unconfirmed visual change is on main`.
+While a card waits here, its change is already on `main`. Another deploy would publish it too. So other cards of the same project are built, tested and merged as usual, but wait before their deploy with `an unconfirmed visual change is on main`. They hold no slot meanwhile ([Blocked cards](blocked-queue.md)).
 
 They wait in the same way while a rejected change could not be undone. That ends when a commit undoes the merge (with git's line `This reverts commit <merge>`), when the card is merged again, when you confirm that merge after all, or when the card is closed.
 
@@ -45,7 +45,7 @@ restarts the web server, because any restart loads the pages from the code folde
 
 ### Restart after a change of the engine
 
-The site also keeps engine files in memory. When `main` has another version of one, the scheduler restarts the site once (`orchestration/site_restart.py`). It waits until no card is between merge and deploy, no change waits for your answer, and the site runs no job. It uses the deploy script and a
+The site also keeps engine files in memory. When `main` has another version of one, the scheduler restarts the site once (`orchestration/site_restart.py`). It waits until no card is between merge and deploy, no change waits for your answer, the main checkout has no uncommitted changes (`backlog/tasks.json` and untracked files do not count), and the site runs no job. It uses the deploy script and a
 test slot, and in the meantime no card merges or deploys. If the site does not come back, the merges since the last good deploy are undone. The result is a line `site-restart` or `site-restart-failed` in `<state>/scheduler-actions.jsonl`. `scheduler.off` stops this too.
 
 ### The answer over HTTP

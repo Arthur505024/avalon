@@ -31,13 +31,15 @@ A public file must not need a private one. If you import such a module, do it in
 
 ## The board of an installed site
 
-There is no browser sign-in for a local install. A program that sends the token from `<state>/local-token` in the header `X-Avalon-Local` may read `/api/quest-board` and `/api/quest/<id>`, and can change nothing:
+`avalon open` signs your browser in ([how](security-model.md#the-site)). A program that sends the token from `<state>/local-token` in the header `X-Avalon-Local` may only read `/api/quest-board` and `/api/quest/<id>`:
 
 ```sh
 curl -s -H "X-Avalon-Local: $(cat ~/.local/share/avalon/state/local-token)" http://127.0.0.1:8790/api/quest-board
 ```
 
 If there are cards but the scheduler has not run yet, the answer is `503`.
+
+An installed site does its background work, such as trimming its log files and closing goal talks that were left idle, on any port. Demo mode does not.
 
 ## Sign-in through Cloudflare Access
 

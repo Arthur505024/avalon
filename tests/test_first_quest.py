@@ -76,7 +76,7 @@ class FirstQuest(unittest.TestCase):
         self.write(os.path.join(home, '.local', 'bin', 'claude'), CLAUDE, 0o755)
         reset = lambda h: time.strftime('%b %d, %I:%M%p (UTC)', time.gmtime(demo.NOW + h * 3600))     # noqa: E731
         self.env = {'PATH': os.pathsep.join([os.path.join(home, '.local', 'bin'), os.path.dirname(sys.executable), '/usr/bin', '/bin']),
-                    'HOME': home, 'TMPDIR': self.tmp, 'LANG': 'C.UTF-8', 'PYTHONPATH': guard, 'PYTHONDONTWRITEBYTECODE': '1',
+                    'HOME': home, 'TMPDIR': self.tmp, 'LANG': 'C.UTF-8', 'https_proxy': 'http://127.0.0.1:1', 'PYTHONPATH': guard, 'PYTHONDONTWRITEBYTECODE': '1',
                     'BOOT_BAD': os.pathsep.join(OFF_LIMITS), 'BOOT_LOG': self.refused, 'BOOT_NOW': str(demo.NOW),
                     'FAKE_CALLS': self.calls_log, 'FAKE_LINE': LINE,
                     'FAKE_USAGE': f'Current session: 10% used · resets {reset(3)}\nCurrent week (all models): 10% used · resets {reset(72)}'}

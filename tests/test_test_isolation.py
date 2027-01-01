@@ -19,6 +19,8 @@ ALLOWED = {
         (1, '唯一比對正式 scheduler.json 的結構(只看鍵與型別,不比數值),防凍結複本與正式檔走樣'),
     ('test_decide.py', 'test_shipped_policy_shape'):
         (1, '唯一比對正式 policy.json 的結構(鍵在不在、型別、試探率上限)'),
+    ('test_engine_release.py', 'setUpClass'):
+        (1, '用正式 engine-files.json 真的匯出一次,驗匯出版能被節點與例行檢查使用:這是在驗出貨檔本身'),
     ('test_model_matrix.py', 'test_shipped_roles_only_and_scheduler_default'):
         (2, '正式 model-matrix.json 只能用角色、且廠商要跟 model-catalogue.json 一致:這是在驗出貨檔本身'),
     ('test_model_matrix.py', 'test_layers_clear_and_reset'):
@@ -103,8 +105,13 @@ class TestNoLiveConfigReads(unittest.TestCase):
                          + '\n'.join(f'  {f}:{n}: {c}' for f, n, c in bad))
 
     def test_allow_list_entries_still_exist(self):
+        has_engine_manifest = os.path.isfile(os.path.join(_util.CORE, 'orchestration', 'engine-files.json'))
         for (base, func), (limit, reason) in ALLOWED.items():
-            found = [h for h in scan(f'{HERE}/{base}') if h[1] == func]
+            path = os.path.join(HERE, base)
+            # The public export omits both the engine manifest and its release tests.
+            if base == 'test_engine_release.py' and not has_engine_manifest and not os.path.exists(path):
+                continue
+            found = [h for h in scan(path) if h[1] == func]
             self.assertTrue(found, f'白名單 {base}:{func} 已經沒有讀正式檔,請刪掉這項')
             self.assertLessEqual(len(found), limit)
             self.assertTrue(reason)

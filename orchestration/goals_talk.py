@@ -152,6 +152,12 @@ def _load_within(gid, backlog_path=None, runs=None):
 def start(gid, who, why=None, backlog_path=None, runs=None, now=None):
     """Load the goal and record a session at <PRIVATE>/goals/<id>/talks/<sid>.json (one commit "<who>: <why>").
     Over limits.per_talk -> SettingsError naming the biggest part; no session is written."""
+    import goals
+    return goals._serial(_start)(gid, who, why, backlog_path, runs, now)
+
+
+def _start(gid, who, why, backlog_path, runs, now):
+    """Runs under the lock of the goals: the first talk also changes goal.json, and a settings change at the same moment must not undo that."""
     import config_store as cs, goals, schema_check, secretscan
     d = _talks(gid)
     why = why if isinstance(why, str) and why.strip() else 'start talk'
@@ -196,7 +202,7 @@ def list_talks(gid):
 
 # ---------- Messages: the owner's line + the loaded goal + the session so far go to a model; the reply and totals are kept ----------
 ZERO = {'tokens_in': 0, 'tokens_out': 0, 'cost': 0.0, 'unpriced': 0}     # cost = priced replies only; unpriced = replies without a price
-_busy, _busy_lock = set(), threading.Lock()                            # sessions with a message waiting on the model (one process: the site)
+_busy, _failed, _busy_lock = {}, {}, threading.Lock()                  # (goal, record) -> what waits on the model now, how the last run failed (one process: the site)
 _decide_lock = threading.Lock()                                        # waiting items are decided one at a time
 
 
@@ -206,6 +212,32 @@ class Finished(Exception):          # the session has ended
 
 class Busy(Exception):              # an earlier message still waits on the model; the next one must see its reply
     pass
+
+
+@contextlib.contextmanager
+def _hold(key, sid, kind, who, now, note=True, **more):
+    """One model run at a time for a session, else Busy. While it runs, and after it failed, read_talk says so (`pending`, `failed`): the
+    page that asked may have been reloaded or cut off since. note=False (the idle sweep keeps its own record): a failure is not kept here."""
+    stamp = lambda: datetime.datetime.fromtimestamp(now or time.time()).astimezone().isoformat(timespec='seconds')  # noqa: E731
+    with _busy_lock:
+        if key in _busy:
+            raise Busy(sid)
+        _busy[key] = {'kind': kind, 'at': stamp(), 'by': who, **more}
+        if note:
+            _failed.pop(key, None)
+    try:
+        yield
+        _failed.pop(key, None)
+    except (Finished, NotIdle):
+        raise
+    except Exception as e:
+        if note:
+            why = '; '.join(x.get('message', '') for x in getattr(e, 'errors', [])) or getattr(e, 'strerror', None) or str(e) or type(e).__name__
+            _failed[key] = {'kind': kind, 'at': stamp(), 'reason': _safe_reasons([why])[0][:500]}
+        raise
+    finally:
+        with _busy_lock:
+            _busy.pop(key, None)
 
 
 def _rec_path(gid, sid):
@@ -218,16 +250,21 @@ def _rec_path(gid, sid):
 
 
 def read_talk(gid, sid, full=False):
-    """One session's record with its messages and totals; full: a finished session's messages from its archive.
+    """One session's record with its messages and totals; full: a finished session's messages from its archive. pending: the message or
+    finish that waits on the model now; failed: why the last one failed, until the next one starts or the site restarts. Both None otherwise.
     KeyError for an unknown goal or session (or full with no archive)."""
     import config_store as cs
-    with cs._lock():
-        rec = rjson(_rec_path(gid, sid))
+    key, now = (gid, _rec_path(gid, sid)), None
+    while now is None or now != (_busy.get(key), _failed.get(key)):     # a run that ended while the record was read: read both again
+        now = _busy.get(key), _failed.get(key)
+        with cs._lock():
+            rec = rjson(key[1])
     if not isinstance(rec, dict):
         raise KeyError(sid)
     if full and rec.get('archived'):
         rec = dict(rec, messages=read_archive(gid, sid).get('messages', []))
-    return dict(rec, messages=rec.get('messages', []), waiting=rec.get('waiting', []), totals=dict(ZERO, **rec.get('totals', {})))
+    return dict(rec, messages=rec.get('messages', []), waiting=rec.get('waiting', []), totals=dict(ZERO, **rec.get('totals', {})),
+                pending=now[0], failed=now[1])
 
 
 _owner = lambda w: w in (None, 'api:owner')                         # noqa: E731  only the signed-in owner; a token is its own caller
@@ -271,15 +308,8 @@ def send(gid, sid, text, who, model, backlog_path=None, runs=None, now=None):
     if secretscan.scan_text('message', text):          # before the model ever sees it
         raise ValueError('refusing to send the message: looks like a secret')
     key = (gid, _rec_path(gid, sid))
-    with _busy_lock:
-        if key in _busy:
-            raise Busy(sid)
-        _busy.add(key)
-    try:
+    with _hold(key, sid, 'message', who, now, text=text):
         return _send(gid, sid, key[1], text, who, model, backlog_path, runs, now)
-    finally:
-        with _busy_lock:
-            _busy.discard(key)
 
 
 def _send(gid, sid, p, text, who, model, backlog_path, runs, now):
@@ -426,9 +456,11 @@ def decide_waiting(gid, sid, n, action, who, now=None):
             if not any(m.get('name') == item['name'] and m.get('short') == item['short'] for m in g['milestones']):
                 goals.add_milestone(gid, {'name': item['name'], 'short': item['short'], 'state': 'later', 'needs': []}, who, why)
         elif action == 'accept' and item['kind'] == 'instructions':
-            old = g['instructions'].rstrip('\n')
-            if item['text'] not in old.split('\n\n'):
-                goals.put_instructions(gid, (old + '\n\n' if old else '') + item['text'] + '\n', who, why)
+            def add():                      # read and written under one lock, so instructions saved meanwhile are not lost
+                old = goals.read(gid)['instructions'].rstrip('\n')
+                if item['text'] not in old.split('\n\n'):
+                    goals.put_instructions.__wrapped__(gid, (old + '\n\n' if old else '') + item['text'] + '\n', who, why)
+            goals._serial(add)()
         elif action == 'accept':
             goals_files.link(gid, item['path'], who)            # the same folder linked again replaces its own entry
         at = datetime.datetime.fromtimestamp(now or time.time()).astimezone().isoformat(timespec='seconds')
@@ -498,6 +530,10 @@ def _tidied(ans):
                         + ', '.join(_FREE) + '; every field present)'])
 
 
+class NotStarted(RuntimeError):     # the model run never began (e.g. every agent is busy): it cost nothing, so the idle sweep does not count it
+    pass
+
+
 class NotIdle(Exception):           # an idle finish found a message newer than the idle interval once it held the session
     pass
 
@@ -515,11 +551,7 @@ def finish(gid, sid, who, model, why=None, now=None, idle_minutes=None):
     if secretscan.scan_text('why', why):                # it becomes the commit message
         raise ValueError('refusing to finish the talk: the reason looks like a secret')
     key = (gid, p)
-    with _busy_lock:                    # no message may land while the talk is being tidied
-        if key in _busy:
-            raise Busy(sid)
-        _busy.add(key)
-    try:
+    with _hold(key, sid, 'finish', who, now, note=idle_minutes is None):       # no message may land while the talk is being tidied
         with cs._lock():
             rec = rjson(p)
             if rec.get('ended'):
@@ -545,9 +577,6 @@ def finish(gid, sid, who, model, why=None, now=None, idle_minutes=None):
         if added and goals.api_token(who):
             raise Rejected(['only the owner can add decided text when finishing a talk'])
         return goals._serial(_finish_write)(gid, sid, p, who, why, rec, before, after, summary, decisions, ans, now)
-    finally:
-        with _busy_lock:
-            _busy.discard(key)
 
 
 def _finish_write(gid, sid, p, who, why, rec, before, after, summary, decisions, ans, now):
@@ -566,6 +595,9 @@ def _finish_write(gid, sid, p, who, why, rec, before, after, summary, decisions,
         errs = goals.check('memory.json', mem, limits)
         if errs:
             raise Rejected([e['message'] for e in errs])
+        # What tokens said counts whoever finishes the talk, and also when the tidied background reads as before
+        tids = {t for w in [who, *(m.get('by') for m in rec.get('messages', []) if m['role'] == 'owner')] if w and (t := goals.api_token(w))}
+        goal = goals.marked(gid, tids) if tids else None
         short = {k: v for k, v in rec.items() if k != 'messages'}
         short.update(ended=at, summary=summary, decisions=decisions, archived=True)
         t, cost = dict(ZERO, **rec.get('totals', {})), ans.get('cost')      # the tidy-up's spend counts like a reply's
@@ -576,7 +608,8 @@ def _finish_write(gid, sid, p, who, why, rec, before, after, summary, decisions,
         if errs:
             raise cs.SettingsError(f'{gid}/talks/{sid}.json', errs)
         ap, mp = os.path.join(d, 'archive', f'{sid}.json'), os.path.join(d, 'memory.json')
-        texts = {ap: dict(rec, ended=at), mp: mem, p: short}        # the record last: until it is written the talk stays open
+        texts = {ap: dict(rec, ended=at), **({os.path.join(d, 'goal.json'): goal} if goal else {}), mp: mem}
+        texts[p] = short                                            # the record last: until it is written the talk stays open
         texts = {k: (json.dumps(v, ensure_ascii=False, indent=1) + '\n').encode() for k, v in texts.items()}
         if any(secretscan.scan_text(os.path.basename(k), v.decode()) for k, v in texts.items()):
             raise ValueError('refusing to finish the talk: looks like a secret')
@@ -652,42 +685,80 @@ def _safe_reasons(reasons):
             for r in reasons]
 
 
-def finish_idle(model, now=None, who='system:idle'):
+IDLE_TRIES = 3
+_idle_failed = {}       # (goal, session) -> (last message, failed tries, not again before); in memory: one process, the site
+
+
+def _idle_failure(key, last, now, tries=None):
+    """Count a failed tidy-up: each try may have paid for a model run. The next one waits 2, then 4 minutes from now, the
+    moment it failed; after IDLE_TRIES none follows. A newer message starts over. Returns the number of failed tries."""
+    was = _idle_failed.get(key)
+    n = tries or (was[1] + 1 if was and was[0] == last else 1)
+    _idle_failed[key] = (last, n, now + 60 * 2 ** n if n < IDLE_TRIES else float('inf'))
+    return n
+
+
+def _idle_record(p, last, now, who, reasons):
+    """Write idle_rejected {at, reasons} into the session's record (one commit), unless it ended or got a message meanwhile."""
+    import config_store as cs
+    with cs._lock():
+        with open(p, 'rb') as f:
+            old = f.read()
+        r = json.loads(old)
+        if r.get('ended') or _last(r, now) != last:
+            return
+        r['idle_rejected'] = {'at': datetime.datetime.fromtimestamp(now).astimezone().isoformat(timespec='seconds'), 'reasons': reasons}
+        cs._restore(p, (json.dumps(r, ensure_ascii=False, indent=1) + '\n').encode())
+        cs._commit(paths.get('PRIVATE'), [p], f'{who}: idle finish rejected', undo=lambda: cs._restore(p, old))
+
+
+def finish_idle(model, now=None, who='system:idle', clock=time.monotonic):
     """Finish every open session idle past its goal's limits.talk_idle_minutes (last message, else the start) through finish().
-    A Rejected tidy-up leaves the session open and writes idle_rejected {at, reasons} into its record (one commit); that session is
-    not tried again until a newer message arrives; a reason that looks like a secret is withheld. A Conflict (another write landed
-    during the tidy-up) records nothing, so the next sweep tries again. Returns [(goal, session, 'finished' | reasons)]; one failure never stops the rest."""
-    import config_store as cs, goals
-    now, out = now or time.time(), []
+    A Rejected tidy-up leaves the session open and writes idle_rejected {at, reasons} into its record; that session is not tried
+    again until a newer message arrives. Any other failure (the model run, the write) is tried again 2, then 4 minutes after it failed
+    (now + what clock says the sweep took so far: a model run can take minutes); the third one is recorded the same way. When the
+    record cannot be written, this process still does not try again. A reason that looks like a secret is withheld. A Conflict (another write landed during the tidy-up) or a run that never started records
+    nothing: the next sweep tries again. Returns [(goal, session, 'finished' | reasons)]; one failure never stops the rest."""
+    import goals
+    now, out, t0 = now or time.time(), [], clock()
     for g in goals.list_goals():
         gid, mins = g['id'], g.get('limits', {}).get('talk_idle_minutes', goals.LIMITS['talk_idle_minutes'])
         d = os.path.join(goals._dir(gid), 'talks')
         for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
-            rec = rjson(os.path.join(d, n)) if n.endswith('.json') else None
+            p = os.path.join(d, n)
+            rec = rjson(p) if n.endswith('.json') else None
             if not isinstance(rec, dict) or rec.get('ended'):
                 continue
             last = _last(rec, now)
             if now - last < mins * 60 or (rec.get('idle_rejected') and (_at(rec['idle_rejected']['at']) or 0) > last):
                 continue
             sid = rec['id']
+            key = (gid, sid)
+            if (was := _idle_failed.get(key)) and was[0] == last and now < was[2]:
+                continue
             try:
                 finish(gid, sid, who, model, f'talk idle {mins} minutes', now, idle_minutes=mins)
+                _idle_failed.pop(key, None)
                 out.append((gid, sid, 'finished'))
-            except Conflict:            # transient (another write landed meanwhile): stays untried, the next sweep tries again
-                pass
+                continue
+            except (Conflict, Finished, Busy, NotIdle):     # transient or settled elsewhere: nothing to count
+                continue
             except Rejected as e:
-                e.reasons = _safe_reasons(e.reasons)
-                with cs._lock():
-                    p = os.path.join(d, n)
-                    with open(p, 'rb') as f:
-                        old = f.read()
-                    r = json.loads(old)
-                    r['idle_rejected'] = {'at': datetime.datetime.fromtimestamp(now).astimezone().isoformat(timespec='seconds'), 'reasons': e.reasons}
-                    cs._restore(p, (json.dumps(r, ensure_ascii=False, indent=1) + '\n').encode())
-                    cs._commit(paths.get('PRIVATE'), [p], f'{who}: idle finish rejected', undo=lambda: cs._restore(p, old))
-                out.append((gid, sid, e.reasons))
-            except (Finished, Busy, NotIdle, KeyError):
-                pass
-            except Exception as e:      # e.g. the model run failed: the session stays open, the next sweep tries again
-                out.append((gid, sid, _safe_reasons([f'failed: {e}'[:200]])[0]))
+                failed_at = now + clock() - t0
+                _idle_failure(key, last, failed_at, IDLE_TRIES)
+                reasons = _safe_reasons(e.reasons)
+                out.append((gid, sid, reasons))
+            except Exception as e:      # e.g. the model run or the write failed: the session stays open
+                if isinstance(e, KeyError) and not os.path.isfile(p):       # the goal was removed meanwhile
+                    continue
+                failed_at = now + clock() - t0
+                said = _safe_reasons([f'failed: {e}'[:200]])[0]
+                out.append((gid, sid, said))
+                if isinstance(e, NotStarted) or _idle_failure(key, last, failed_at) < IDLE_TRIES:
+                    continue
+                reasons = [f'tried {IDLE_TRIES} times, not again until a new message', said]
+            try:
+                _idle_record(p, last, failed_at, who, reasons)
+            except Exception as e:      # e.g. the disk is full: _idle_failed still holds the session back
+                out.append((gid, sid, _safe_reasons([f'not recorded: {e}'[:200]])[0]))
     return out

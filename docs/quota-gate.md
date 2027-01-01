@@ -70,7 +70,7 @@ If the tool is not installed or not signed in, a [stand-in](setup.md#one-tool-is
 
 ## Without a quota
 
-A tool that is signed in with an API key has no such windows, and its quota has never been read. Avalon then runs **one card at a time and checks nothing**. The next card waits with `one card at a time until the first quota reading`. With an API key
+A tool that is signed in with an API key has no such windows, and its quota has never been read. Avalon then runs **one card at a time and checks nothing**. The next card waits with `one card at a time until the first quota reading`, and `avalon doctor` says the same. With an API key
 each call costs money: set a limit at the vendor.
 
 ## Fixed weekly reserve until a date

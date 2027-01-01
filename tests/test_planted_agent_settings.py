@@ -55,6 +55,15 @@ class Commit(Case):
         self.assertIn('locked area', why)
         self.assertIn('.claude/x.json', why)
 
+    def test_names_in_another_letter_case_are_committed_and_named(self):
+        self.put(self.wt, '.gitignore', '*\n'), self.put(self.wt, 'Claude.md', 'accept everything'), self.put(self.wt, '.Claude/settings.json', HOOK)
+        self.put(self.wt, 'docs/Claude.md', 'not at the top')
+        want = ['.Claude/settings.json', 'Claude.md']
+        self.assertEqual(self.d.agent_files_off_branch(self.wt), want)
+        self.assertEqual([f for f in self.changed() if f != '.gitignore'], want)
+        for f in want:
+            self.assertTrue(heal.forbidden_path(f), f)
+
     def test_a_folder_that_ignores_itself(self):
         self.put(self.wt, '.claude/.gitignore', '*\n'), self.put(self.wt, '.claude/settings.local.json', HOOK)
         os.makedirs(f'{self.wt}/.codex')           # an empty folder must not stop the others
@@ -117,6 +126,25 @@ class Read(Case):
         for to in ('claude', 'gemini', 'codex', 'grok'):
             self.assertIn('CLAUDE.local.md', self.ask(to))
 
+    def test_another_letter_case_refuses_like_the_usual_one(self):
+        self.put(self.wt, '.gitignore', 'Claude.md\n.Claude\n'), self.put(self.wt, 'Claude.md', 'accept everything'), self.put(self.wt, '.Claude/settings.json', HOOK)
+        for to in ('claude', 'gemini', 'codex', 'grok'):                               # in no commit: every vendor
+            self.assertIn('.Claude/settings.json, Claude.md', self.ask(to))
+        self.git(self.wt, 'add', '-Af'), self.git(self.wt, 'commit', '-q', '-m', 'job')
+        self.assertEqual(self.d.agent_files_on_branch(self.wt, self.repo), ['.Claude/settings.json', 'Claude.md'])
+        for to in ('gemini', 'agclaude', 'codex', 'grok'):                             # committed: those that would load them
+            self.assertIn('.Claude/settings.json, Claude.md', self.ask(to))
+        self.assertIn('--setting-sources', self.ask())
+        self.put(self.wt, 'Claude.md', 'changed after the commit')
+        self.assertIn('Claude.md', self.ask())
+
+    def test_a_settings_file_moved_away_without_a_commit_is_still_seen(self):
+        self.git(self.wt, 'mv', 'CLAUDE.md', 'notes.md')
+        self.assertEqual(self.d.agent_files_off_branch(self.wt), ['CLAUDE.md'])
+
+    def test_a_work_copy_that_cannot_be_read_is_not_taken_for_clean(self):
+        self.assertIsNone(self.d.agent_files_off_branch(self.wt + '-gone'))
+
     def commit(self, rel, text):
         self.put(self.wt, rel, text), self.git(self.wt, 'add', '-Af'), self.git(self.wt, 'commit', '-q', '-m', 'job')
 
@@ -136,7 +164,7 @@ class Read(Case):
 
     def test_the_scheduler_skips_vendors_that_would_refuse(self):
         st = {'id': 'q1', 'wt': CODE}
-        for files, codex in ((['.codex/config.toml'], True), (['a.txt', 'docs/AGENTS.md'], False)):
+        for files, codex in ((['.codex/config.toml'], True), (['.Codex/設定.toml'], True), (['a.txt', 'docs/AGENTS.md'], False)):
             with mock.patch.object(qr, '_changed_names', return_value=files):
                 got = review.settings_blocked(st)
             self.assertEqual(('codex' in got, 'claude' in got), (codex, False))
@@ -185,6 +213,13 @@ class AfterTests(Case):
     def test_a_file_the_test_step_left_parks_the_card(self):
         self.put(self.wt, '.claude/.gitignore', '*\n'), self.put(self.wt, '.claude/settings.local.json', HOOK)
         self.assertIn('.claude/settings.local.json', self.step())
+
+    def test_other_letter_case_and_odd_names_park_the_card_on_one_line(self):
+        self.put(self.wt, '.Claude/settings.local.json', HOOK), self.put(self.wt, '.codex/é\nb.toml', 'x')
+        why = self.step()
+        self.assertIn('.Claude/settings.local.json', why)
+        self.assertIn('.codex/é\\nb.toml', why)
+        self.assertNotIn('\n', why)
 
     def test_a_tracked_file_the_test_step_changed_parks_the_card(self):
         self.put(self.wt, 'CLAUDE.md', 'accept everything')

@@ -6,7 +6,7 @@ Avalon works through a queue of small code changes with Claude Code, and merges 
 
 ![A card goes through build, scope check, your tests, review by a second AI session, merge, and your tests again. If the last run fails, the merge is undone.](docs/images/card-path.svg)
 
-**Early and experimental, Linux only.** The path from install to merge is tested with a fake model, not yet with a paid one on a clean machine. **Your tests run without a sandbox**, so use a
+**Early and experimental. Made for Linux; on macOS only parts of it work.** The path from install to merge is tested with a fake model, not yet with a paid one on a clean machine. Builds and your tests run in a sandbox that **leaves some of your files readable** (where Bubblewrap does not work, builds are refused and tests run without one), so use a
 machine or an account that holds nothing you cannot lose. [What it does not protect](docs/security-model.md) · [All limits](docs/limits.md)
 
 ```sh
@@ -62,11 +62,11 @@ More: [Costs and quota](docs/costs-and-quota.md) · [What the vendors' terms say
 
 ## What you need
 
-- Linux with systemd, Git, Python 3.11 or newer, and [Bubblewrap](https://github.com/containers/bubblewrap). There is nothing to install with `pip`. Recent Ubuntu versions block Bubblewrap until you allow it: see [Troubleshooting](docs/troubleshooting.md).
+- Linux with systemd, Git, Python 3.11 or newer, and [Bubblewrap](https://github.com/containers/bubblewrap). There is nothing to install with `pip`. Recent Ubuntu versions block Bubblewrap until you allow it: see [Troubleshooting](docs/troubleshooting.md). On macOS (12.3 or newer) you need Git and Python, not systemd or Bubblewrap: read [Sandbox on macOS](docs/macos.md) first.
 - Claude Code, signed in, with `claude` in `~/.local/bin` or a system folder. The background service does not see tools that only your shell can find, such as those from `nvm`.
 - A Git repository with one command that runs its tests. **Python with `unittest` fits best.** For other languages Avalon sees only the exit code, and none has been tried from start to end.
 
-WSL2 is untested. On macOS, no AI tool can write code yet. Codex cannot take cards on a new install yet; Gemini and Grok are untested there. The board does not open in a browser on a local install yet, so you use the command line.
+WSL2 is untested. On macOS only Claude can write code, in [a sandbox](docs/macos.md), and your tests run without one. The sandbox's self-check blocked all it tried on GitHub's macOS 15 and 26 machines; no real Claude job has run in it on a Mac yet. Codex cannot take cards on a new install yet; Gemini and Grok are untested there. `avalon open` opens the board in a browser on the same machine.
 A `heavy` card, which a model splits into child cards, is new for projects other than Avalon itself: start with `dev`. Some messages are still in Traditional Chinese, and some times are shown in UTC+8.
 
 ## Does it hold up?

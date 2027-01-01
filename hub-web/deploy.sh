@@ -48,16 +48,17 @@ deploy_gate() {
 python3 ../orchestration/paths.py local-token create || { echo "NOT RESTARTED: could not create the local read token." >&2; exit 2; }
 deploy_gate
 python3 build.py
-# Unit tests (../tests/run.sh, no network, no real state) must pass. They are skipped if AVALON_PASSED_TREE (from the scheduler) equals HEAD^{tree}:
+# Unit tests (../tests/run.sh, in the test sandbox) must pass. They are skipped if the code is still that of AVALON_PASSED_TREE (from the scheduler):
 # that tree has passed the whole suite on main (../orchestration/test_loops.py deploy-skip).
 # Every phase first prints "phase: …", so that after a timeout the end of the log says where it was stuck.
 phase() { echo "phase: $* ($(date -u +%H:%M:%S) UTC)"; }
 if skip=$(python3 ../orchestration/test_loops.py deploy-skip); then phase "tests skipped"; echo "$skip"
 else
-  phase "tests running (full suite; tests/run.sh waits for the CPU slot with the deploy rank)"
-  if ! out=$(AVALON_CPU_RANK=deploy ../tests/run.sh 2>&1); then
+  phase "tests running (full suite in the test sandbox; it waits for the CPU slot with the deploy rank)"
+  # fd 3 is this log: the line with the kind of isolation comes there before the tests start, whatever the result
+  if ! { out=$(AVALON_CPU_RANK=deploy python3 ../orchestration/test_sandbox.py suite .. 3 2>&1); } 3>&1; then
     printf '%s\n' "$out" | tail -40 >&2
-    echo "NOT DEPLOYED: unit tests failed (tests/run.sh). Nothing was restarted." >&2; exit 3
+    echo "NOT DEPLOYED: unit tests failed or were not run (tests/run.sh). Nothing was restarted." >&2; exit 3
   fi
   phase "tests passed"; echo "tests ok: $(printf '%s\n' "$out" | grep -E '^Ran [0-9]+ tests?' | head -1)"
 fi

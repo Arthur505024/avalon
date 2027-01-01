@@ -8,6 +8,7 @@ import paths
 FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'projects.json')
 DEFAULT = 'core'
 COMMANDS = ('test', 'build', 'deploy')
+PUBLIC_CI, CI_KEYS = 'ci-public', ('ci_remote', 'ci_workflow', 'ci_token')
 DEFAULT_INTERFACE, HOST_INTERFACE, DEFAULT_WORK = 'en', 'zh-TW', 'en'  # new installs store English; without a stored value this one stays zh-TW
 LANGS = {'en': 'en', 'zh-tw': 'zh-TW', 'zh-cn': 'zh-CN', 'ja': 'ja'}
 
@@ -23,9 +24,17 @@ def ci_tree(project):
     return 'full' if isinstance(project, dict) and project.get('ci_tree') == 'full' else 'public'
 
 
-def ci_ready(project):
-    """Work goes to GitHub only if all three ci keys are set; with one missing the project has this host only."""
-    return all(isinstance(project.get(k), str) and project[k].strip() for k in ('ci_remote', 'ci_workflow', 'ci_token'))
+def for_runner(project, name):
+    """The project as this runner uses it: ci-public has ci_public_remote, _workflow and _token, and always gets the public tree."""
+    if name != PUBLIC_CI:
+        return project
+    return dict(project, ci_tree='public', **{k: project.get(k.replace('ci_', 'ci_public_')) for k in CI_KEYS})
+
+
+def ci_ready(project, name='ci'):
+    """Work goes to GitHub only if the keys of this runner are set, else the project has this host only. ci-public can do without a token."""
+    project = for_runner(project, name)
+    return all(isinstance(project.get(k), str) and project[k].strip() for k in CI_KEYS[:2 if name == PUBLIC_CI else 3])
 
 
 def normalize_lang(tag):
@@ -54,7 +63,7 @@ def load(path=None):
     for name, raw in _raw(path).items():
         if not isinstance(raw, dict):
             continue
-        proj = dict(raw, repo=raw.get('repo') or paths.CORE)
+        proj = dict(raw, repo=paths.true_folder(raw.get('repo') or paths.CORE))
         proj['test_runners'] = test_runners(raw)
         out[name] = proj
     return out

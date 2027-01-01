@@ -1,7 +1,7 @@
 """Steps post and confirm, and undoing or resuming a card after its merge. With confirm_before_deploy a visible change waits for the owner after
 verify; the card is parked and holds no slot, and other cards of the project wait too. confirm deploys, reject reverts the merge and parks.
 Runner names: R.<name>. _set_project and _project_gone decide in which repository a card works, also for the actions after the merge."""
-import contextlib, importlib, json, os, re
+import contextlib, functools, importlib, json, os, re
 from jsonio import rjson, wjson
 import quest_runner as R
 import wt_git
@@ -24,6 +24,8 @@ def _revert_on_main(st):
     """Revert the merge on main -> (done?, result for the reason of the park)."""
     if not (sha := st.get('merge_sha')):
         return False, 'REVERT FAILED: merge sha unknown'
+    if away := R.folder_wait(st, clean=False):      # another branch is checked out: the revert would land there
+        return False, f'REVERT FAILED: {away}; {STILL_THERE}'
     try:                                   # merges are always --no-ff: the first parent is main
         r = R.run(['git', *R.GIT_ID, '-C', R._repo(st), 'revert', '--no-edit', '-m', '1', sha], capture_output=True, text=True, timeout=120)
         if r.returncode == 0:
@@ -32,6 +34,8 @@ def _revert_on_main(st):
     except (OSError, R.subprocess.SubprocessError) as e:
         why = f'git revert did not finish ({type(e).__name__})'
     return False, f'REVERT FAILED: {_revert_stopped(st, why)}'
+
+STILL_THERE = 'the change is still on main and must be taken out by hand'
 
 def _revert_stopped(st, why):
     """The revert on main failed: restore the main folder (the running code is there, no conflict marks may stay); return files and effect."""
@@ -43,7 +47,7 @@ def _revert_stopped(st, why):
                 why += '; revert --abort failed, the main checkout still holds the conflict'
     except (OSError, R.subprocess.SubprocessError) as e:
         why += f'; could not check or clean the main checkout ({type(e).__name__})'
-    return why + '; the change is still on main and must be taken out by hand'
+    return f'{why}; {STILL_THERE}'
 
 def _wt_git(cwd, *args):
     return wt_git.run(cwd, *args, conf=R.GIT_ID if args[0] in R._COMMITTING else (), runner=R.run, errors='replace', timeout=120)
@@ -56,7 +60,7 @@ def _find_revert(st):
     """The commit on main that reverted the merge of this card. Found by its message, not taken from HEAD, because main may have moved.
     None when the deploy guard restored files instead of reverting."""
     m = st.get('reverted_merge') or st.get('merge_sha')
-    return ((R._rgit(st, 'rev-list', '-1', '--first-parent', f'--grep=This reverts commit {m}', 'HEAD') or '').strip() or None) if m else None
+    return ((R._rgit(st, 'rev-list', '-1', '--first-parent', f'--grep=This reverts commit {m}', main_ref(st)) or '').strip() or None) if m else None
 
 LANDING_FLAGS = ('confirmed', 'post_applied', 'main_tree', 'full_verified')     # for one merge only: owner's yes, timers, tree tested on main
 
@@ -162,20 +166,86 @@ def _redo_handoff(st, merge, rv, files, err, now):
     R._note(st, 'reapply-conflict', f'{stage}: ' + ', '.join(files)[:500] + f'; git said: {err[:200]}', now)
     R.save(st)
 
-def _set_project(st, task):
-    """Write project and repository into the state: R.MAIN for core, else from projects.json. Returns the reason if there is no such project."""
+def _elsewhere(st):
+    """A project of the owner's own. Not Avalon itself, and not a node: that has its own settings and folder (node.bind)."""
+    return (st.get('project') or R.projects.DEFAULT) != R.projects.DEFAULT and st.get('card_source') != 'node'
+
+def branch_args(st):
+    """dispatch --branch: work copies start from default_branch (remote_branch: as last fetched) and are merged into it. Nothing for Avalon itself."""
+    return ['--branch', R._base(st)] if _elsewhere(st) else []
+
+def main_ref(st):
+    """Where main is for this card: HEAD of Avalon's own checkout; for another project its target branch, never what the owner has checked out."""
+    if not _elsewhere(st):
+        return 'HEAD'
+    base = R._base(st)
+    return base if base.startswith('refs/') else f'refs/heads/{base}'          # in full: a tag may have the same name
+
+def main_head(st):
+    """The commit a work copy is brought up to date with."""
+    return (R._rgit(st, 'rev-parse', main_ref(st)) or '').strip()
+
+def folder_hold(st, what):
+    """folder_wait for a card under way: the action to return, or None = go on. While it waits it holds no slot (folder_wait = the step, see
+    scheduler.slot_step); when the folder is free it goes on once there is a slot. After its merge it goes on without one: the card that took the slot
+    may itself wait until this merge is verified (_verifying_other)."""
+    if why := R.folder_wait(st):
+        st['folder_wait'] = st['step']
+        R.save(st)
+        R.test_loops.unqueue(st)
+        return R._act(st, 'wait', f'{why}; {what}')
+    if st.get('folder_wait') == st['step'] == 'merge' and R.ROOM is not None and not R.ROOM(st):
+        return R._act(st, 'wait', f'the folder of project {st.get("project")} is free again; waiting for a free slot')
+    if st.pop('folder_wait', None):
+        R.save(st)
+    return None
+
+def folder_wait(st, clean=True):
+    """Why the project's folder cannot be used now, or None: default_branch must exist and be checked out, and (clean) tracked files must have no
+    uncommitted change. The same with remote_branch. Only looks; --no-optional-locks keeps out of the way of the owner's own git commands."""
+    if not _elsewhere(st):
+        return None
+    where = f'project {st.get("project")} waits:'
+    try:
+        want = R._target(st)
+        if R._rgit(st, 'rev-parse', '-q', '--verify', main_ref(st)) is None:
+            return f'{where} its folder has no branch {want}; create it or set default_branch in the project settings'
+        if (on := (R._rgit(st, 'symbolic-ref', '-q', 'HEAD') or '').strip().removeprefix('refs/heads/')) != want:
+            return f'{where} its folder is on {f"branch {on}" if on else "no branch"}, not on {want}'
+        if clean and (out := R._rgit(st, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=no')) != '':
+            files = [l[3:] for l in (out or '').splitlines()]
+            return f'{where} ' + (f'uncommitted changes in {", ".join(files[:3])}{f" and {len(files) - 3} more" if len(files) > 3 else ""}'
+                                  if files else 'git status failed in its folder')
+    except (OSError, R.subprocess.SubprocessError) as e:            # at the start an error would end the whole tick
+        return f'{where} git did not answer in its folder ({type(e).__name__})'
+    return None
+
+def _set_project(st, task, starting=False):
+    """Write project and repository into the state: R.MAIN for core, else from projects.json. Returns the reason if there is no such project.
+    starting: a model is about to start. If the project's folder cannot be used now, the card stays in the queue with the reason (EnvHeld)."""
     st['project'] = task.get('project') or R.projects.DEFAULT
     try:
-        st['repo'] = R.MAIN if st['project'] == R.projects.DEFAULT else R.projects.get(st['project'])['repo']
+        st['repo'] = R.MAIN if st['project'] == R.projects.DEFAULT else project_named(st['project'])['repo']
     except ValueError:
         return f'unknown project {st["project"]}'
+    if starting and not task.get('env') and (why := R.folder_wait(st)):       # env: another machine builds it, in its own folder
+        R.GATED.pop(st['id'], None)
+        raise R.EnvHeld(why[:500])
     return None
 
 def _project_gone(st, now):
-    """State without a repo: the project was missing when the card started. Still missing: park again (next tick if the work list cannot be
-    written). Back: add the repo and go on (None), or queue the card anew if nothing ran yet. Never fall back to core."""
-    if st.get('repo') or (st.get('project') or R.projects.DEFAULT) == R.projects.DEFAULT:
+    """Asked once per tick, before the card moves; never fall back to core. A card that has its repo waits while its project is not known.
+    State without a repo: the project was missing when the card started. Still missing: park again (next tick if the work list cannot be
+    written). Back: add the repo and go on (None), or queue the card anew if nothing ran yet."""
+    if (st.get('project') or R.projects.DEFAULT) == R.projects.DEFAULT:
         return None
+    (_HELD or {}).pop(st['project'], None)       # another card of this project may have been taken up earlier in this tick
+    if st.get('repo'):
+        try:
+            R._proj(st)                           # not projects.json itself: a node answers with its own settings (node.bind)
+        except ValueError:
+            return _project_wait(st, now)
+        return _slot_wait(st, now)
     if not (why := _set_project(st, {'project': st['project']})):
         if st.get('wt') or st.get('log'):
             R.save(st)
@@ -186,6 +256,65 @@ def _project_gone(st, now):
         return R.park(dict(st), why, now)         # a copy: if writing fails, the state stays for the next tick
     except OSError as e:
         return R._act(st, 'wait', f'{why}; could not park yet: {type(e).__name__}: {e}')
+
+def _project_wait(st, now):
+    why = f'unknown project {st["project"]}; the card waits until projects.json has it again'
+    if (st.get('history') or [{}])[-1].get('event') != 'project-wait':
+        R._note(st, 'project-wait', why, now)
+        R.save(st)
+    return R._act(st, 'wait', why)
+
+def _slot_wait(st, now):
+    """An adopted branch whose project came back (rescue._projects_back) holds no slot until one is free; then it goes on at scope."""
+    from rules import blocked
+    cur = st.get('blocked_by') or {}
+    if st.get('step') != 'scope' or cur.get('code') != 'start_denied' or cur.get('params') != NO_SLOT:
+        return None
+    if R.ROOM is not None and not R.ROOM(st):
+        return R._act(st, 'wait', 'waiting for a free slot to resume at scope')
+    blocked.clear(st, now)
+    st.pop('resume_step', None)
+    R.save(st)
+    return None
+
+NO_SLOT = {'rule_id': 'live_wip'}       # as rules/queued.py marks a queued card that waits for a slot
+
+_HELD = None        # {name: project} while a tick moves the cards
+
+def one_lookup(run):
+    """For advance and advance_all: while they run, a project is read from projects.json when a card is taken up (_project_gone) and then kept.
+    So a project that disappears never stops a step half-way (a test noted but not started); the card waits from the next tick on."""
+    @functools.wraps(run)
+    def held(*args, **kw):
+        global _HELD
+        if _HELD is not None:                     # advance inside advance_all
+            return run(*args, **kw)
+        _HELD = {}
+        try:
+            return run(*args, **kw)
+        finally:
+            _HELD = None
+    return held
+
+def project_named(name):
+    if _HELD is None or name == R.projects.DEFAULT:
+        return R.projects.get(name)
+    if name not in _HELD:
+        _HELD[name] = R.projects.get(name)
+    return dict(_HELD[name])
+
+def before_tick(check):
+    """For scope_check: the scheduler also asks it before the cards move (retries from the board). A project that is not known then is no
+    violation and must not stop the tick: no finding, because _project_gone lets the card wait next. While the cards move, the error stays."""
+    @functools.wraps(check)
+    def asked(st, *args, **kw):
+        try:
+            return check(st, *args, **kw)
+        except ValueError as e:
+            if _HELD is not None or not str(e).startswith('unknown project '):
+                raise
+            return None, []
+    return asked
 
 def _pm():
     return importlib.import_module('post_merge')
@@ -201,6 +330,8 @@ def _step_post(st, task, cfg, quota_ok, now):
     c = task.get('contract') or {}
     if c.get('post_merge') and not st.get('post_applied'):
         if not st.get('pid'):
+            if a := R.folder_hold(st, 'the post-merge actions start once the folder is free'):     # they install files from that folder
+                return a
             R.launch(st, _post_cmd(R._repo(st)), json.dumps(c), cwd=R._repo(st), now=now)
             R._note(st, 'post-launched', '', now)
             R.save(st)
@@ -262,8 +393,8 @@ def _drop_rejected(st):
 def still_on_main(st, sha):
     """The merge is on main, not reverted and not in the record of undone deploys: True. No answer from git counts as True: better wait."""
     try:
-        r = R.run(['git', '-C', R._repo(st), 'merge-base', '--is-ancestor', sha, 'HEAD'], capture_output=True, text=True, timeout=60)
-        if r.returncode == 1 or (R._rgit(st, 'rev-list', '-1', f'--grep=This reverts commit {sha}', 'HEAD') or '').strip():
+        r = R.run(['git', '-C', R._repo(st), 'merge-base', '--is-ancestor', sha, main_ref(st)], capture_output=True, text=True, timeout=60)
+        if r.returncode == 1 or (R._rgit(st, 'rev-list', '-1', f'--grep=This reverts commit {sha}', main_ref(st)) or '').strip():
             return False
     except (OSError, R.subprocess.SubprocessError):
         return True

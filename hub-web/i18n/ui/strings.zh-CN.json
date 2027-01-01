@@ -1,0 +1,11 @@
+{
+ "doc.kit": "新页面的零件 · Avalon",
+ "menu.label": "主菜单", "menu.skip": "跳到内容",
+ "time.sec": "{n} 秒", "time.min": "{n} 分钟", "time.hour": "{n} 小时", "time.day": ["{n} 天", "{n} 天"],
+ "none.cost": "没有记录花费", "none.time": "没有记录时间",
+ "read.signin": "请先通过 Avalon 登录。", "read.demo": "这是演示，没有发送任何内容。", "read.refused": "Avalon 没有接受这个操作。", "read.unavailable": "Avalon 现在无法回应，会自动再试。", "read.offline": "连不到 Avalon。这是上一份内容，会自动再试。",
+ "stage.build": "构建", "stage.test": "测试", "stage.review": "审查", "stage.deploy": "deploy", "stage.confirm": "确认", "stage.at": "第 {n} 步，共 {of} 步：{step}",
+ "kit.title": "新页面的零件", "kit.lede": "这里都是假数据。每个新页面都用这些零件组成。", "kit.cards": "按优先级的卡片", "kit.p0": "P0：最先做", "kit.p1": "P1：接着做", "kit.p2": "P2：日常工作", "kit.p3": "P3：有空再做", "kit.meta": "A1B2 · 假数据", "kit.states": "同一张卡：进行中、等待、等你、停下", "kit.run": "有人正在做", "kit.wait": "在等轮到它", "kit.you": "在等你", "kit.stop": "停下来了", "kit.mother": "母舰和它的子任务",
+ "kit.fleet": "5 个子任务完成了 3 个", "kit.text": "文字与按钮", "kit.body": "正文。一句话讲一件事，数字写进句子里。", "kit.note": "需要看一眼的提醒。", "kit.main": "主要选项", "kit.other": "其他选项", "kit.quiet": "次要链接", "kit.numbers": "数字与时间", "kit.count": "计时", "kit.today": "今天", "kit.earlier": "三天前", "kit.cost": "花费", "kit.nocost": "花费不明", "kit.redraw": "你打字时也会更新的区块", "kit.label": "在这里打字",
+ "kit.stays": "你打的字、光标和焦点都会保留。", "kit.times": ["重画了 {n} 次", "重画了 {n} 次"], "kit.clear": "清除"
+}

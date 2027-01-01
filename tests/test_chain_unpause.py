@@ -47,6 +47,25 @@ class ChainUnpause(unittest.TestCase):
     def follower(self, pred='p', qid='f'):
         self.task(qid, 'paused', f'chain predecessor {pred} parked', chain='c', after=pred)
 
+    def test_predecessor_closed_without_a_merge_follows_the_card_that_took_over(self):
+        for closed in ('superseded', 'merged_into', 'expired', 'cancelled'):      # nobody took it over: it never merges
+            self.task('p', 'done', closed_as=closed)
+            self.follower()
+            self.park_file('f', 'chain predecessor p parked')
+            self.assertEqual(self.run_(), [], closed)
+        self.task('p', 'done', closed_as='superseded', closed_into='n')
+        self.task('n')
+        self.assertEqual(self.run_(), [])
+        self.assertEqual(self.card('f')['status'], 'paused')
+        self.task('n', 'done')
+        self.assertEqual(self.run_(), [('f', 'chain-unpause', 'todo')])
+        self.assertEqual(self.card('f')['status'], 'todo')
+
+    def test_a_follower_that_took_over_its_predecessor_goes_back_to_todo(self):
+        self.task('p', 'done', closed_as='superseded', closed_into='f')
+        self.follower()
+        self.assertEqual(self.run_(), [('f', 'chain-unpause', 'todo')])
+
     def test_predecessor_merged_via_rescue_then_deploying(self):
         self.task('p', 'todo', chain='c')                       # the rescue set it back to todo; now it is merged and in deploy
         self.run_file('p', step='deploy', merge_sha='abc')

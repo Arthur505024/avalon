@@ -2,8 +2,8 @@
 
 Status: **stable**
 
-The matrix says which model builds which grade of card. It has one cell for each grade and vendor. A new install works without any change, but until you [fetch the list of
-models](#first-get-the-list-of-models) every card uses the default model of its grade, and your own cells have no effect.
+The matrix says which model builds which grade of card. It has one cell for each grade and vendor. A new install works without any change. The roles in it take effect
+once `avalon setup` has fetched the [list of models](#first-get-the-list-of-models).
 
 A cell can come from three layers. A later layer wins:
 
@@ -27,7 +27,14 @@ review by that vendor uses only the models you wrote.
 
 ## First: get the list of models
 
-A role such as `strongest` becomes a model with the help of two files in the state folder. **The installer does not create them.** Create them once, and again when a vendor releases a model:
+The matrix needs two files in the state folder. You normally do nothing for them:
+
+| File | What it holds | Who writes it |
+|---|---|---|
+| `model-roster.json` | The models your own tools offer. Needed to choose an exact model | The usage service, every 10 minutes. It asks no model |
+| `model-catalogue.json` | The public list of models and prices from models.dev. A role such as `strongest` needs it | `avalon setup` fetches it once and says so. After that the usage service fetches it once a day, after a failure at most once an hour; the old list stays until then |
+
+Nothing is fetched from models.dev before you ran setup or the first command below. By hand, for example when a vendor has just released a model or when you installed without the services:
 
 ```sh
 cd ~/.local/share/avalon/core
@@ -36,8 +43,9 @@ python3 orchestration/model_roster.py tick          # looks at your own tools, w
 python3 orchestration/model_catalogue.py show       # the result, for each vendor
 ```
 
-Without them `show` says `model-catalogue.json not found`, a card is built with `crew_default` of [`scheduler.json`](scheduler.md) whatever the matrix says, and `set` refuses an
-exact model with `Unknown model`.
+Without the public list, you can choose any model that your own tools list, here and on the Models page, but roles do not work yet: `set` saves a role and says that it is not used yet and why, and nothing changes until then: your
+earlier choice for that cell stays in use (the file keeps it as `meanwhile`), also when it was `null`. Without an earlier choice the card is built with `crew_default` of
+[`scheduler.json`](scheduler.md), or with the usual model of a connected tool when that vendor is not connected. Without the list of your own tools, `set` refuses an exact model and says that the list is missing.
 
 A note such as `codex has no model for role strong` means that this vendor's models are not in the lists. That cell is not used.
 
@@ -77,7 +85,7 @@ python3 orchestration/model_matrix.py reset                             # remove
 | `grades.<grade>.<vendor>` | object or `null` | `null` switches the vendor off for this grade. A vendor you leave out keeps the value of the layer below |
 | `…<vendor>.role` | `strongest`, `strong`, `mid`, `fast` | A place in the vendor's list of models. It follows new releases. Write either `role` or `model` |
 | `…<vendor>.model` | text | One model. A name with a version is a pin and does not follow new releases. A name without a version, such as `opus`, is an alias: the vendor's tool decides which version runs |
-| `…<vendor>.effort` | text or `null` | How hard the model thinks, for example `low`, `medium`, `high`. It must be one that the vendor supports. `null` leaves it to the tool. Codex has no such option and ignores it |
+| `…<vendor>.effort` | text or `null` | How hard the model thinks, for example `low`, `medium`, `high`. It must be one that the vendor supports; without the public list only the usual names are checked. `null` leaves it to the tool. Codex has no such option and ignores it |
 
 Vendor ids: `claude`, `agclaude` (Claude through Antigravity), `codex`, `gemini`, `grok`, `local`.
 

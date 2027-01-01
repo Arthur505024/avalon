@@ -6,8 +6,8 @@ A goal is something you want over weeks, written as one sentence. Avalon can pla
 
 > **Name the project first.** A goal without the setting [`project`](#goaljson) works on Avalon's own code. Set it before the first planning run; the cards of the goal then change that project.
 
-There is no goal command. You work with goals through the [HTTP API](../api/goals.md) or on the site. **On a local install neither is complete:** the site has no browser sign-in there, and an API token may [not do everything](../api/README.md#tokens). Settings such as `approval` or the
-weekly budget can only be changed in the files, [by hand](README.md#change-a-file-by-hand). This page describes the files, every setting and the limits.
+There is no goal command. You work with goals through the [HTTP API](../api/goals.md) or on the site. On a local install, [`avalon open`](../install.md#good-to-know) signs your browser in. The page uses the API too, so [its switches](../api/README.md#on-and-off) must be on. Settings such as `approval` or the
+weekly budget can be changed there, or in the files [by hand](README.md#change-a-file-by-hand), but not with an [API token](../api/README.md#tokens). This page describes the files, every setting and the limits.
 
 ## Files of a goal
 
@@ -56,11 +56,19 @@ Every change is checked first and then saved as one commit. A change that breaks
 
 You can switch one goal off, or all goals together. The switch for all goals is in `goals/_all.json`, with your time zone (`tz`, default `Asia/Taipei`).
 
-- While a goal is off, its cards do not start. A build or review of a running card is **stopped**, its work copy is kept, and the card waits. Tests, merges and deploys go on.
+- While a goal is off, its cards do not start. A build or review of a running card is **stopped**, its work copy is kept, and the card waits. The stopped step starts again when the goal is on. Tests, merges and deploys finish.
 - Cards that belong to no goal are not affected.
 
-Once a minute Avalon adds up what the cards of each goal used since Monday 00:00 in that time zone. When the sum reaches `weekly_budget`, **the goal is switched off and stays off**, also in the next week, until
-you switch it on. One line in `<state>/goal-notices.jsonl` says which card used how much.
+Once a minute Avalon adds up what the cards of each goal used since Monday 00:00 in that time zone. When the sum reaches `weekly_budget`, **the goal is switched off and stays off**, also in the next week. One line in
+`<state>/goal-notices.jsonl` says which card used how much. You switch the goal on again, on the site or through the API, and that works
+
+- after you raised `weekly_budget` above the sum (60 is the highest), or
+- once the next week has begun: Monday 00:00 in your time zone.
+
+Before that, switching on is refused, whoever switched the goal off: the goal stays off and nothing starts. The answer names the sum, the budget and both ways out. When the sum cannot be read, for example because the
+Backlog is broken, switching on works. A switch changed by hand in `goal.json` is not checked: while the budget is used up, the next count switches the goal off again.
+
+When the files of one goal are broken or its `goal.json` is missing, the budgets of the other goals are still checked. The log of the scheduler names the broken goal: `budget check of goal <id> failed, its budget is NOT enforced`.
 
 The sum is an estimate from public API prices, not what your subscription costs. Calls without a known price do not count.
 
@@ -70,16 +78,16 @@ Sizes are in tokens, estimated as one token for each Chinese, Japanese or Korean
 
 | Setting | Default | Range | Step | What it limits |
 |---|---|---|---|---|
-| `background` | 3000 | 1000 to 20000 | 500 | `background` in `memory.json` |
+| `background` | 3000 | 1000 to 20000 | 500 | `background` in `memory.json`. In a planning run also: all notes and decisions together, and each list of cards |
 | `instructions` | 800 | 300 to 3000 | 100 | `instructions.md` |
 | `file_list` | 2000 | 500 to 10000 | 500 | The list of files |
-| `summary` | 400 | 100 to 2000 | 100 | Each summary |
+| `summary` | 400 | 100 to 2000 | 100 | Each summary. In a planning run also: each decision, and each milestone with its cards |
 | `per_talk` | 6000 | 1000 to 40000 | 1000 | Everything that is loaded for one message in a talk |
 | `files_per_quest` | 3 | 0 to 10 | 1 | **Has no effect yet.** Meant for files handed to one card |
-| `talk_idle_minutes` | 30 | 5 to 1440 | 5 | A talk without a message for this long finishes by itself, if the site runs on [port 8790](../install.md#another-port) |
+| `talk_idle_minutes` | 30 | 5 to 1440 | 5 | A talk without a message for this long finishes by itself |
 | `weekly_budget` | 2 | 2 to 60 | any | Dollars a week. It cannot be removed |
 
-A value outside its range is refused. So is a limit below what the goal already holds: shorten the text first.
+A value outside its range is refused. So is a limit below what the goal already holds: shorten the text first. A goal whose text is over a limit anyway, for example after a change by hand, can still be switched off.
 
 ## milestones.json
 
@@ -90,7 +98,7 @@ A value outside its range is refused. So is a limit below what the goal already 
 | `milestones[].short` | text | Short name |
 | `milestones[].state` | `done`, `now`, `next`, `later` | Where it stands |
 | `milestones[].needs` | list | What must be done first, see below |
-| `milestones[].quests` | list of card ids, optional | Cards that work on this step |
+| `milestones[].quests` | list of card ids, optional | Cards that work on this step. They [belong to the goal](#cards-of-a-goal) without a field of their own |
 
 ### What a milestone needs
 
@@ -159,6 +167,9 @@ A planning run is a card of the kind [`goal-plan`](../quest-kinds.md#the-goal-pl
 | Draft | A card with its contract, and optionally a milestone, cards it waits for and an estimated price |
 | Milestone change | Add one, change the order, or mark one |
 
+The model gets the cards of the goal with their ids, so that a draft can name the cards it waits for, and the list of files and folders a draft may not touch.
+When a list of cards is over its limit, the oldest cards are left out, and the list says how many. When notes and decisions are longer than `limits.background`, the oldest decisions are left out first, then the oldest notes. What you ruled out and your newest decision stay; if they are too long together, the longest are shortened. Only when there are too many for even a short line each, the oldest of what you ruled out are left out. One line tells the model how many entries are missing.
+
 A program checks each proposal. What waits for your decision already (a question, a draft, a new milestone), or a milestone the goal has, is dropped. A draft is dropped too, with the reason in the record of the run, when
 
 - its contract is incomplete, or it touches files that may [never be changed through the API](../api/README.md#what-a-token-can-never-do),
@@ -211,7 +222,11 @@ the goal allows. The cost ledger of a card records which version of the text its
 
 ## Cards of a goal
 
-A card can say which goal it belongs to, with `goal` and `milestone` (the position, counted from 0). Both are optional. See [every field of a card](../cli.md#every-field-of-a-card).
+A card can say which goal it belongs to, with `goal` and `milestone` (the position, counted from 0). Both are optional. See [every field of a card](../cli.md#every-field-of-a-card). A card without `goal` belongs to the goal whose milestone lists it in `quests`.
+
+Cards that grow out of a card of the goal stay in the goal and at its milestone: the child cards of a `heavy` card, fix cards, replacement cards, the follow-ups of a review, the fix card of a [second look](../review.md#a-second-look-afterwards) and the cards of a `plan` card. What they use counts toward the weekly budget, and the switch holds them too.
+A goal written on the card they grow out of wins over a milestone that lists that card. When the goal is gone or its files are broken, the new card is opened all the same.
+A draft of a `plan` card that names a `goal` or `project` itself keeps it. When that is another one than the plan card's, only you can approve the plan, whatever the approval mode.
 
 A goal shows how many of its milestones are done, and which of its cards are waiting for someone: parked, paused, or waiting for your confirmation before a deploy.
 

@@ -87,6 +87,16 @@ class Review(unittest.TestCase):
         self.assertNotIn('outside caller', p)
 
 
+    def test_left_out_files_are_called_too_long_or_binary_in_every_language(self):
+        for lang, words in (('en', ('not shown', 'too long or binary')), ('ja', ('not shown', 'too long or binary')),
+                            ('zh-TW', ('太長或是二進位檔', '沒有附上')), ('zh-CN', ('太長或是二進位檔', '沒有附上'))):
+            with languages(lang, lang):
+                for st in (ST, dict(ST, round=2, blockers=['fix it'])):
+                    p = qr.review_prompt(TASK, st, 'DIFF', [('f.py', 3, 4), ('a.png', None, 7)])
+                    for part in (*words, '- f.py (+3 -4)\n- a.png (binary, 7 bytes)\n'):
+                        self.assertIn(part, p)
+
+
 class Build(unittest.TestCase):
     """Build prompts of the first round and of a fix round (rescue instructions, the last reason, a conflict from applying again)."""
     def prompt(self, work, iface='en'):
@@ -112,7 +122,7 @@ class Build(unittest.TestCase):
 
     def test_every_language_pack_has_the_same_parts_and_no_name(self):
         from steps import build
-        self.assertEqual({len(p) for p in build._PACK.values()}, {14})
+        self.assertEqual({len(p) for p in build._PACK.values()}, {13})
         for p in build._PACK.values():
             self.assertIsNone(PRIVATE.search(' '.join(p)))
 

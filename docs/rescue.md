@@ -14,6 +14,8 @@ When a card is parked for a reason that can pass by itself, the scheduler puts i
 | The merge is fine, but its deploy did not finish ([below](#a-merged-card-whose-deploy-did-not-finish)) | 15 minutes have passed |
 | No vendor had quota | The vendors it needs have quota again, in a reading made after it was parked |
 
+On this page `main` means the project's [`default_branch`](settings/projects.md), whatever its name is. With the integration mode `remote_branch` it is that branch of the remote, as last fetched. While the project is missing from the settings, that branch is not known: nothing is merged, and a resume by hand is refused.
+
 `main` is merged into the branch first. The card then goes on from `scope`: checks, tests, review. After an unfinished deploy it goes on from `deploy`.
 
 ## What is never rescued
@@ -56,8 +58,6 @@ These numbers are in the code (`orchestration/rescue.py`), not in a settings fil
 
 If one card cannot be read, or git does not answer in time, only that card is left out in this tick (`rescue-wait`).
 
-> Rescue looks at a branch with the name `main`. In a project whose default branch has another name, cards parked for failed tests or conflicts are not rescued.
-
 ## See and switch it off
 
 ```sh
@@ -66,7 +66,7 @@ python3 ~/.local/share/avalon/core/orchestration/rescue.py status        # each 
 touch ~/.local/share/avalon/state/rescue.off                             # switch it off; delete the file to switch it on
 ```
 
-`rescue.py status` prints Chinese text. The first line says how many of today's rescues are used, for example `2/6`.
+The first line of `rescue.py status` says how many of today's rescues are used, for example `2/6`.
 
 ## What the builder is told
 

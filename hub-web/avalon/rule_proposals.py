@@ -104,7 +104,8 @@ def _plans():
     out = []
     for qid, st in plan_kind.waiting():
         try:
-            cards = [c.get('title') for c in json.loads(st['draft']).get('cards') or []]
+            cards = [c.get('title') and c['title'] + ''.join(f' ({k}: {c[k]})' for k in ('goal', 'project') if c.get(k))      # another place than the plan's
+                     for c in json.loads(st['draft']).get('cards') or []]
         except (ValueError, AttributeError, TypeError):
             cards = []
         out.append({'type': 'plan', 'id': f'plan-{qid}', 'quest_id': qid, 'kind': 'plan', 'stage': 'Proposed', 'needs': 'approve',

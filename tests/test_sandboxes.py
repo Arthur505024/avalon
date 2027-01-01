@@ -1,6 +1,6 @@
 """The commands that dispatch builds for claude/codex/grok, compared with golden/vendor-sandbox-cmds.json. UPDATE_GOLDEN=1 records them again."""
 import _util
-import argparse, contextlib, json, os, re, tempfile, unittest
+import argparse, contextlib, json, os, re, tempfile, threading, unittest
 from pathlib import Path
 from unittest.mock import patch
 d = _util.load('dispatch_sandboxes', f'{_util.CORE}/skills/dispatch/dispatch')
@@ -9,6 +9,8 @@ ARGS_GOLDEN = Path(__file__).parent / 'golden' / 'claude-sandbox-args.json'    #
 CASES = {'claude-read': ('claude', 'read', 0, 0), 'claude-work': ('claude', 'work', 0, 0), 'claude-work-worktree': ('claude', 'work', 1, 0)}
 for _n in ('codex', 'grok'):
     CASES.update({f'{_n}-read': (_n, 'read', 0, 0), f'{_n}-work': (_n, 'work', 0, 0), f'{_n}-conductor': (_n, 'work', 0, 1)})
+
+RESOLVER = ['--ro-bind-try', '/run/golden/resolv.conf', '/run/golden/resolv.conf']      # the real one differs per system; test_claude_sandbox tests it
 
 
 def outside_tmp():
@@ -20,7 +22,7 @@ def outside_tmp():
     return base
 
 
-def build(tmp, to, mode, wt, cond, bwrap='/golden/bin/bwrap', stderr='', out=None, environ=None, sandbox_error=None, as_json=True, reply='', texts=None):
+def build(tmp, to, mode, wt, cond, bwrap='/golden/bin/bwrap', stderr='', out=None, environ=None, sandbox_error=None, as_json=True, reply='', texts=None, code=0):
     home, w = Path(tmp, 'home'), Path(tmp, 'wt')
     for p in (home / '.ssh', home / '.claude', w, Path(tmp, 'proj')):
         p.mkdir(parents=True, exist_ok=True)
@@ -35,10 +37,11 @@ def build(tmp, to, mode, wt, cond, bwrap='/golden/bin/bwrap', stderr='', out=Non
         for k, v in dict(STATE=f'{tmp}/state', READ_GUARD=f'{tmp}/rg.json', _CHILDREN=[]).items(): st.enter_context(patch.object(d, k, v))
         for k, v in dict(round_parent=True, who={'agents': [{'agent': to, 'ready': True}]}, rjson={}, wt_new_code='wt-0', wt_lock_acquire=1, wt_create=(str(w), str(w)), wt_finalize=(None, True)).items():
             st.enter_context(patch.object(d, k, return_value=v))
-        for t, k, v in [(d, 'wt_root_check', None), (d.shutil, 'which', '/usr/bin/setpriv'), (d.pwd, 'getpwuid', pw), (d.claude_sandbox, 'find_bwrap', bwrap), (d.claude_sandbox, 'preflight', sandbox_error)]:
+        for t, k, v in [(d, 'wt_root_check', None), (d.shutil, 'which', '/usr/bin/setpriv'), (d.pwd, 'getpwuid', pw), (d.claude_sandbox, 'find_bwrap', bwrap), (d.claude_sandbox, 'preflight', sandbox_error),
+                        (d.claude_sandbox, '_resolver_args', RESOLVER)]:
             st.enter_context(patch.object(t, k, return_value=v))
         popen, pr, _ = [st.enter_context(x) for x in (patch.object(d.subprocess, 'Popen'), patch('builtins.print'), patch.object(d.subprocess, 'run'))]
-        popen.return_value.communicate.return_value, popen.return_value.returncode = (reply, stderr), 0
+        popen.return_value.communicate.return_value, popen.return_value.returncode = (reply, stderr), code
         with contextlib.suppress(SystemExit): d.cmd_ask(a)
     if texts is not None: texts.append('\n'.join(str(c.args[0]) for c in pr.call_args_list if c.args))
     if out is not None: out.append(' '.join(str(c) for c in pr.call_args_list))
@@ -67,7 +70,8 @@ FIXED = {'home': '/golden/home', 'bwrap': '/golden/bin/bwrap'}
 
 class WrapInterface(unittest.TestCase):
     def fixed(self, kind, rules=FIXED, workdir='/golden/home/.cache/wt/wt-00000000'):
-        with patch('os.path.isdir', return_value=True), patch('os.path.isfile', return_value=True), patch('os.makedirs'):
+        with patch('os.path.isdir', return_value=True), patch('os.path.isfile', return_value=True), patch('os.makedirs'), \
+                patch.object(d.claude_sandbox, '_resolver_args', return_value=RESOLVER):
             return sandboxes.wrap(kind, CMD, workdir, rules)
 
     @_util.skipUnless('orchestration/paths_host.py')
@@ -227,6 +231,10 @@ class EveryVendor(unittest.TestCase):
         self.assertIsNone(step.work_copy(f'{fake}\n{d.RESULT_LINE}{{"worktree": null, "path": null}}\n'))
 
 
+DENIED = 'bwrap: setting up uid map: Permission denied\n'      # as on a host that blocks user namespaces
+NOW = 10_000_000      # pinned clock; more than 24 hours after 0, which stands for 'never failed'
+
+
 class FailClosed(unittest.TestCase):
     """A sandbox that could not be applied fails the job and pauses that vendor for 24 hours; claude-sandbox.off still switches it off."""
     def run_case(self, case, providers=None, off=False, **kw):
@@ -250,6 +258,81 @@ class FailClosed(unittest.TestCase):
         self.assertIsNone(got)
         self.assertIn('mkdir /x', out)
         self.assertIn('claude', guard)
+
+    def replay(self, tmp, now, case='claude-work-worktree', on_read=lambda: None, **kw):
+        out, f = [], Path(tmp, 'rg.json')
+        saved = lambda: json.loads(f.read_text()) if f.exists() else {}      # build() stubs rjson: read the real pause record here
+
+        def read():
+            guard = saved()
+            on_read()
+            return guard
+        with patch.object(d.time, 'time', return_value=now), patch.object(d, 'read_guard', read):
+            return build(tmp, *CASES[case], out=out, **kw), out[0], saved()
+
+    def test_bwrap_denied_in_the_preflight_never_starts_the_job_and_pauses(self):
+        with patch.object(cs.subprocess, 'run', return_value=cs.subprocess.CompletedProcess([], 1, '', DENIED)):
+            why = cs.preflight(['/golden/bin/bwrap', '--', 'claude'])
+        with tempfile.TemporaryDirectory(prefix='avalon-test-sbx-') as tmp:
+            got, out, guard = self.replay(tmp, NOW, sandbox_error=why)
+            self.assertIsNone(got)
+            self.assertIn('uid map', out)
+            self.assertEqual(guard, {'claude': {'failed_at': NOW, 'before_job': True}})
+            self.assertIsNotNone(self.replay(tmp, NOW + 60)[0])        # bwrap works again: no wait of 24 hours
+
+    def test_bwrap_that_fails_at_the_job_itself_pauses_24_hours(self):
+        for case, key in (('claude-work-worktree', 'claude'), ('claude-work', 'claude'), ('codex-work', 'codex:work'), ('grok-work', 'grok:work')):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=outside_tmp() if case == 'grok-work' else None, prefix='avalon-test-sbx-') as tmp:
+                got, out, guard = self.replay(tmp, NOW, case, stderr=DENIED, code=1)
+                self.assertIn('/golden/bin/bwrap', got)
+                self.assertIn('uid map', out)
+                self.assertIn('沙盒沒有套上', out)
+                self.assertEqual(guard, {key: {'failed_at': NOW}})
+                got, out, guard = self.replay(tmp, NOW + 86399, case)      # the next job does not start bwrap again
+                self.assertIsNone(got)
+                self.assertIn('暫停中', out)
+                self.assertIsNotNone(self.replay(tmp, NOW + 86400, case)[0])
+
+    def test_a_parallel_grok_read_keeps_the_pause_of_claude(self):
+        reads, arrived, flock = [], threading.Event(), d.fcntl.flock
+
+        def claude_fails():
+            try:
+                d.change_guard(lambda g: sandboxes.guard_fail(g, 'claude', NOW))
+            finally:
+                arrived.set()
+        writer = threading.Thread(target=claude_fails)
+
+        def seen_flock(*args):
+            if threading.current_thread() is writer:
+                arrived.set()       # Claude has reached the lock (without a lock: it has written, see claude_fails)
+            return flock(*args)
+
+        def on_read():
+            if threading.current_thread() is writer:
+                return
+            reads.append(1)
+            if len(reads) == 2:     # 1 = pause check before the job, 2 = Grok has read the empty record and is about to write it back
+                writer.start()
+                self.assertTrue(arrived.wait(30))
+        real = d.providers()
+        ps = {**real, 'grok': {k: v for k, v in real['grok'].items() if k != 'sandbox_unsafe_dirs'}}      # so that /tmp will do and no sandbox skips this
+        with tempfile.TemporaryDirectory(prefix='avalon-test-sbx-') as tmp:
+            with patch.object(d, 'READ_GUARD', f'{tmp}/rg.json'), patch.object(d.fcntl, 'flock', seen_flock), patch.object(d, 'providers', return_value=ps):
+                self.assertIsNotNone(self.replay(tmp, NOW, 'grok-read', on_read=on_read)[0])
+                self.assertEqual(len(reads), 2)
+                writer.join(30)
+            got, out, guard = self.replay(tmp, NOW + 86399)
+            self.assertEqual(guard, {'claude': {'failed_at': NOW}})
+            self.assertIsNone(got)      # bwrap is not started again
+            self.assertIn('暫停中', out)
+
+    def test_an_ordinary_failure_does_not_pause(self):
+        for kw in ({'code': 1, 'stderr': 'API error'}, {'code': 1, 'stderr': DENIED, 'reply': '{"type": "system"}'}, {'code': 1, 'stderr': f'API error\n{DENIED}'},
+                   {'code': 0, 'stderr': DENIED}, {'code': 1}):
+            with self.subTest(**kw), tempfile.TemporaryDirectory(prefix='avalon-test-sbx-') as tmp:
+                self.assertIsNotNone(build(tmp, *CASES['claude-work-worktree'], **kw))
+                self.assertFalse(Path(tmp, 'rg.json').exists())
 
     def test_a_folder_that_cannot_be_boxed_refuses_only_this_job(self):
         with patch.object(d.claude_sandbox, 'project_dir', side_effect=d.claude_sandbox.SandboxError('would open settings')):
@@ -303,6 +386,65 @@ class FailClosed(unittest.TestCase):
         self.assertEqual(guard, {})
 
 
+class Seatbelt(unittest.TestCase):
+    """macOS: read and work jobs of Claude both go through mac_sandbox; the tools that rely on Avalon's bwrap get no write jobs."""
+    def mac(self, case, off=False, **kw):
+        real = sandboxes.os_kind
+        with tempfile.TemporaryDirectory(prefix='avalon-test-sbx-') as tmp, patch.object(sandboxes, 'os_kind', lambda k, c: real(k, c, 'darwin')), \
+                patch.object(sandboxes.mac_sandbox, 'wrap', **kw) as wrap:
+            if off: Path(tmp, 'state').mkdir(); Path(tmp, 'state', 'claude-sandbox.off').touch()
+            out = []
+            got = build(tmp, *case, out=out, bwrap=None)
+            guard = Path(tmp, 'rg.json')
+            return got, out[0], json.loads(guard.read_text()) if guard.exists() else {}, wrap
+
+    def test_other_systems_keep_the_declared_kind(self):
+        for kind in sandboxes.KINDS:
+            self.assertEqual([sandboxes.os_kind(kind, c, 'linux') for c in (True, False)], [kind, kind])
+            self.assertEqual(sandboxes.os_kind(kind, True, 'darwin'), 'seatbelt')
+        self.assertEqual([sandboxes.os_kind(k, False, 'darwin') for k in ('none', 'bwrap', 'vendor_native', 'landlock_verified')],
+                         ['none', 'none', 'vendor_native', 'landlock_verified'])
+
+    def test_read_and_work_jobs_of_claude_are_wrapped(self):
+        for case in (CASES['claude-read'], CASES['claude-work-worktree'], CASES['claude-work']):
+            got, _, guard, wrap = self.mac(case, side_effect=lambda cmd, *a, **k: ['BOX', *cmd])
+            self.assertEqual((got[3], got[4], wrap.call_args.args[2], guard), ('BOX', 'claude', case[1], {}))
+
+    def test_not_applied_never_starts_and_does_not_pause(self):
+        """It is tried before every job, so a missing sign-in file must not lock Claude out for a day once it is there."""
+        for case in (CASES['claude-read'], CASES['claude-work-worktree'], CASES['claude-work']):
+            got, out, guard, _ = self.mac(case, side_effect=sandboxes.mac_sandbox.SandboxError('no Claude sign-in for workers'))
+            self.assertIsNone(got)
+            self.assertIn('no Claude sign-in for workers', out)
+            self.assertEqual(guard, {})
+
+    def test_the_off_switch_does_nothing_on_macos(self):
+        for case in (CASES['claude-read'], CASES['claude-work-worktree'], CASES['claude-work']):
+            got, out, _, wrap = self.mac(case, off=True, side_effect=sandboxes.mac_sandbox.SandboxError('no token'))
+            self.assertEqual((got, wrap.called, 'no token' in out), (None, True, True))
+
+    def test_write_jobs_of_other_tools_never_start(self):
+        for to in ('gemini', 'agclaude', 'codex'):
+            got, out, guard, wrap = self.mac((to, 'work', 0, 0))
+            self.assertIsNone(got, to)
+            self.assertFalse(wrap.called)
+            self.assertIn('bwrap not found' if to == 'codex' else 'macOS', out)
+            self.assertEqual(set(guard), {'codex:work'} if to == 'codex' else set())
+        self.assertIsNotNone(self.mac(('gemini', 'read', 0, 0))[0])
+
+    def test_the_refusals_follow_the_interface_language(self):
+        for lang, no_box, not_applied in (('en', 'no sandbox for gemini', 'The claude job was not started, because the macOS sandbox was not applied: no token.'), ('zh-TW', '沒有給它的沙盒', 'claude 的工作沒有派出,因為 macOS 沙盒沒有套上:no token。')):
+            with self.subTest(lang=lang), patch.object(d.language, 'interface_language', return_value=lang):
+                self.assertIn(no_box, self.mac(('gemini', 'work', 0, 0))[1])
+                self.assertIn(not_applied, self.mac(CASES['claude-work'], side_effect=sandboxes.mac_sandbox.SandboxError('no token'))[1])
+                for text in d.MAC_TEXT[lang].values():                      # one sentence each
+                    self.assertEqual(len(re.findall(r'[.!?](?=\s|$)|。', text)), 1, text)
+
+    def test_reason_never_carries_the_text_of_an_unknown_error(self):
+        with patch.object(sandboxes.mac_sandbox, 'wrap', side_effect=PermissionError(13, 'x', '/secret/path')):
+            self.assertEqual(sandboxes.wrap('seatbelt', ['claude'], '/w', {}).detail, 'PermissionError')
+
+
 class LandlockVerified(unittest.TestCase):
     def test_post_check(self):
         self.assertEqual(sandboxes.post_check('')[0], True)
@@ -317,6 +459,8 @@ class LandlockVerified(unittest.TestCase):
         self.assertFalse(sandboxes.guard_blocked(g, 'grok', now=1001, verifying=True))
         g2, ok = sandboxes.guard_update(g, 'grok', 'all good', now=2000)
         self.assertEqual((ok, g2, g), (True, {}, {'grok': {'failed_at': 1000}}))
+        self.assertEqual(sandboxes.guard_update(g, 'grok', '', started=1001)[0], {})
+        self.assertEqual(sandboxes.guard_update(g, 'grok', '', started=1000.5)[0], g)      # another job failed after this one started: stays paused
 
 
 class ProviderSandboxField(unittest.TestCase):

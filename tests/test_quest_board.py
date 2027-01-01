@@ -83,6 +83,20 @@ class QuestBoardTest(unittest.TestCase):
         self.assertTrue(board['sky']['repairing'])
         self.assertEqual(board['sky']['working'], 2)
 
+    def test_testing_card_says_when_not_isolated(self):
+        note, part, log = 'Tests are not fully isolated', {'sandbox': 'partial: no bwrap', 'pid': 1}, self.path / 'deploy.log'
+        runs = {'part': ('test', part, note), 'waits': ('test', {**part, 'pid': None}, None), 'verify': ('verify', part, note),
+                'again': ('test', {'sandbox': 'isolated: x', 'pid': 1, 'sandbox_partial': 'partial: no bwrap'}, None),      # only an earlier run
+                'suite': ('deploy', {**part, 'deploy_phase': 'tests'}, note), 'script': ('deploy', {**part, 'log': str(log)}, None),
+                'final': ('final', {**part, 'final_mode': 'cmd'}, f'Running the final check · {note}')}
+        for text in ('phase: tests running\n[sandbox] partial: no bwrap\n', 'phase: tests running\n[sandbox] partial: no bwrap\nphase: preflight\n'):
+            log.write_text(text)
+            for qid, (step, extra, _) in runs.items():
+                self.run_record(qid, step, **{'log': None, **extra})
+            lanes = self.board([self.card(q) for q in runs])['lanes']
+            got = {c['id']: c.get('reason') for lane in ('running', 'review', 'deploy') for c in lanes[lane]}
+            self.assertEqual(got, {**{q: r[2] for q, r in runs.items()}, 'script': None if 'preflight' in text else note})
+
     def test_cards_carry_stage_lights(self):
         """Light change card, heavy mother card, parked card and a 'progress' pipeline, all from pipelines.slot_state."""
         self.run_record('light', 'test', [{'step': 'read'}, {'step': 'build'}, {'step': 'build'}])
@@ -386,10 +400,19 @@ class QuestBoardTest(unittest.TestCase):
         js = line.strip() + r"""
 const dot = 'test \u00b7 ';
 const rows = [['test', dot + 'CI', dot + 'CI'], ['test', dot + 'local', dot + 'local'], ['test', '', 'test'], ['review', dot + 'CI', 'review']];
+const note = 'Tests are not fully isolated';
+globalThis.tr = k => k; globalThis.esc = x => x;
+if (stageLabel('deploy', {reason: note}) !== 'stage.deploy \u00b7 ' + note || stageLabel('test', {reason: dot + 'local \u00b7 ' + note}) !== dot + 'local \u00b7 ' + note
+    || stageLabel('deploy', {reason: 'waits'}) !== 'stage.deploy') { console.error('note'); process.exit(1); }
 for (const [s, reason, exp] of rows) {
   const got = stageWord(s, reason ? {reason} : {});
   if (got !== exp) { console.error(JSON.stringify([s, reason, got, exp])); process.exit(1); }
 }
+const isErr = () => false, isYours = isErr, COLORS = {}, kidState = () => 'done';
+""" + text[text.index('  function momHTML('):text.index('  function openHTML(')] + r"""
+const mom = reason => momHTML({id: 'm', rank: '', raw: {reason, fleet: {final: 'running', children: []}}}, 'build');
+if (!mom('Running the final check \u00b7 ' + note).includes('fleet.finalRunning \u00b7 ' + note + '</div>') || mom('Running the final check').includes(note)) {
+  console.error('final'); process.exit(1); }
 console.log('ok');
 """
         got = subprocess.run(['node', '-e', js], capture_output=True, text=True)

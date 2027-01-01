@@ -24,6 +24,7 @@ import json, os, sys, time
 from datetime import datetime, timedelta, timezone
 
 import paths
+from steps.procs import start_ticks
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 STATE = paths.STATE
@@ -129,11 +130,7 @@ def _quota(history, providers, since, until):
 
 
 def _alive(pid, start):
-    try:
-        with open(f'/proc/{pid}/stat') as f:
-            return f.read().rsplit(')', 1)[1].split()[19] == start
-    except (OSError, IndexError):
-        return False
+    return start is not None and start_ticks(pid) == start
 
 
 def read_active(directory, alive=_alive):

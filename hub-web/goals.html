@@ -75,11 +75,22 @@ a:focus-visible,button:focus-visible,.ack:focus-visible{outline:2px solid var(--
 .card .t{font-size:16.5px;font-weight:600;letter-spacing:-.01em;line-height:1.35} .card .m{font-size:14px;color:var(--dim);margin-top:4px} .card.warm .f{background:var(--warm)} a.card:hover .f{background:var(--fg)}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:12px;margin-top:12px}
 .miles{list-style:none;margin:0;padding:0} .miles>li{border-bottom:1px solid var(--line);padding:15px 2px} .mh{display:grid;grid-template-columns:26px minmax(0,1fr) auto;gap:2px 14px;align-items:baseline} .mh b{font-size:16.5px;font-weight:600} .mh span{color:var(--dim);font-size:15px} .mh .ice{color:var(--ice)}
+/* tabs, talk, memory */
+.tabs{display:flex;gap:26px;margin:26px 0 4px;border-bottom:1px solid var(--line)} .tabs a{display:flex;align-items:center;min-height:44px;color:var(--dim);text-decoration:none;font-size:16px;font-weight:600;border-bottom:2px solid transparent;margin-bottom:-1px} .tabs a[aria-current]{color:var(--fg);border-color:var(--fg)}
+.talkb{all:unset;box-sizing:border-box;cursor:pointer;display:block;width:100%;margin-top:22px;padding:28px 28px 26px;border:1px solid var(--fg);background:#0a0a0c} .talkb:hover{background:#141418} .talkb:focus-visible{outline:2px solid var(--fg);outline-offset:3px} .talkb:disabled{border-color:var(--line2);color:var(--faint);cursor:default} .talkb b{display:block;font-size:24px;font-weight:700} .talkb span{display:block;margin-top:8px;font-size:15.5px;color:var(--dim);max-width:60ch}
+.thr{list-style:none;margin:22px 0 18px;padding:0;display:flex;flex-direction:column;gap:18px} .thr li{max-width:64ch;line-height:1.65} .thr .who{display:block;font-size:14px;font-weight:600;color:var(--dim);margin-bottom:2px} .thr .you{border-left:2px solid var(--fg);padding-left:14px} .pre{white-space:pre-wrap}
+.keep{display:flex;flex-wrap:wrap;gap:2px 12px;align-items:center;margin-top:6px;font-size:14px;color:var(--dim)} .lk{all:unset;cursor:pointer;font-size:14px;color:var(--fg);text-decoration:underline;text-underline-offset:4px;padding:11px 2px} .lk:focus-visible{outline:2px solid var(--fg)} .lk:disabled{color:var(--faint);cursor:default}
+.endr{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin-top:18px} .endr p{flex:1 1 240px} .ack.last{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;justify-content:space-between;margin-top:18px}
+.li{list-style:none;margin:0;padding:0} .li>li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 16px;padding:14px 2px;border-bottom:1px solid var(--line);align-items:start} .li small{display:block;font-size:14px;color:var(--dim)} .li b{font-weight:600} .li a{color:inherit} .li .row{margin:0} .li>li.form{display:block} .form label{display:block;margin:0 0 6px} .form .edit+label{margin-top:12px}
+/* milestones, files, settings */
+.li>li>.btn{justify-self:start} @media (min-width:761px){.li>li[data-set]{grid-template-columns:minmax(0,1fr) 400px}}
+.ctl{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:flex-end;width:min(100%,400px)} .ctl .edit{flex:1 1 150px;width:auto;min-width:0;min-height:44px} .val{color:var(--ice);margin-left:10px} .li .ack{grid-column:1 / -1;margin:4px 0 0}
+.pick{position:relative;display:inline-flex;align-items:center} .pick input{position:absolute;inset:0;width:100%;opacity:0;cursor:pointer} .pick:focus-within{outline:2px solid var(--fg);outline-offset:3px} .fold summary{cursor:pointer;padding:11px 0;font-size:15px} .fold summary:focus-visible{outline:2px solid var(--fg)} .fold{grid-column:1 / -1}
 @media (max-width:1000px){.plates.slims{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:900px){.topnav{gap:14px;padding:0 14px;height:54px} .topnav .links{gap:16px;overflow-x:auto} .topnav .links a:nth-child(n+5){display:none} .topnav .me{display:none}}
 @media (max-width:760px){.wrap{padding-top:24px} .plates,.plates.slims{grid-template-columns:minmax(0,1fr);gap:14px} .plates.slims{gap:10px}
   .gi,.gp.hero .gi{grid-template-columns:72px minmax(0,1fr) auto;gap:0 14px;padding:22px 20px 22px 18px} .gn{font-size:21px} .gp.hero .gn{font-size:25px} .gctl{margin-right:8px}
-  .box{padding:16px} .dfacts{grid-template-columns:minmax(0,1fr);gap:0} .dfacts dd{margin-bottom:10px}}
+  .box{padding:16px} .talkb{padding:22px 18px} .li>li{grid-template-columns:minmax(0,1fr)} .ctl{justify-content:flex-start} .tabs{gap:18px} .dfacts{grid-template-columns:minmax(0,1fr);gap:0} .dfacts dd{margin-bottom:10px}}
 @media (prefers-reduced-motion:reduce){*{transition:none !important}}
 </style>
 </head>
@@ -103,19 +114,25 @@ const ago = iso => { const s = (Date.parse(iso) - Date.now()) / 1000, a = Math.a
   return !Number.isFinite(s) ? '' : a < 3600 ? f.format(Math.round(s / 60), 'minute') : a < 86400 ? f.format(Math.round(s / 3600), 'hour') : f.format(Math.round(s / 86400), 'day'); };
 
 // ── What is typed is kept in this browser until it is sent, so a refresh or a redraw loses nothing ──
-const typed = {}, KEY = 'avalon.goals.';
-const kept = k => { if (!(k in typed)) { try { typed[k] = localStorage.getItem(KEY + k) || ''; } catch (e) { typed[k] = ''; } } return typed[k]; };
-const keep = (k, v) => { typed[k] = v; try { v ? localStorage.setItem(KEY + k, v) : localStorage.removeItem(KEY + k); } catch (e) {} };
+// Each tab has its own copy (sessionStorage). localStorage holds the newest one for a tab opened later; a tab clears it only while it is still its own words.
+// A message this tab did not type itself follows that shared copy, until the tab types.
+const typed = {}, own = new Set(), KEY = 'avalon.goals.', FOLLOWS = /^(msg|sent)\./;
+const store = (where, k, v) => { try { const s = window[where]; return v === undefined ? s.getItem(KEY + k) : v === null ? s.removeItem(KEY + k) : s.setItem(KEY + k, v); } catch (e) { return null; } };
+const kept = k => { if (!(k in typed)) { const v = store('sessionStorage', k); typed[k] = v ?? store('localStorage', k) ?? '';
+  if (v != null) own.add(k); else if (typed[k] && !FOLLOWS.test(k)) { own.add(k); store('sessionStorage', k, typed[k]); } } return typed[k]; };
+const keep = (k, v) => { const was = kept(k); typed[k] = v; own.add(k); store('sessionStorage', k, v); if (v || store('localStorage', k) === was) store('localStorage', k, v || null); };
 
-// ── The API is the only source (docs/api/goals.md). A refusal is an Error whose message is the API's own sentence ──
-const refusal = out => (out.errors || []).map(e => [e.path === '(root)' ? '' : e.path, e.message + (/[.!?]$/.test(e.message) ? '' : '.'), e.hint].filter(Boolean).join(' ')).join(' ') || out.message || out.error || T['error.network'];
+// ── The API is the only source (docs/api/goals.md). A refusal is an Error whose message is the API's own sentence; a used-up budget is said in the page's language ──
+const overBudget = o => t(o.spent < o.highest ? 'ack.over_budget' : 'ack.over_highest', {...o, spent: '$' + o.spent.toFixed(2), budget: '$' + o.budget, highest: '$' + o.highest});
+const refusal = out => (out.errors || []).map(e => e.over_budget ? overBudget(e.over_budget) : [e.path === '(root)' ? '' : e.path, e.message + (/[.!?]$/.test(e.message) ? '' : '.'), e.hint].filter(Boolean).join(' ')).join(' ') || out.message || out.error || T['error.network'];
 async function api(method, path, body) {
   let r, out;
+  if (body && new Blob([JSON.stringify(body)]).size > 65536) throw Object.assign(new Error(T['error.too_big']), {refused: true});       // the site reads no more than this in one request
   try {
     r = await fetch('/api/v1/goals' + path, {method, cache: 'no-store', headers: method === 'GET' ? {} : {'Content-Type': 'application/json', 'X-Avalon': '1'}, body: body && JSON.stringify(body)});
     out = await r.json();
   } catch (e) { throw new Error(T['error.network']); }
-  if (!r.ok) throw new Error(refusal(out));
+  if (!r.ok) throw Object.assign(new Error((out.errors || []).some(e => e.path === 'rev') ? T['mem.changed'] : refusal(out)), {refused: true});      // without `refused` nobody knows if it arrived
   return out;
 }
 
@@ -146,30 +163,67 @@ function frame(el) {
 const sized = new ResizeObserver(es => es.forEach(e => frame(e.target)));
 
 /* ══ State ══ */
-let me = null, list = null, goal = null, plan = null, failed = '', ack = null, busy = false, seq = 0, shown = '';
-const route = () => { const m = /^#goal\/([a-z0-9-]+)$/.exec(location.hash); return m ? m[1] : ''; };
+let me = null, list = null, goal = null, plan = null, talk = null, files = null, conf = null, picked = null, sure = '', asking = null, failed = '', ack = null, busy = false, seq = 0, shown = '';
+const where = () => { const m = /^#goal\/([a-z0-9-]+)(?:\/(talk|memory|files|settings)(?:\/([\w-]+))?)?$/.exec(location.hash) || []; return {id: m[1] || '', tab: m[2] || 'plan', sid: m[3] || ''}; };   // #goal/<id>, /talk, /talk/<session>, /memory, /files, /settings
+const route = () => where().id;
 const writable = () => !!me && me.can_write === true && !$('demo-badge');        // demo mode answers as signed in, but refuses every write
 const allOn = () => !(list && list.switch && list.switch.on === false), live = g => allOn() && g.on !== false;
 
-async function load() {
-  const n = ++seq, id = route();
+// The read answer of a goal has no settings. The answer to a change has them all, also when nothing is to change: that writes nothing (docs/api/goals.md).
+// `again` is the reading every 30 seconds, which leaves them alone.
+const readConf = id => api('PATCH', '/' + id, {}).catch(e => ({id, error: e.message}));
+async function load(again) {
+  const n = ++seq, {id, tab, sid} = where();
   try {
-    const got = await Promise.all([api('GET', '').catch(e => { if (!id) throw e; return null; }), id && api('GET', '/' + id), id && api('GET', `/${id}/plan`).catch(e => ({error: e.message}))]);
+    const got = await Promise.all([api('GET', '').catch(e => { if (!id) throw e; return null; }), id && api('GET', '/' + id), id && tab === 'plan' && api('GET', `/${id}/plan`).catch(e => ({error: e.message})), id && tab === 'talk' && readTalks(id, sid),
+      id && tab === 'files' && api('GET', `/${id}/files`).then(x => ({...x, id}), e => ({id, error: e.message})), id && tab === 'settings' && writable() && (again && conf && conf.id === id && !conf.error ? conf : readConf(id))]);
     if (n !== seq) return;
-    [list, goal, plan] = [got[0] || list, got[1] || null, got[2] || null]; failed = '';
+    [list, goal, plan, talk, files, conf] = [got[0] || list, ...got.slice(1).map(x => x || null)]; failed = '';
   } catch (e) { if (n !== seq) return; failed = e.message; }
   draw();
 }
+// The talks of a goal and one of them whole: the one in the address, else the newest that is not finished.
+async function readTalks(id, sid) {
+  const at = location.hash;
+  try {
+    const {talks} = await api('GET', `/${id}/talks`), one = sid || (talks.filter(x => !x.ended).pop() || {}).id, now = one ? await api('GET', `/${id}/talks/${one}?full=1`) : null;
+    if (now) {              // what was sent is in the talk now: the kept copy has done its work, also after a reload
+      const s = stored('sent.' + one);
+      if (s && now.messages.slice(s.n).some(m => m.role === 'owner' && m.text === s.text)) { if (kept('msg.' + one).trim() === s.text) keep('msg.' + one, ''); keep('sent.' + one, ''); } else if (s && !now.pending && now.failed) keep('sent.' + one, '');
+    }
+    if (ack && ack.lost && ((talks.find(x => x.id === ack.lost.sid) || {}).ended || (now && now.id === ack.lost.sid && (now.pending || now.messages.length > ack.lost.n)))) ack = null;       // it had arrived after all
+    return {at, talks, now};
+  } catch (e) { return {at, error: e.message}; }
+}
+// A message or a finish waits for a model, maybe for minutes, so the rest of the page stays usable. The site knows what is pending and what
+// failed; the connection may be cut long before the answer is there, so its error counts only when the talk itself does not know better.
+async function ask(kind, path, body) {
+  if (asking || busy) return;
+  const id = goal.id, sid = talk.now.id, n = talk.now.messages.length, from = location.hash, mine = asking = {kind, sid, n, text: body.text};
+  if (body.text) keep('sent.' + sid, JSON.stringify({n, text: body.text}));
+  ++seq; ack = null; draw();
+  let out = null, bad = '', lost = false;
+  try { out = await api('POST', `/${id}/talks/${sid}/${path}`, body); } catch (e) { bad = e.message; lost = !e.refused; }
+  if (bad && !lost && body.text) keep('sent.' + sid, '');      // refused: not in the talk. Cut off: readTalks finds out, now or when the site can be reached again
+  if (bad) { const now = await api('GET', `/${id}/talks/${sid}`).catch(() => null); if (now && (now.pending || now.ended || now.messages.length > n)) bad = ''; }
+  asking = null;
+  const text = bad || (kind === 'finish' && out ? t('ack.finished', {summary: out.summary}) : '');
+  if (text) ack = {place: location.hash === from ? 'talk' : 'top', text, bad: !!bad, lost: bad && lost && {sid, n}, at: location.hash, seen: true};
+  if (busy) return;                     // another change is on its way and reads everything again
+  await load(); $('live').textContent = text || (out ? T['talk.answered'] : '');
+  const last = out && kind === 'message' && location.hash === from && document.querySelector('.thr li:last-child'); if (last) last.scrollIntoView({block: 'nearest'});
+}
 // One change: send it, say that it was received or why it was refused, then read everything again.
 // `place` is the part that shows the answer; 'top' is on the list and on a goal, and takes the answer when the owner moved on before it came.
-async function send(place, call, said, after) {
+// `to` finds what gets the focus after a change that was made, instead of the answer.
+async function send(place, call, said, after, to) {
   if (busy) return;
-  const from = route(), mine = {place};
+  const from = location.hash, mine = {place};
   busy = true; ++seq; ack = null; draw();
-  try { const out = await call(); if (route() !== from) mine.place = 'top'; if (after) after(out); mine.text = said(out); } catch (e) { Object.assign(mine, {text: e.message, bad: true}, route() !== from && {place: 'top'}); }
-  mine.at = route(); ack = mine; busy = false; await load();
+  try { const out = await call(); if (location.hash !== from) mine.place = 'top'; if (after) after(out); mine.text = said(out); } catch (e) { Object.assign(mine, {text: e.message, bad: true}, location.hash !== from && {place: 'top'}); }
+  mine.at = location.hash; ack = mine; busy = false; await load();
   mine.seen = true; $('live').textContent = mine.text;
-  const el = ack === mine && document.querySelector('.ack:not(#failed)'); if (el) { el.focus({preventScroll: true}); el.scrollIntoView({block: 'nearest'}); }
+  const el = ack === mine && ((!mine.bad && to && to()) || document.querySelector('.ack:not(#failed)')); if (el) { el.focus({preventScroll: true}); el.scrollIntoView({block: 'nearest'}); }
 }
 
 /* ══ Parts ══ */
@@ -177,6 +231,7 @@ const said = place => ack && ack.place === place ? `<div class="${cls('ack', ack
 const btn = (a, k, c = '', off = false) => `<button type="button" class="btn ${c}" data-a="${esc(a)}"${busy || off ? ' disabled' : ''}>${te(k)}</button>`;
 const sw = (a, on, label) => `<button type="button" class="sw" role="switch" aria-checked="${on}" aria-label="${esc(label)}" data-a="${esc(a)}"${busy || !writable() ? ' disabled' : ''}></button>`;
 const field = (k, label, rows) => `<textarea class="edit" id="f-${esc(k)}" data-keep="${esc(k)}" rows="${rows}" aria-label="${te(label)}">${esc(kept(k))}</textarea>`;
+const choose = (k, label, opts, now, about = '') => `<select class="edit" id="f-${esc(k)}" data-keep="${esc(k)}" aria-label="${te(label)}"${about}>${opts.map(([v, text]) => `<option value="${v}"${v === now ? ' selected' : ''}>${te(text)}</option>`).join('')}</select>`;
 const sect = (k, n, c = '') => `<h2 class="sect ${c}">${te(k)}${n == null ? '' : `<i>${n}</i>`}</h2>`;
 const facts = rows => `<dl class="dfacts">${rows.filter(r => r[1]).map(r => `<dt>${te(r[0])}</dt><dd>${esc(r[1])}</dd>`).join('')}</dl>`;
 const status = g => !allOn() ? te('status.all_off') : g.on === false ? te('status.off') : g.waiting ? `<span class="wm">${te('status.waiting', {n: g.waiting})}</span>` : te('status.on');
@@ -209,7 +264,7 @@ function listHTML() {
 const isPlan = c => /^Plan the next steps of goal /.test(c.title), planCard = g => g.unassigned.find(c => isPlan(c) && c.state !== 'done');
 function planStart(g) {
   const open = planCard(g), last = plan && plan.runs && plan.runs[0], log = (g.switch && g.switch.log) || [], spent = Object.values((log[log.length - 1] || {}).spent || {}).reduce((a, b) => a + b, 0);
-  const why = !allOn() ? t('plan.all_off') : g.on === false ? (g.switch && g.switch.reason === 'budget' ? t('plan.budget', {spent: '$' + spent.toFixed(2)}) : t('plan.off'))
+  const why = !allOn() ? t('plan.all_off') : g.on === false ? (g.switch && g.switch.reason === 'budget' ? t(spent < RANGES.weekly_budget[1] ? 'plan.budget' : 'plan.budget_highest', {spent: '$' + spent.toFixed(2), highest: '$' + RANGES.weekly_budget[1]}) : t('plan.off'))
     : open ? t(open.state === 'todo' ? 'plan.queued' : STOPPED.includes(open.state) ? 'plan.stopped' : 'plan.running') : '';
   const when = last ? t('plan.last', {when: ago(last.at), n: last.proposed.length}) : plan && plan.runs ? t('plan.never') : '';
   return `<div class="hact">${writable() ? btn('plan', 'plan.button', '', !!why) : ''}<p id="plan-state">${esc([why, when].filter(Boolean).join(' '))}${open ? ` <a href="/quests#task-${encodeURIComponent(open.id)}">${te('plan.see')}</a>` : ''}</p></div>${plan && plan.error ? `<div class="ack bad">${esc(plan.error)}</div>` : ''}`;
@@ -228,21 +283,141 @@ function draftHTML(w) {
 }
 function changeHTML(w) {
   const m = w.item, name = i => (goal.milestones[i] || {}).name || i + 1;
-  const what = m.action === 'add' ? t('change.add', {name: m.name}) : m.action === 'mark' ? t('change.mark', {name: name(m.index), state: t('mile.' + m.state)}) : t('change.reorder', {names: m.order.map((o, i) => `${i + 1}. ${name(o)}`).join('  ')});
+  const slots = [...(m.order || [])].sort((a, b) => a - b), whole = () => goal.milestones.map((_, i) => slots.includes(i) ? m.order[slots.indexOf(i)] : i);      // those added after the proposal keep their places
+  const what = m.action === 'add' ? t('change.add', {name: m.name}) : m.action === 'mark' ? t('change.mark', {name: name(m.index), state: t('mile.' + m.state)}) : t('change.reorder', {names: whole().map((o, i) => `${i + 1}. ${name(o)}`).join('  ')});
   return `<div class="box w"><p class="dq">${esc(what)}</p><p class="dimt">${esc(m.reason)}</p>${writable() ? `<div class="row">${btn('accept|' + w.id, 'change.accept', 'main')}</div>` : ''}</div>`;
+}
+/* ══ Talk ══ */
+const talkLink = x => `<li><div><a href="#goal/${esc(goal.id)}/talk/${esc(x.id)}">${x.ended ? esc(x.summary) : te('talk.unfinished')}</a><small>${esc([ago(x.started), x.ended && x.decisions.length ? t('talk.decisions', {n: x.decisions.length}) : ''].filter(Boolean).join(' · '))}</small></div></li>`;
+const inMemory = (e, sid) => goal[e.kind].some(x => x.title === e.title && x.words === e.words && x.source === 'talk ' + sid);
+function messageHTML(m, i) {
+  const own = m.role === 'owner', who = !own ? 'talk.avalon' : !m.by || m.by === 'api:owner' ? 'talk.you' : 'talk.api', sid = talk.now.id;
+  const saved = (m.memory || []).map((e, k) => `<div class="keep"><span>${te(inMemory(e, sid) ? 'talk.saved' : 'talk.unsaved', {kind: t('kind.' + e.kind), title: e.title})}</span>${writable() && inMemory(e, sid) ? `<button type="button" class="lk" data-a="unsave|${i}|${k}"${busy ? ' disabled' : ''}>${te('mem.undo')}</button>` : ''}</div>`);
+  const dropped = (m.dropped || []).map(e => `<div class="keep">${te('talk.dropped', {words: e.words || e.title, reason: e.reason})}</div>`);
+  return `<li class="${own ? 'you' : ''}"><span class="who">${te(who)}</span><div class="pre">${esc(m.text)}</div>${[...saved, ...dropped].join('')}</li>`;
+}
+function proposalHTML(w, i, open) {
+  const what = w.kind === 'milestone' ? w.name + (w.short === w.name ? '' : ` (${w.short})`) : w.kind === 'link' ? w.path : w.text;
+  return `<div class="box ${w.state === 'waiting' ? 'w' : ''}" data-proposal><p class="dimt">${te('kind.' + w.kind)}</p><p class="pre">${esc(what)}</p>${w.state !== 'waiting' ? `<p class="dimt">${te('kind.' + w.state)}</p>` : open && writable() ? `<div class="row">${btn(`settle|${i}|accept`, 'talk.accept', 'main')}${btn(`settle|${i}|dismiss`, 'talk.dismiss')}</div>` : ''}</div>`;
+}
+function talkHTML() {
+  if (!talk || talk.at !== location.hash) return `${said('talk')}<p class="dimt" style="margin-top:22px">${te('loading')}</p>`;
+  const to = `#goal/${goal.id}/talk`, home = `<a class="back" style="margin-top:8px" href="${esc(to)}">${te('talk.back')}</a>`, n = talk.now, sid = where().sid;
+  if (talk.error) return `${sid ? home : ''}<div class="ack bad" style="margin-top:22px">${esc(talk.error)}</div>`;
+  const past = talk.talks.filter(x => !n || x.id !== n.id).reverse(), earlier = !sid && past.length ? `${sect('sect.talks', past.length)}<ul class="li">${past.map(talkLink).join('')}</ul>` : '';
+  if (!n) return `${said('talk')}${writable() ? `<button type="button" class="talkb" data-a="start"${busy ? ' disabled' : ''}><b>${te('talk.start')}</b><span>${te('talk.start_hint')}</span></button>` : ''}${earlier}`;
+  const thread = n.messages.map(messageHTML).join(''), props = n.waiting.length ? sect('sect.proposals', n.waiting.length) + n.waiting.map((w, i) => proposalHTML(w, i, !n.ended)).join('') : '';
+  if (n.ended) return `${home}${said('talk')}<p class="dq">${esc(n.summary)}</p>${n.decisions.length ? `${sect('talk.decided', n.decisions.length)}<ul class="li">${n.decisions.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : ''}<ul class="thr">${thread}</ul>${props}`;
+  const run = n.pending || (asking && asking.sid === n.id && n.messages.length <= asking.n ? asking : null), k = 'msg.' + n.id, last = n.messages.length ? Date.parse(n.messages[n.messages.length - 1].at) : 0;
+  const idle = n.idle_rejected && Date.parse(n.idle_rejected.at) >= last ? {kind: 'finish', reason: n.idle_rejected.reasons.join('; ')} : null, fail = n.failed || idle;
+  const wrong = run ? '' : fail ? t(fail.kind === 'finish' ? 'talk.finish_failed' : 'talk.failed', {reason: fail.reason}) : kept('sent.' + n.id) ? T['talk.lost'] : '';
+  return `${sid ? home : ''}<ul class="thr">${thread}${run && run.text ? messageHTML({role: 'owner', text: run.text, by: run.by}) : ''}</ul>${props}
+    ${run ? `<p class="dimt" id="talk-state" role="status">${te(run.kind === 'finish' ? 'talk.finishing' : 'talk.answering')}</p>` : said('talk') || (wrong ? `<div class="ack bad" id="talk-failed">${esc(wrong)}</div>` : '')}
+    ${run || !writable() ? '' : `<div class="form" style="margin-top:22px"><label class="dimt" for="f-${esc(k)}">${te('talk.field')}</label>${field(k, 'talk.field', 3)}<div class="row">${btn('say', 'talk.send', 'main', !!asking)}</div></div><div class="endr">${btn('finish', 'talk.finish', '', !!asking)}<p class="dimt">${te('talk.finish_hint')}</p></div>`}${earlier}`;
+}
+
+/* ══ Memory ══ */
+// An entry is addressed by its position, which moves when another one goes, and two entries can be the same in every word. So a change names the
+// entry by its content and by which of its equals it is (nth of `of`), looks up the position in the goal as it is now, and sends the `rev` of what it
+// looked at: the API refuses it when anything moved in between.
+const stored = k => { try { return JSON.parse(kept(k)); } catch (e) { return null; } }, editing = () => stored('edit.' + goal.id);
+const same = (a, b) => ['title', 'words', 'date', 'source', 'name', 'short', 'state'].every(k => a[k] === b[k]);
+const place = (g, e) => { const all = g[e.kind].filter(x => same(x, e)); return all.length === e.of ? all[e.nth] : undefined; };
+function entryOf(id) {
+  if (id === 'instructions') return {kind: id, words: goal.instructions};
+  const kind = id.split('-')[0], e = goal[kind].find(x => x.entry === id), all = goal[kind].filter(x => same(x, e));
+  return {kind, ...e, nth: all.indexOf(e), of: all.length};
+}
+async function change(e, body) {          // body null: remove. Returns what taking it back needs
+  const g = await api('GET', '/' + goal.id), ins = e.kind === 'instructions', now = ins ? g.instructions === e.words : place(g, e), rev = g.rev[e.kind];
+  if (!now) throw new Error(T['mem.changed']);
+  if (ins) { const text = body ? body.words : ''; await api('PUT', `/${g.id}/instructions`, {text, rev}); return {was: e.words, now: text}; }
+  return {token: (await api(body ? 'PATCH' : 'DELETE', `/${g.id}/memory/${now.entry}`, {...body, rev})).undo};
+}
+const lastHTML = u => u ? `<div class="ack last" tabindex="-1"><span>${esc(u.text)}</span>${btn('undo', 'mem.undo')}</div>` : '';
+function formHTML(e) {
+  const k = `edit.${goal.id}.`, one = (f, label, rows) => `<label class="dimt" for="f-${esc(k + f)}">${te(label)}</label>${field(k + f, label, rows)}`;
+  return `<div class="form">${e.kind === 'instructions' ? one('words', 'sect.instructions', 8) : one('title', 'mem.title', 1) + one('words', 'mem.words', 3)}<div class="row" style="margin-top:14px">${btn('save', 'mem.save', 'main')}${btn('cancel', 'mem.cancel')}</div></div>`;
+}
+function memoryHTML(g) {
+  const ed = writable() ? editing() : null, last = writable() ? stored('undo.' + g.id) : null, ops = id => writable() ? `<div class="row">${btn('edit|' + id, id === 'instructions' && !g.instructions ? 'mem.write' : 'mem.edit', '', !!ed)}${id !== 'instructions' || g.instructions ? btn('remove|' + id, 'mem.remove') : ''}</div>` : '';
+  const part = (kind, none) => {
+    const mine = ed && ed.kind === kind, at = mine ? g[kind].indexOf(place(g, ed)) : -1;
+    return `${sect('kind.' + kind, g[kind].length)}${g[kind].length || mine ? `<ul class="li" id="mem-${kind}">${g[kind].map((e, i) => i === at ? `<li class="form">${formHTML(ed)}</li>` : `<li><div><b>${esc(e.title)}</b><div class="pre">${esc(e.words)}</div><small>${esc(`${e.date} · ${e.source}`)}</small></div>${ops(e.entry)}</li>`).join('')}${mine && at < 0 ? `<li class="form">${formHTML(ed)}</li>` : ''}</ul>` : `<p class="dimt">${te(none)}</p>`}`; };
+  return `${lastHTML(last)}${last && ack && ack.text === last.text ? '' : said('memory')}${part('decided', 'mem.no_decided')}${part('not_doing', 'mem.no_not_doing')}${sect('sect.instructions')}
+    ${ed && ed.kind === 'instructions' ? formHTML(ed) : `<p class="${g.instructions ? 'pre' : 'dimt'}" id="mem-instructions" style="margin-bottom:14px">${g.instructions ? esc(g.instructions) : te('mem.no_instructions')}</p>${ops('instructions')}`}`;
+}
+/* ══ Milestones ══ */
+// Addressed by position like a memory entry, but each has a `key` that moves along: two can be the same in every word and hold different quests.
+// Found again by it, only while its words are as they were, and sent with the `rev` that was read.
+const milesEdit = () => stored('mile.' + goal.id), MILE = ['', '.name', '.short', '.state'];
+const mileOf = i => { const {key, name, short, state} = goal.milestones[i]; return {kind: 'milestones', key, name, short, state}; }, mileAt = (g, e) => g.milestones.findIndex(m => m.key === e.key && same(m, e));
+async function mileNow(id, e) { const g = await api('GET', '/' + id), at = mileAt(g, e); if (at < 0) throw new Error(T['mem.changed']); return {g, at}; }
+function mileForm() {
+  const k = 'mile.' + goal.id, one = (f, label, html) => `<label class="dimt" for="f-${esc(k + f)}">${te(label)}</label>${html}`;
+  return `<div class="form">${one('.name', 'miles.name', field(k + '.name', 'miles.name', 1))}${one('.short', 'miles.short', field(k + '.short', 'miles.short', 1))}${one('.state', 'miles.state', choose(k + '.state', 'miles.state', ['done', 'now', 'next', 'later'].map(x => [x, 'mile.' + x]), kept(k + '.state')))}
+    <div class="row">${btn('msave', 'mem.save', 'main')}${btn('mcancel', 'mem.cancel')}</div></div>`;
+}
+function milesHTML(g) {
+  const w = writable(), ed = w ? milesEdit() : null, at = ed && ed.kind ? mileAt(g, ed) : -1, last = g.milestones.length - 1;
+  const move = (m, i, d) => `<button type="button" class="btn" data-a="move|${i}|${d}" aria-label="${te(d < 0 ? 'miles.up' : 'miles.down', {name: m.name})}"${busy || (d < 0 ? !i : i === last) ? ' disabled' : ''}>${d < 0 ? '↑' : '↓'}</button>`;
+  return `${sect('sect.milestones', g.milestones.length)}${said('miles')}${last >= 0 ? `<ol class="miles">${g.milestones.map((m, i) => `<li><div class="mh"><span>${i + 1}</span><b>${esc(m.name)}</b><span class="${m.state === 'now' ? 'ice' : ''}">${te('mile.' + m.state)}</span></div>${cards(m.cards)}${i === at ? mileForm() : w ? `<div class="row">${last ? move(m, i, -1) + move(m, i, 1) : ''}${btn('medit|' + i, 'miles.edit', '', !!ed)}</div>` : ''}</li>`).join('')}</ol>` : `<p class="dimt">${te('goal.no_milestones')}</p>`}
+    ${ed && at < 0 ? mileForm() : w ? `<div class="row">${btn('medit|', 'miles.add', '', !!ed)}</div>` : ''}`;
+}
+
+/* ══ Files ══ */
+const MAX_FILE = 47;                // KB. A request may have 64, and a file grows by a third on the way
+const size = n => { const i = n < 1024 ? 0 : n < 1048576 ? 1 : 2; return new Intl.NumberFormat(document.documentElement.lang, {style: 'unit', unit: ['byte', 'kilobyte', 'megabyte'][i], maximumFractionDigits: 1}).format(n / 1024 ** i); }, chosen = () => picked && picked.id === goal.id ? picked.file : null;
+const patterns = k => kept(k).split(/[\n,]+/).map(x => x.trim()).filter(Boolean);
+function filesHTML() {
+  if (!files || files.id !== goal.id) return `<p class="dimt" style="margin-top:22px">${te('loading')}</p>`;
+  if (files.error) return `<div class="ack bad" style="margin-top:22px">${esc(files.error)}</div>`;
+  const drop = (id, name, ask) => !writable() ? '' : sure === id ? `<div><p class="dimt">${te(ask, {name})}</p><div class="row">${btn('drop|' + id, 'mem.remove', 'main')}${btn('sure|', 'mem.cancel')}</div></div>` : btn('sure|' + id, 'mem.remove');
+  const own = files.files.filter(f => f.source === 'upload'), inside = l => files.files.filter(f => f.source === l.path + '/' + f.name), file = f => `<div><b>${esc(f.name)}</b><small>${esc([f.description, size(f.size), f.added].filter(Boolean).join(' · '))}</small></div>`;
+  const link = l => { const has = inside(l); return `<li><div><b>${esc(l.path)}</b><small class="${l.available ? '' : 'wm'}">${te(l.available ? 'files.inside' : 'files.gone', {n: has.length})}</small></div>${drop(l.id, l.path, 'files.sure_link')}${has.length ? `<details class="fold"><summary>${te('files.show')}</summary><ul class="li">${has.map(f => `<li>${file(f)}</li>`).join('')}</ul></details>` : ''}</li>`; };
+  const f = chosen(), k = `link.${goal.id}.`, d = 'desc.' + goal.id, one = (key, label) => `<label class="dimt" for="f-${esc(key)}">${te(label)}</label>${field(key, label, 1)}`;
+  return `${sect('files.own', own.length)}${said('files')}${own.length ? `<ul class="li" id="files-own">${own.map(x => `<li>${file(x)}${drop(x.id, x.name, 'files.sure')}</li>`).join('')}</ul>` : `<p class="dimt">${te('files.none')}</p>`}
+    ${writable() ? `<div class="form box" style="margin-top:18px"><p class="dimt">${te('files.hint', {n: MAX_FILE})}</p><div class="row" style="align-items:center;margin:14px 0"><label class="btn pick">${te('files.choose')}<input type="file" id="f-file" aria-label="${te('files.choose')}"></label><span id="picked">${f ? esc(`${f.name} · ${size(f.size)}`) : te('files.no_choice')}</span></div>${one(d, 'files.about')}<div class="row">${btn('upload', 'files.add', 'main', !f)}</div></div>` : ''}
+    ${sect('files.links', files.links.length)}${said('links')}${files.links.length ? `<ul class="li" id="files-links">${files.links.map(link).join('')}</ul>` : `<p class="dimt">${te('files.no_links')}</p>`}
+    ${writable() ? `<div class="form box" style="margin-top:18px"><p class="dimt">${te('files.link_hint')}</p>${one(k + 'path', 'files.path')}${one(k + 'include', 'files.include')}${one(k + 'exclude', 'files.exclude')}<div class="row">${btn('link', 'files.link', 'main')}</div></div>` : ''}`;
+}
+
+/* ══ Settings ══ */
+// Every setting and the object of goal.json it is in. The ranges are those of orchestration/goals.py (a test compares them); the API checks them.
+const CONF = {approval: '', batch: 'automation', sched: 'automation', every: 'automation', weekly_budget: '', vendors: '', project: '', background: 'limits', instructions: 'limits', file_list: 'limits', summary: 'limits', per_talk: 'limits', files_per_quest: 'limits', talk_idle_minutes: 'limits'};
+const RANGES = {"weekly_budget": [2, 60], "background": [1000, 20000, 500], "instructions": [300, 3000, 100], "file_list": [500, 10000, 500], "summary": [100, 2000, 100], "per_talk": [1000, 40000, 1000], "files_per_quest": [0, 10, 1], "talk_idle_minutes": [5, 1440, 5]};
+const OPTIONS = {approval: ['guarded', 'model', 'auto'], every: ['day', 'week', 'month']}, UNSET = {vendors: 'opt.every_vendor', project: 'opt.own_code'};
+const valueOf = k => (CONF[k] ? conf[CONF[k]] : conf)[k] ?? (k === 'talk_idle_minutes' ? 30 : null);      // the one limit that older goals may not have
+const inWords = (k, v) => typeof v === 'boolean' ? T[v ? 'status.on' : 'status.off'] : v === null ? T[UNSET[k]] : OPTIONS[k] ? T['opt.' + v] : k === 'weekly_budget' ? '$' + v : Array.isArray(v) ? v.join(', ') : String(v);
+function settingHTML(k) {
+  const v = valueOf(k), id = `set.${goal.id}.${k}`, r = RANGES[k], about = ` aria-describedby="d-${k}"`, on = typeof v === 'boolean';
+  const opts = OPTIONS[k] && (OPTIONS[k].includes(v) ? OPTIONS[k] : [v, ...OPTIONS[k]]).map(x => [x, 'opt.' + x]);
+  const input = opts ? choose(id, 'set.' + k, opts, kept(id) || v, about) : `<input type="text" class="edit" id="f-${esc(id)}" data-keep="${esc(id)}"${r ? ' inputmode="decimal"' : ''} autocomplete="off" aria-label="${te('set.' + k)}"${about} value="${esc(kept(id) || (v === null ? '' : Array.isArray(v) ? v.join(', ') : v))}">`;
+  return `<li data-set="${k}"><div><b>${te('set.' + k)}</b><span class="val">${esc(inWords(k, v))}</span><small id="d-${k}">${esc([t('does.' + k), r && t(r[2] > 1 ? 'set.steps' : 'set.range', {lo: r[0], hi: r[1], step: r[2]})].filter(Boolean).join(' '))}</small></div>
+    <div class="ctl">${on ? sw('set|' + k, v, t('set.' + k)) : `${input}<button type="button" class="btn" data-a="set|${k}" aria-label="${te('set.save', {name: t('set.' + k)})}"${busy ? ' disabled' : ''}>${te('mem.save')}</button>${UNSET[k] && v !== null ? btn(`set|${k}|unset`, UNSET[k]) : ''}`}</div>${said('set.' + k)}</li>`;
+}
+function settingsHTML() {
+  if (!writable()) return '';
+  if (!conf || conf.id !== goal.id) return `<p class="dimt" style="margin-top:22px">${te('loading')}</p>`;
+  if (conf.error) return `<div class="ack bad" style="margin-top:22px">${esc(conf.error)}</div>`;
+  const part = (title, keys) => `${sect(title)}<ul class="li">${keys.map(settingHTML).join('')}</ul>`, all = Object.keys(CONF);
+  return part('sect.runs', all.slice(0, 5)) + part('sect.where', all.slice(5, 7)) + part('sect.limits', all.slice(7));
 }
 function goalHTML() {
   const back = `<a class="back" href="#">${te('goal.back')}</a>`, g = goal;
   if (!g || g.id !== route()) return back + (failed ? said('top') : `<p class="dimt">${te('loading')}</p>`);
+  const {tab} = where(), tabs = `<nav class="tabs" aria-label="${te('tab.label')}">${[['plan', 'tab.plan', ''], ['talk', 'tab.talk', '/talk'], ['memory', 'tab.memory', '/memory'], ['files', 'tab.files', '/files'], ...(writable() ? [['settings', 'tab.settings', '/settings']] : [])].map(([k, label, to]) => `<a href="#goal/${esc(g.id)}${to}"${k === tab ? ' aria-current="page"' : ''}>${te(label)}</a>`).join('')}</nav>`, top = `${back}${said('top')}${plate(g, true)}${tabs}`;
+  if (tab !== 'plan') return top + ({talk: talkHTML, memory: memoryHTML, files: filesHTML, settings: settingsHTML})[tab](g);
   const rest = g.unassigned.filter(c => !isPlan(c)), of = k => ((plan && plan.waiting) || []).filter(w => w.type === k), [Q, D, M] = ['question', 'draft', 'milestone'].map(of);
   const block = (l, k, place, html) => l.length || said(place) ? sect(k, l.length, l.length ? 'wm' : '') + said(place) + html : '';
-  return `${back}${said('top')}${plate(g, true)}${planStart(g)}${said('plan')}
+  return `${top}${planStart(g)}${said('plan')}
     ${block(Q, 'sect.questions', 'question', Q.length ? questionHTML(Q[0], Q.length - 1) : '')}${block(D, 'sect.drafts', 'draft', D.map(draftHTML).join(''))}${block(M, 'sect.changes', 'change', M.map(changeHTML).join(''))}
     ${plan && plan.waiting && !plan.waiting.length ? `<p class="dimt" style="margin-top:22px">${te('goal.clear')}</p>` : ''}
-    ${sect('sect.milestones', g.milestones.length)}${g.milestones.length ? `<ol class="miles">${g.milestones.map((m, i) => `<li><div class="mh"><span>${i + 1}</span><b>${esc(m.name)}</b><span class="${m.state === 'now' ? 'ice' : ''}">${te('mile.' + m.state)}</span></div>${cards(m.cards)}</li>`).join('')}</ol>` : `<p class="dimt">${te('goal.no_milestones')}</p>`}
+    ${milesHTML(g)}
     ${rest.length ? sect('sect.unassigned', rest.length) + cards(rest) : ''}`;
 }
 function draw() {
+  for (const k in typed) if (FOLLOWS.test(k) && !own.has(k)) delete typed[k];
   const html = (failed ? `<div class="ack bad" id="failed">${esc(failed)}</div>` : '') + (route() ? goalHTML() : listHTML()) + (me && !writable() ? `<p class="dimt" id="readonly" style="margin-top:28px">${te('readonly')}</p>` : '');
   if (html === shown) return;
   const el = document.activeElement, id = el && el.id, a = el && el.dataset && el.dataset.a, at = el && 'selectionStart' in el ? [el.selectionStart, el.selectionEnd] : null;
@@ -253,9 +428,17 @@ function draw() {
 }
 
 /* ══ What a press does ══ */
+// The line with Undo on the Memory tab carries the answer, also after a reload; memoryHTML does not say it twice.
+const alter = (id, e, body, key, done) => { const text = t(key, {name: e.kind === 'instructions' ? T['sect.instructions'] : (body || e).title});
+  return send('memory', () => change(e, body), () => text, u => { done(); keep('undo.' + id, JSON.stringify({...u, text})); }); };
 const reason = on => ({on, why: T[on ? 'why.on' : 'why.off']});
 const item = (wid, action, body) => api('POST', `/${goal.id}/plan/waiting/${wid}/${action}`, body || {});
 const title = wid => plan.waiting.find(w => w.id === wid).item.title;
+// Before a next step in a talk: a message whose fate is unknown may have been answered meanwhile. False: still unknown, still at work, or no longer this talk.
+async function settled() {
+  const sid = talk.now.id; if (!stored('sent.' + sid)) return true;
+  await load(); return !!talk && !talk.error && !failed && !!talk.now && talk.now.id === sid && !talk.now.pending && !talk.now.ended;
+}
 const ACTS = {
   create() { const s = kept('new').trim(); if (!s) return $('f-new').focus();
     return send('top', () => api('POST', '', {sentence: s}), g => t('ack.created', {name: g.name}), g => { keep('new', ''); location.hash = '#goal/' + g.id; }); },
@@ -267,6 +450,40 @@ const ACTS = {
     return send('question', () => item(wid, 'answer', {answer: words, source: t('answer.source', {date: new Date().toLocaleDateString('sv')})}), () => t('ack.answer', {answer: words}), () => { keep(k, ''); keep('pick.' + k, ''); }); },
   open(wid) { const name = title(wid); return send('draft', () => item(wid, 'open'), out => t('ack.open', {name, id: out.card})); },
   discard(wid) { const name = title(wid); return send('draft', () => item(wid, 'discard'), () => t('ack.discard', {name})); },
+  start() { return send('talk', () => api('POST', `/${goal.id}/talks`, {}), () => T['ack.started']); },
+  async say() { const k = 'msg.' + talk.now.id; if (!await settled()) return; const text = kept(k).trim(); return text ? ask('message', 'messages', {text}) : $('f-' + k).focus(); },
+  async finish() { if (!await settled()) return; if (kept('msg.' + talk.now.id).trim()) { ack = {place: 'talk', text: T['talk.unsent'], bad: true, at: location.hash, seen: true}; return draw(); } return ask('finish', 'finish', {}); },
+  settle(i, action) { return send('talk', () => api('POST', `/${goal.id}/talks/${talk.now.id}/waiting/${i}`, {action}), () => T[action === 'accept' ? 'ack.accepted' : 'ack.dismissed']); },
+  unsave(i, k) { const e = talk.now.messages[i].memory[k]; return send('talk', () => api('POST', `/${goal.id}/memory/undo`, {token: e.undo}), () => T['ack.undone']); },
+  edit(id) { const e = entryOf(id), k = 'edit.' + goal.id; keep(k, JSON.stringify(e)); keep(k + '.title', e.title || ''); keep(k + '.words', e.words); draw(); $(`f-${k}.words`).focus(); },
+  cancel() { for (const x of ['', '.title', '.words']) keep('edit.' + goal.id + x, ''); draw(); },
+  save() { const id = goal.id, k = 'edit.' + id, e = editing(), body = {words: kept(k + '.words'), ...(e.kind === 'instructions' ? {} : {title: kept(k + '.title').trim()})};
+    return alter(id, e, body, 'mem.did_change', () => { for (const x of ['', '.title', '.words']) keep(k + x, ''); }); },
+  remove(id) { return alter(goal.id, entryOf(id), null, 'mem.did_remove', () => {}); },
+  undo() { const id = goal.id, u = stored('undo.' + id);
+    return send('memory', () => u.token ? api('POST', `/${id}/memory/undo`, {token: u.token}) : change({kind: 'instructions', words: u.now}, {words: u.was}), () => T['ack.undone'], () => keep('undo.' + id, '')); },
+  medit(i) { const k = 'mile.' + goal.id, e = i ? mileOf(+i) : {state: 'later'}; keep(k, JSON.stringify(e)); keep(k + '.name', e.name || ''); keep(k + '.short', e.short === e.name ? '' : e.short); keep(k + '.state', e.state); draw(); $(`f-${k}.name`).focus(); },
+  mcancel() { for (const x of MILE) keep('mile.' + goal.id + x, ''); draw(); },
+  msave() { const id = goal.id, k = 'mile.' + id, e = milesEdit(), line = f => kept(k + f).trim().replace(/\s+/g, ' '), name = line('.name'), body = {name, short: line('.short') || name, state: kept(k + '.state')}; if (!name) return $(`f-${k}.name`).focus();
+    return send('miles', async () => { if (e.kind) { const {g, at} = await mileNow(id, e); return api('PATCH', `/${id}/milestones/${at}`, {...body, rev: g.milestones[at].rev}); } return api('POST', `/${id}/milestones`, {...body, needs: []}); }, () => t(e.kind ? 'mem.did_change' : 'miles.did_add', {name}), () => { for (const x of MILE) keep(k + x, ''); }); },
+  move(i, d) { const id = goal.id, e = mileOf(+i), to = +i + +d, order = g => g.milestones.map(m => m.key).join(), was = order(goal), find = x => document.querySelector(`[data-a="move|${to}|${x}"]:enabled`);
+    return send('miles', async () => {
+      const {g, at} = await mileNow(id, e); if (order(g) !== was) throw new Error(T['mem.changed']);
+      return api('PATCH', `/${id}/milestones/${at}`, {position: to, rev: g.milestones[at].rev});        // what names a milestone by its position moves along: quests, proposals, needs
+    }, () => t('miles.moved', {name: e.name, n: to + 1, total: goal.milestones.length}), null, () => find(d) || find(-d)); },
+  sure(id) { const was = sure; sure = id; draw(); const el = document.querySelector(`[data-a="sure|${id ? '' : was}"]`); if (el) el.focus(); },
+  drop(fid) { const l = files.links.find(x => x.id === fid), name = l ? l.path : files.files.find(x => x.id === fid).name; return send(l ? 'links' : 'files', () => api('DELETE', `/${goal.id}/files/${fid}`), () => t('mem.did_remove', {name}), () => { sure = ''; }); },
+  upload() { const id = goal.id, f = chosen(), k = 'desc.' + id, description = kept(k).trim(); if (!f) return;
+    return send('files', async () => {
+      if (f.size > MAX_FILE * 1024) throw new Error(t('files.too_big', {name: f.name, size: size(f.size), n: MAX_FILE}));
+      const url = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(new Error(t('files.unreadable', {name: f.name}))); r.readAsDataURL(f); });
+      return api('POST', `/${id}/files`, {name: f.name, description, content_base64: url.split(',')[1] || ''});
+    }, () => t('files.did_add', {name: f.name}), () => { picked = null; keep(k, ''); }); },
+  link() { const id = goal.id, k = `link.${id}.`, path = kept(k + 'path').trim(), include = patterns(k + 'include'), exclude = patterns(k + 'exclude'); if (!path) return $(`f-${k}path`).focus();
+    return send('links', () => api('POST', `/${id}/files/link`, {path, ...(include.length && {include}), ...(exclude.length && {exclude})}), out => t('files.did_link', {name: out.link.path, n: out.files.length}), () => { for (const x of ['path', 'include', 'exclude']) keep(k + x, ''); }); },
+  set(k, unset) { const id = goal.id, key = `set.${id}.${k}`, now = valueOf(k), raw = typeof now === 'boolean' ? '' : $('f-' + key).value.trim();
+    const v = unset ? null : typeof now === 'boolean' ? !now : k === 'vendors' ? raw.split(/[\s,、，]+/).filter(Boolean) : RANGES[k] && raw && Number.isFinite(+raw) ? +raw : raw;       // what is no number goes as it is: the API says so
+    return send('set.' + k, async () => { if (Array.isArray(v) && !v.length) throw new Error(T['set.no_vendor']); return api('PATCH', '/' + id, CONF[k] ? {[CONF[k]]: {[k]: v}} : {[k]: v}); }, () => t('set.saved', {name: t('set.' + k), value: inWords(k, v)}), () => keep(key, '')); },
   accept(wid) { return send('change', () => item(wid, 'accept'), () => T['ack.accept']); },
 };
 document.addEventListener('click', e => {
@@ -274,9 +491,12 @@ document.addEventListener('click', e => {
   if (b) { if (!b.disabled && !busy) { const [a, ...x] = b.dataset.a.split('|'); ACTS[a](...x); } } else if (p && !e.target.closest('a') && !String(getSelection())) location.hash = '#goal/' + p.dataset.open;
 });
 for (const ev of ['input', 'compositionend']) document.addEventListener(ev, e => { const k = e.target.dataset.keep; if (!k) return; keep(k, e.target.value); if (k === 'find' && !e.isComposing) draw(); });
-addEventListener('hashchange', () => { if (ack && ack.at !== route()) { if (ack.seen) ack = null; else Object.assign(ack, {place: 'top', at: route()}); } failed = ''; draw(); scrollTo(0, 0); if (!busy) load(); });
-const typing = () => /^(TEXTAREA|INPUT)$/.test((document.activeElement || {}).tagName || '');      // never redraw under someone who is typing
-setInterval(() => { if (!document.hidden && !busy && !typing()) load(); }, 30000);
+document.addEventListener('change', e => { if (e.target.id !== 'f-file') return; const file = e.target.files[0]; picked = file ? {id: goal.id, file} : null; draw(); });
+let opened = route();
+addEventListener('hashchange', () => { if (ack && ack.at !== location.hash) { if (ack.seen) ack = null; else Object.assign(ack, {place: 'top', at: location.hash}); } failed = sure = ''; draw(); if (route() !== opened) scrollTo(0, 0); opened = route(); if (!busy) load(); });
+const typing = () => /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || '');      // never redraw under someone who is typing
+setInterval(() => { if (!document.hidden && !busy && !typing()) load(true); }, 30000);
+setInterval(() => { if (talk && talk.now && talk.now.pending && !document.hidden && !busy && !typing()) load(); }, 3000);     // reloaded while a model is at work: its answer comes soon
 fetch('/api/me', {cache: 'no-store'}).then(r => r.json()).then(m => { me = m; }, () => { me = {can_write: false}; }).then(() => {
   $('me-text').textContent = T[writable() ? 'me.signed_in' : 'me.readonly']; $('me-dot').classList.toggle('good', writable()); draw(); load(); });
 draw();

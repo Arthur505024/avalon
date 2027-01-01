@@ -3,6 +3,8 @@
   wrap(kind, cmd, workdir, rules) -> Wrapped(cmd, applied, detail)
     kind 'bwrap': claude_sandbox.wrap (vendor in rules: whose settings folder comes back, default claude). Else applied=False, reason in detail
   applied not True, for any kind (or the landlock post_check fails): dispatch fails the job, drops its result, pauses the vendor for 24 hours
+    kind 'seatbelt': the macOS counterpart (mac_sandbox.py). Not written in providers.json: on macOS os_kind turns read and work of Claude into it.
+                  It is tried before every job and refused before any quota is spent, so there is no 24-hour pause: repair it and start again
     kind 'none': cmd as it was, applied='n/a'
     kind 'vendor_native': the sandbox of codex / grok itself (--sandbox <mode>; a conductor uses the profile avalon-conductor).
                   rules: vendor, mode (read/work), conductor, home, state, codex_home. An expected flag is missing: applied=False
@@ -12,6 +14,8 @@
                   if that outer layer does not open, only work of the vendor is paused (work_key of the guard), read goes on
     other kinds: ValueError
   rules now reads home and bwrap (optional, default as in claude_sandbox).
+  applied=True for 'bwrap' only means wrapped: dispatch opens it once before the job (claude_sandbox.preflight) and checks the job itself
+                  with bwrap_start_error; either one failing pauses the vendor like applied=False
 """
 import os
 import sys
@@ -19,6 +23,7 @@ from collections import namedtuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import claude_sandbox  # noqa: E402
+import mac_sandbox  # noqa: E402
 import json  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -36,6 +41,25 @@ def _bwrap(cmd, workdir, rules):
         return Wrapped(out, True, 'bwrap')
     why = 'bwrap not found' if not bwrap else f'workdir missing: {workdir!r}'
     return Wrapped(list(cmd), False, why)
+
+
+def _seatbelt(cmd, workdir, rules):
+    try:
+        out = mac_sandbox.wrap(cmd, workdir, rules.get('mode') or 'work', rules.get('home'), files=rules.get('files') or ())
+    except (mac_sandbox.SandboxError, OSError) as e:
+        return Wrapped(list(cmd), False, str(e) if isinstance(e, mac_sandbox.SandboxError) else type(e).__name__)
+    return Wrapped(out, True, 'seatbelt')
+
+
+OS_BOXES = ('bwrap', 'seatbelt')        # those that Avalon itself puts around the whole process
+
+
+def os_kind(kind, claude, system=None):
+    """Kind from providers.json -> kind on this machine. On macOS Claude is wrapped for read too: on a personal computer, reading is the risk. The other
+    tools that rely on Avalon's bwrap (Gemini, Claude via Antigravity) have no sandbox there: 'none', which refuses their write jobs."""
+    if (system or sys.platform) != 'darwin':
+        return kind
+    return 'seatbelt' if claude else 'none' if kind == 'bwrap' else kind
 
 
 def _none(cmd, workdir, rules):
@@ -104,6 +128,14 @@ def post_check(stderr):
     return (False, f'sandbox not applied: {m.group(0)}') if m else (True, 'landlock')
 
 
+def bwrap_start_error(code, stdout, stderr):
+    """After a run inside bwrap: the reason if bwrap itself did not start (exit 1, no output, nothing but its own messages), otherwise None."""
+    lines = [x.strip() for x in (stderr or '').splitlines() if x.strip()]
+    if code != 1 or (stdout or '').strip() or not lines or not all(x.startswith('bwrap: ') for x in lines):
+        return None
+    return lines[-1][:300]
+
+
 def guard_blocked(guard, agent, now=None, verifying=False):
     """The 24-hour pause of read_guard: no jobs for a day after a sandbox was not applied (the verification itself may retry)."""
     failed = ((guard or {}).get(agent) or {}).get('failed_at') or 0
@@ -120,17 +152,23 @@ def guard_fail(guard, agent, now=None):
     return {**(guard or {}), agent: {'failed_at': int(now or time.time())}}
 
 
-def guard_update(guard, agent, stderr, now=None):
+def guard_lift(guard, agent, started=None):
+    """The sandbox was applied: end the pause and return the new dict. A pause noted since `started` (start of this job) is newer news and stays."""
+    g = dict(guard or {})
+    if started is None or ((g.get(agent) or {}).get('failed_at') or 0) < int(started):
+        g.pop(agent, None)
+    return g
+
+
+def guard_update(guard, agent, stderr, now=None, started=None):
     """Update read_guard from post_check. Returns (new dict, applied)."""
     ok = post_check(stderr)[0]
     if not ok:
         return guard_fail(guard, agent, now), ok
-    g = dict(guard or {})
-    g.pop(agent, None)
-    return g, ok
+    return guard_lift(guard, agent, started), ok
 
 
-KINDS = {'bwrap': _bwrap, 'none': _none, 'vendor_native': _vendor_native, 'landlock_verified': _landlock_verified}
+KINDS = {'bwrap': _bwrap, 'seatbelt': _seatbelt, 'none': _none, 'vendor_native': _vendor_native, 'landlock_verified': _landlock_verified}
 
 
 def wrap(kind, cmd, workdir, rules=None):

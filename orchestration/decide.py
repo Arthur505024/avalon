@@ -4,7 +4,7 @@
   may try the free AI Studio first decide.py record --to A --kind K --seconds N --ok 1|0 [--model M --env E --mode read|work --frm X --q0 w,f --q1
   w,f --stopped --error quota_exhausted] decide.py stats [--json]                                          counts for each vendor and kind of job
 """
-import argparse, datetime, fcntl, json, os, sys, threading, time
+import argparse, datetime, fcntl, json, os, re, sys, threading, time
 
 import conductor_ledgers
 import paths
@@ -522,7 +522,8 @@ def gate(vendor, window, grade, now=None, cfg=None, roster=None, events=None, gr
         x = next((a for a in _d(roster).get('agents', []) if isinstance(a, dict) and a.get('agent') == vendor), None)
         if x is None:
             return dict(r, reason=f'{vendor} is not in the roster (quota unreadable)')
-        if x.get('ready') is False:            # paused, over the usage limit or not verified: a start would be refused at once. No field = not known
+        # Paused, over the usage limit or not verified: a start would be refused at once. No field = not known
+        if x.get('ready') is False and not ready_now(x, now):
             return dict(r, reason=f'{vendor} is not dispatchable now: {x.get("why_not") or "not ready"}')
         q = _d(x.get('quota'))
         allw = [w for w in (q.get('windows') or []) if isinstance(w, dict) and w.get('group', 'main') != 'other']
@@ -799,9 +800,15 @@ def _model_inputs(pol, agents, kind, grade, ol, now):
             adj = [x for x in adj_all if x.get('agent') == a and x.get('kind') == kind]
         except Exception:
             adj = []
-        out[a] = {'cell': _matrix_cell(mx, a, grade) if mx is not None else None, 'tiers': tiers, 'row': ol.get(a), 'adj': adj,
+        out[a] = {'table': None if tiers else _models_table(pol, a), 'cell': _matrix_cell(mx, a, grade) if mx is not None else None, 'tiers': tiers, 'row': ol.get(a), 'adj': adj,
                   'explore': bool(tiers) and _explore_turn(a, rate, pol, led)}
     return out
+
+
+def _models_table(pol, agent):
+    """The old table models of a vendor without model_tiers; a model that is gone is replaced (model_matrix.usable)."""
+    import model_matrix
+    return {k: model_matrix.usable(agent, m)[1] if isinstance(m, str) else m for k, m in ((pol.get('models') or {}).get(agent) or {}).items()}
 
 
 def _choose_model(pol, agent, kind, five_left=None, now=None, level_row=None, pre=None):
@@ -817,7 +824,7 @@ def _choose_model(pol, agent, kind, five_left=None, now=None, level_row=None, pr
         level_row = pre['row']
     tiers = model_tiers(pol).get(agent) if pre is None else pre['tiers']
     if not tiers:
-        m = (pol.get('models') or {}).get(agent, {})
+        m = _models_table(pol, agent) if pre is None else pre['table']
         low = five_left is not None and five_left < pol.get('low_quota_five_hour_left', 40) and m.get('low_quota')
         return (m.get('low_quota') if low else m.get(kind) or m.get('default')), None, {'source': 'models'}
     c = pol.get('model_choice') or {}
@@ -1019,7 +1026,8 @@ def _pick_inputs(kind, env, exclude, busy, public, grade=None):
         is_blind = (x.get('quota') or {}).get('visible') is False or (a in INVISIBLE_OK and not q)
         wkw = _fresh(q.get('week') or {}, now)
         reset = wkw.get('resets_at')
-        per[a] = {'q': q, 'tripped': _late(lambda a=a: tripped(a, now)), 'verified_ok': ok, 'verified_why': None if ok else verified_why(a), 'blind': is_blind,
+        per[a] = {'q': q, 'ready': ready_now(x, now), 'pause': None if is_blind else pause_reason(a, now),
+                  'tripped': _late(lambda a=a: tripped(a, now)), 'verified_ok': ok, 'verified_why': None if ok else verified_why(a), 'blind': is_blind,
                   'blind_reason': blind_reason(a, kind, now) if is_blind else None, 'week': wkw,
                   'plan': _safe_plan(a, reset, now) if not is_blind and reset and reset > now else None}
     return {'pol': pol, 'caps': caps, 'providers': providers, 'roster': roster, 'env_ok': env_ok, 'stats': st, 'outlook': ol, 'top': top,
@@ -1054,7 +1062,7 @@ def choose(inputs, kind, env, exclude, busy, public, grade, now, ctx=None):
     for x in roster:
         a = x.get('agent')
         card, pa = caps.get(a) or {}, per[a]
-        if a in exclude or a == 'local' or x.get('explicit_only') or not x.get('ready') or (env_ok is not None and a not in env_ok):
+        if a in exclude or a == 'local' or x.get('explicit_only') or not pa['ready'] or (env_ok is not None and a not in env_ok):
             continue
         if not pa['verified_ok']:              # verification after the sign-in failed or has not run
             notes.append(f'{a.capitalize()} is not routed: {pa["verified_why"]}')
@@ -1075,6 +1083,10 @@ def choose(inputs, kind, env, exclude, busy, public, grade, now, ctx=None):
                 blind.append({'agent': a, 'score': round((card.get('strengths') or {}).get(kind, 0) * w['strength'], 1), 'week_left': None, 'five_hour_left': None,
                               'resets_soon': False, 'strength': (card.get('strengths') or {}).get(kind, 0), 'avg_cost_5h': 0, 'week_pace': None,
                               'five_hour_pace': None, 'track_record': st.get((a, kind)), 'fit': None, 'quota_visible': False})
+            continue
+        if pa['pause']:                        # a job ran out of quota after the roster was written
+            notes.append(f'{a.capitalize()} is paused ({pa["pause"]})')
+            skipped[a] = f'paused: {pa["pause"]}'
             continue
         wkw = pa['week']                       # reset passed, not read again: 0%, common for 5 h
         week_left = 100 - wkw.get('used_pct', 0)
@@ -1214,22 +1226,58 @@ def verified_why(agent):
 INVISIBLE_OK = ('codex', 'grok')
 
 
+def _vendors():
+    dispatch_dir = os.path.abspath(f'{HERE}/../skills/dispatch')
+    if dispatch_dir not in sys.path:
+        sys.path.insert(0, dispatch_dir)
+    import vendors
+    return vendors
+
+
+def pause_reason(agent, now):
+    """Paused in exhausted.json right now, and no newer reading shows room → the reason, else None. The roster may be older than the pause."""
+    try:
+        vendors = _vendors()
+        until = vendors.exhausted_until(agent, now)
+        if not until or _reading_clears(vendors, agent, now)():
+            return None
+    except Exception:
+        return None
+    return f'stopped after a quota-exhausted error until {time.strftime("%m/%d %H:%M", time.gmtime(until + 8 * 3600))} Taipei'
+
+
+USAGE_BLOCK = re.compile(r'^\S+ 額度已用 \S+%$')     # why_not of `dispatch who` for a used-up window (also in steps/crew.py)
+PAUSE_BLOCK = re.compile(r'^quota exhausted until \d\d/\d\d \d\d:\d\d Taipei$')     # the same for a pause in exhausted.json
+
+
+def ready_now(x, now):
+    """ready of a roster entry, corrected for a reset since then: not ready only because of a used-up window or a pause, a window has reset or the
+    pause is over, and now none blocks → True. why_not names these first, so the verification after sign-in is asked again."""
+    why = x.get('why_not') or ''
+    paused = bool(PAUSE_BLOCK.match(why))
+    if x.get('ready') or not (paused or USAGE_BLOCK.match(why)):
+        return bool(x.get('ready'))
+    try:
+        if _vendors().exhausted_until(x.get('agent'), now) and pause_reason(x.get('agent'), now):
+            return False
+        ws = [w for w in _d(x.get('quota')).get('windows') or [] if w.get('group', 'main') != 'other' and not w.get('model')]
+        blocked = _window_blocked(x.get('agent'), now)
+        return (paused or any(_fresh(w, now).get('stale_after_reset') for w in ws)) and not any(blocked(w) for w in ws) and bool(verified_ok(x.get('agent')))
+    except Exception:
+        return False
+
+
 def blind_reason(agent, kind, now=None):
     """Why a vendor with unknown quota gets no jobs now, or None.
     1. After an "out of quota" error: until its next reset, or midnight UTC+8 when that is unknown (exhausted.json, written by dispatch).
     2. The ledger has such a failure today, in case exhausted.json was not written."""
     now = now or time.time()
+    if why := pause_reason(agent, now):
+        return why
     try:
-        dispatch_dir = os.path.abspath(f'{HERE}/../skills/dispatch')
-        if dispatch_dir not in sys.path:
-            sys.path.insert(0, dispatch_dir)
-        import vendors
-        until = vendors.exhausted_until(agent, now)
-        cleared = _reading_clears(vendors, agent, now)
+        cleared = _reading_clears(_vendors(), agent, now)
     except Exception:
-        until, cleared = None, lambda since=None: False
-    if until and not cleared():
-        return f'stopped after a quota-exhausted error until {time.strftime("%m/%d %H:%M", time.gmtime(until + 8 * 3600))} Taipei'
+        cleared = lambda since=None: False
     day = lambda t: int((t + 8 * 3600) // 86400)
     errs = [r.get('ts') or 0 for r in ledger() if r.get('to') == agent and r.get('error') == 'quota_exhausted' and day(r.get('ts') or 0) == day(now)]
     if errs and not cleared(max(errs)):
@@ -1237,16 +1285,21 @@ def blind_reason(agent, kind, now=None):
     return None
 
 
-def _reading_clears(vendors, agent, now):
-    """Reset early? True when the roster has a reading newer than the stop (or since) and every window is below the limit (100 - floor of keep)."""
+def _window_blocked(agent, now):
+    """w → is this window at its limit now (100 - floor of keep)? A window whose reset has passed is not."""
     pol = rjson(POLICY) or {}
-    q = next(((x.get('quota') or {}) for x in (rjson(f'{STATE}/roster.json') or {}).get('agents', []) if x.get('agent') == agent), {})
 
     def blocked(w):
-        f = _fresh(w, now)
-        if f.get('stale_after_reset'):
+        if _fresh(w, now).get('stale_after_reset'):
             return False
         return (w.get('used_pct') or 0) >= 100 - keep(pol, agent, w.get('resets_at'), now, '5h' if w['name'].startswith('5h') else w['name'])['floor']
+    return blocked
+
+
+def _reading_clears(vendors, agent, now):
+    """Reset early? True when the roster has a reading newer than the stop (or since) and every window is below the limit."""
+    q = next(((x.get('quota') or {}) for x in (rjson(f'{STATE}/roster.json') or {}).get('agents', []) if x.get('agent') == agent), {})
+    blocked = _window_blocked(agent, now)
     return lambda since=None: vendors.reading_clears(agent, q, blocked, now, since=since)
 
 

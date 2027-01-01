@@ -4,7 +4,7 @@
 Reads the ledger (<STATE>/conductor-ledgers/ledger.jsonl: to, kind, model, seconds, tokens, ok, stopped, frm) and the reviews by other vendors.
 Writes stats, history and ts to <STATE>/model-tuning.json, and adjustments to model-tuning.json in the settings repository (a commit "ai: tune",
 only when something other than ts changed).
-  stats: per vendor, kind of job and model: runs, share of successes (a rejected review is a failure; stopped jobs and tests do not count), median
+  stats: per vendor, kind of job and model: runs, share of successes (a rejected review is a failure; stopped jobs, tests and runs without quota or sign-in do not count), median
   tokens and seconds.
   adjustments: used by decide.pick(); they move a choice within the models in use, and each has a reason, a time and a basis:
     cheaper - from quality alone (reviews by another vendor), not from "it finished": the cheaper model has at least tune_cheaper_min_reviews
@@ -41,6 +41,9 @@ DEFAULTS = {'tune_cheaper_min_reviews': 5, 'tune_compare_min_reviews': 3, 'tune_
 # Verdict in the text of a review: look for "failed" first, because the Chinese word for it contains the one for "passed"
 _BAD = re.compile(r'\b(reject(ed|s)?|request(ed)? changes|changes requested|(?<!no )(?<!non-)(?<!not )blocking|must fix|not ready|do not merge|needs? (work|changes)|fail(s|ed)?)\b|不通過|退回|有問題|要修', re.I)
 _GOOD = re.compile(r'\b(approve[ds]?|lgtm|looks good|no (blocking )?(issues|problems)|ready to merge|pass(es|ed)?)\b|通過|沒問題', re.I)
+
+
+NOT_THE_MODEL = ('quota_exhausted', 'rate_limited', 'unauthorized')     # quota used up or not signed in: says nothing about the model
 
 
 def rjson(p, d=None):
@@ -228,7 +231,7 @@ def model_stats(rows=None, revs=None, weight=None, reviewed=None):
     reviewed = (reviewed_tasks() if revs is None else set()) if reviewed is None else reviewed
     acc = {}
     for r in _ledger_rows() if rows is None else rows:
-        if r.get('stopped') or r.get('frm') in ('test', 'exam', 'verify') or not r.get('model'):
+        if r.get('stopped') or r.get('frm') in ('test', 'exam', 'verify') or not r.get('model') or r.get('error') in NOT_THE_MODEL:
             continue
         s = acc.setdefault((r.get('to'), r.get('kind') or 'chore', r['model']), {'runs': 0, 'ok': 0, 'tok': [], 'sec': [], 'last_ts': 0, 'review_bad': 0, 'review_good': 0,
                                                                                   'judged_good': 0, 'judged_bad': 0})

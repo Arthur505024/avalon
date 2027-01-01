@@ -8,7 +8,7 @@ Avalon 用 Claude Code 把一长串小的代码改动一件一件做完。每个
 
 ![一张卡的流程：实现、范围检查、你的测试、另一个 AI 会话审查、merge，再跑一次你的测试。最后一次没通过，就撤销这次 merge。](../images/card-path.svg)
 
-**早期实验阶段，只支持 Linux。** 从安装到 merge 的整条路径用假模型测试过，还没有在干净的机器上用付费模型跑过。**你的测试是在没有沙箱的情况下运行的**，所以请用一台坏了、泄露了都不心疼的机器或账号来试。[它不保护什么](../security-model.md) · [全部限制](../limits.md)
+**早期实验阶段，为 Linux 设计，在 macOS 上只有一部分能用。** 从安装到 merge 的整条路径用假模型测试过，还没有在干净的机器上用付费模型跑过。写代码和跑测试都在沙箱里，但**沙箱仍读得到你的一部分文件**（Bubblewrap 不能用时，AI 不会写代码，测试则在没有沙箱的情况下照跑），所以请用一台坏了、泄露了都不心疼的机器或账号来试。[它不保护什么](../security-model.md) · [全部限制](../limits.md)
 
 ```sh
 git clone https://github.com/Arthur505024/avalon.git avalon && cd avalon
@@ -63,11 +63,11 @@ Avalon 不会回传使用数据。
 
 ## 需要什么
 
-- 带 systemd 的 Linux、Git、Python 3.11 或更高版本，以及 [Bubblewrap](https://github.com/containers/bubblewrap)。不需要用 `pip` 安装任何东西。较新的 Ubuntu 默认会拦住 Bubblewrap，需要先放行：见[故障排查](../troubleshooting.md)。
+- 带 systemd 的 Linux、Git、Python 3.11 或更高版本，以及 [Bubblewrap](https://github.com/containers/bubblewrap)。不需要用 `pip` 安装任何东西。较新的 Ubuntu 默认会拦住 Bubblewrap，需要先放行：见[故障排查](../troubleshooting.md)。在 macOS（12.3 或更高版本）上只需要 Git 和 Python，不需要 systemd 和 Bubblewrap，但请先读 [macOS 沙箱](../macos.md)（英文）。
 - 已经登录的 Claude Code，并且 `claude` 要在 `~/.local/bin` 或系统目录里。后台服务看不到只有你的 shell 才能找到的工具，例如用 `nvm` 安装的。
 - 一个 Git 项目，并且一条命令就能跑完测试。**使用 `unittest` 的 Python 项目最合适。** 其他语言 Avalon 只看得到退出码，也还没有任何一种从头到尾试过。
 
-WSL2 没有测试过。在 macOS 上，任何 AI 工具都还不能写代码。新安装的环境里，Codex 还不能接卡，Gemini 和 Grok 没有测试过。本机安装还不能用浏览器打开任务板，所以要用命令行操作。
+WSL2 没有测试过。在 macOS 上，只有 Claude 能写代码，而且在[沙箱](../macos.md)里写；你的测试则没有沙箱。这个沙箱的自检在 GitHub 的 macOS 15 和 26 机器上，试过的都挡住了，但还没有真正的 Claude 任务在 Mac 的沙箱里跑过。新安装的环境里，Codex 还不能接卡，Gemini 和 Grok 没有测试过。运行 `avalon open`，就能在同一台机器的浏览器里打开任务板。
 `heavy` 卡（由模型拆成几张子卡）用于你自己的项目还很新，请先从 `dev` 开始。部分消息仍是繁体中文，有些时间以 UTC+8 显示。
 
 ## 真的靠得住吗

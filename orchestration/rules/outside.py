@@ -40,10 +40,10 @@ class Outside:
 
     def red(self, qid=None):
         """What is broken on main: {test id: when its card was opened}, from the open P0 cards of quest_runner.open_test_card ('pre-existing').
-        Not counted: qid itself, and cards that are merged already. Their fix is on main, so nobody has to wait for their deploy."""
-        out = {}
+        Not counted: cards of another project than qid's, qid itself, and cards that are merged already. Their fix is on main, so nobody has to wait for their deploy."""
+        out, proj = {}, lambda t: t.get('project') or 'core'  # noqa: E731
         for t in self.tasks.values():
-            if t.get('test_fix') and t.get('priority') == 'P0' and t.get('status') != 'done' and t.get('id') != qid \
+            if t.get('test_fix') and proj(t) == proj(self.tasks.get(qid) or {}) and t.get('priority') == 'P0' and t.get('status') != 'done' and t.get('id') != qid \
                     and not self._merged(t.get('id')):
                 for tid in str(t['test_fix']).split():
                     out.setdefault(tid, int(t.get('added') or 0))
@@ -110,8 +110,7 @@ def still_out(st, task, code, now):
         left = sorted(t for t in red if not hit or t in hit)      # wait only for the tests this card ran into
         return f'main is red ({" ".join(left)[:200]}); waiting for the P0 test fix' if left else None
     if code == 'deploy_lock':
-        h = qr._deploy_holder(st)
-        return f'deploy lock held by {h}; one deploy at a time' if h else None
+        return (qr._deploy_wait(st) or (None, None))[1]      # the same question as in the deploy step
     o = qr._outside(st, task)
     if o and o[0] != code or o and o[1] != (st.get('blocked_by') or {}).get('params'):
         from rules import blocked
@@ -140,7 +139,7 @@ def sync_main(st, now):
     """main works again. Merge it into the branch before the tests, or the branch lacks the fix and fails for something that is not its fault.
     Up to date: None. Conflict: park, since the merge would conflict too. 'refreshed' is not set, so a card without a review still gets one."""
     qr = _qr()
-    head = (qr._rgit(st, 'rev-parse', 'HEAD') or '').strip()
+    head = qr.main_head(st)
     if not (m := merge_main(st, head, ' after main turned green')):
         return None
     fork, n, ok, conflicts, mr = m

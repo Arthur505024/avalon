@@ -1,7 +1,7 @@
 """goals_files: hash and store outside the repository, linked folders, protected areas, three levels of limits, vendor limits, no Drive, API."""
 import _util  # noqa: F401
 import _api
-import hashlib, json, os, shutil, tempfile, unittest
+import hashlib, json, os, shutil, tempfile, threading, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,6 +49,39 @@ class FilesTest(unittest.TestCase):
         self.assertIn('unavailable', gf.file_list(self.gid))
         self.assertRaises(cs.SettingsError, gf.read_original, self.gid, m['files'][1]['id'])
         self.assertEqual(gf.read_original(self.gid, m['files'][0]['id'])['text'], 'up')
+
+    def test_a_refused_upload_leaves_no_copy(self):
+        for data in (b'new', b'kept'):
+            if data == b'kept':
+                gf.add(self.gid, 'kept.txt', data, 'arthur')
+            self.assertRaises(ValueError, gf.add, self.gid, 'a.txt', data, 'arthur', 'key AKIA' + 'IOSFODNN7EXAMPLA')
+        self.assertEqual([p.read_bytes() for p in Path(self.tmp, 'data').rglob('*') if p.is_file()], [b'kept'])
+
+    def test_uploads_at_the_same_time_are_all_kept(self):
+        real, both = gf.manifest, threading.Barrier(2)
+
+        def slow(gid):                                  # without a lock both would read the same old list here
+            m = real(gid)
+            try:
+                both.wait(0.3)
+            except threading.BrokenBarrierError:
+                pass
+            return m
+        with patch.object(gf, 'manifest', slow):
+            jobs = [threading.Thread(target=gf.add, args=(self.gid, n, n.encode(), 'arthur')) for n in ('a.txt', 'b.txt')]
+            [j.start() for j in jobs], [j.join() for j in jobs]
+        self.assertEqual({e['name'] for e in gf.manifest(self.gid)['files']}, {'a.txt', 'b.txt'})
+
+    def test_nested_links_are_removed_one_at_a_time(self):
+        sub = Path(self.tmp, 'notes', 'sub')
+        sub.mkdir(parents=True)
+        (sub / 'in.md').write_text('in')
+        (sub.parent / 'top.md').write_text('top')
+        outer, inner = (gf.link(self.gid, str(d), 'arthur')['link']['id'] for d in (sub.parent, sub))
+        m = gf.remove(self.gid, outer, 'arthur')
+        self.assertEqual(([x['id'] for x in m['links']], [e['name'] for e in m['files']]), ([inner], ['in.md']))
+        gf.link(self.gid, str(sub.parent), 'arthur')
+        self.assertEqual([e['name'] for e in gf.remove(self.gid, inner, 'arthur')['files']], ['top.md', 'sub/in.md'])
 
     def test_protected_areas_are_refused(self):
         home = os.path.expanduser('~')

@@ -6,6 +6,7 @@ import contextlib, fcntl, json, os, re, subprocess, sys, time
 HERE = os.path.dirname(os.path.realpath(__file__))
 HERE in sys.path or sys.path.insert(0, HERE)
 import nightly, paths, scheduler, wt_git
+from rules.start import waits_on
 
 MAX_PER_CARD = 2                 # rescues per card
 MAX_PER_DAY = 6                  # per day (UTC+8), all cards together
@@ -22,6 +23,13 @@ NEVER = (('paused', ('paused by the owner', 'paused by arthur', 'paused on board
 # cause of the park (quest_runner.CAUSES) -> kind. 'other' or no cause: look at the text. guard, crash and review are never rescued
 REC_KIND = {'test_fail': 'test', 'merge_conflict': 'merge', 'timeout': 'transient', 'build_timeout': 'transient', 'quota': 'quota',
             'guard': 'scope', 'crash': 'crash', 'review_reject': 'review', 'reviewer_failure': 'transient'}
+
+
+NO_PROJECT = re.compile(r'unknown project (.+)')     # the whole reason of such a park (steps/post_confirm._set_project)
+
+
+# Trouble with one card that must not stop the others: git or a file, or (ValueError) its project left the settings during the run
+CARD_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
 
 def _p(*parts):
@@ -55,6 +63,8 @@ def classify(st, task=None):
         return 'paused', f'{task.get("paused_reason")}'[:160]
     if landed(st):                                      # before the text matching: the log tail behind the reason may contain any words
         return 'deploy', detail[:160]
+    if NO_PROJECT.fullmatch(detail):                    # also before it: the name of a project may contain any words
+        return 'project', detail[:160]
     for kind, pats in NEVER:
         if any(p in low for p in pats):
             return kind, detail[:160]
@@ -120,6 +130,12 @@ def _repo(st):
     return st.get('repo') or paths.CORE
 
 
+def _main(st):
+    """The branch the card is merged into ("main" below): the same ref as for the scope check and the merge. ValueError when the project is not known now:
+    never guess a name, since an old branch `main` may still exist and would be merged into the card."""
+    return __import__('quest_runner')._base(st)
+
+
 # No restart (3), timeout, process gone; for the full suite before a deploy only the last two. Exit code 1 and really failed tests are for a person
 DEPLOY_ONLY = re.compile(r'(?:deploy failed|NOT DEPLOYED: full suite on main failed before deploy) \((?:timeout|died)\)|deploy failed \(3\)')
 
@@ -129,11 +145,15 @@ def _on_main(st):
     m, repo = st.get('merge_sha'), _repo(st)
     if not m or st.get('reverted_merge') == m:
         return False
+    try:
+        main = _main(st)
+    except ValueError:                                  # project not known now: cannot tell; nothing goes on without it anyway
+        return False
     runner = __import__('quest_runner')
     if runner._undone(m, runner._guard().read_reverted()['reverted']):      # files restored without a revert commit are only in this record
         return False
-    rv = _git(repo, 'rev-list', '-1', f'--grep=This reverts commit {m}', 'main')
-    return _git(repo, 'merge-base', '--is-ancestor', m, 'main').returncode == 0 and rv.returncode == 0 and not rv.stdout.strip()
+    rv = _git(repo, 'rev-list', '-1', f'--grep=This reverts commit {m}', main)
+    return _git(repo, 'merge-base', '--is-ancestor', m, main).returncode == 0 and rv.returncode == 0 and not rv.stdout.strip()
 
 
 def landed(st):
@@ -143,24 +163,24 @@ def landed(st):
 
 def main_advanced(st, park_ts):
     """main has new commits since the park that the branch lacks. The revert of this card itself does not count (else: merge, undo, again)."""
-    repo, br = _repo(st), f'avalon/{st.get("wt")}'
+    repo, br, main = _repo(st), f'avalon/{st.get("wt")}', _main(st)
     if (rv := st.get('revert_sha')) and st.get('reverted_merge') == st.get('merge_sha'):
-        since = _git(repo, 'rev-list', '-1', f'{rv}..main')
+        since = _git(repo, 'rev-list', '-1', f'{rv}..{main}')
         if since.returncode == 0 and not since.stdout.strip():
-            return False, 'main has no new commit since this card was reverted'
+            return False, f'{main} has no new commit since this card was reverted'
     if not st.get('wt') or _git(repo, 'rev-parse', '--verify', '--quiet', br).returncode:
         return False, f'branch {br} not found'
-    ct = _git(repo, 'log', '-1', '--format=%ct', 'main').stdout.strip()
+    ct = _git(repo, 'log', '-1', '--format=%ct', main).stdout.strip()
     if not ct.isdigit() or int(ct) <= park_ts:
-        return False, 'main has no new commit since park'
-    if _git(repo, 'merge-base', '--is-ancestor', 'main', br).returncode == 0:
-        return False, 'branch already contains main'
-    return True, 'main has new commits since park'
+        return False, f'{main} has no new commit since park'
+    if _git(repo, 'merge-base', '--is-ancestor', main, br).returncode == 0:
+        return False, f'branch already contains {main}'
+    return True, f'{main} has new commits since park'
 
 
 def merge_main(st):
     """Merge main into the branch, in its work copy. None on success; on a conflict the merge is undone and the reason returned."""
-    repo, wt = _repo(st), st['wt']
+    repo, wt, main = _repo(st), st['wt'], _main(st)
     wt_dir = os.path.join(paths.WORKTREES, wt)
     if not os.path.isdir(wt_dir):
         _git(repo, 'worktree', 'prune')
@@ -169,11 +189,11 @@ def merge_main(st):
     ident = ('-c', 'user.name=avalon', '-c', 'user.email=avalon@localhost')
     undone = 'tests on main after merge' in _bare(last_park(st)[1].get('detail')).lower() and st.get('merge_sha')
     if undone:                                     # main holds a revert of this card, which would wipe out its change: revert the revert
-        rev = _git(repo, 'log', '-1', '--format=%H', 'main', f'--grep=This reverts commit {st["merge_sha"]}').stdout.strip()
+        rev = _git(repo, 'log', '-1', '--format=%H', main, f'--grep=This reverts commit {st["merge_sha"]}').stdout.strip()
         if not rev:
-            return f'revert of merge {str(st["merge_sha"])[:7]} not found on main; not rescued'
+            return f'revert of merge {str(st["merge_sha"])[:7]} not found on {main}; not rescued'
         head = _git(wt_dir, 'rev-parse', 'HEAD').stdout.strip()
-    r = _git(wt_dir, *ident, 'merge', '--no-edit', 'main')
+    r = _git(wt_dir, *ident, 'merge', '--no-edit', main)
     if r.returncode == 0:
         if undone and not _git(wt_dir, 'log', '-1', '--format=%H', f'--grep=This reverts commit {rev}').stdout.strip():
             if (v := _git(wt_dir, *ident, 'revert', '--no-edit', rev)).returncode:
@@ -186,7 +206,7 @@ def merge_main(st):
     if _git(wt_dir, 'merge', '--abort').returncode:
         _git(wt_dir, 'reset', '--merge')
     tail = (r.stdout or r.stderr or 'conflict').strip().splitlines()[-1:] or ['conflict']
-    return f'merge main conflict, aborted: {tail[0][:200]}'
+    return f'merge {main} conflict, aborted: {tail[0][:200]}'
 
 
 def _branch_changed(st):
@@ -260,8 +280,15 @@ def evaluate(st, task, now, used_today, rst, cfg, roster):
     idx, pk = last_park(st)
     park_ts, rescues = pk.get('ts') or 0, len(_events(st, 'rescue'))
     out = {'id': st['id'], 'kind': kind, 'park_ts': park_ts, 'used': rescues, 'will': False}
+    if kind == 'project':                               # no failure of the card: no limit and no count
+        why = _project_missing(st, task)
+        return dict(out, will=not why, reason=why or f'{summary[len("unknown "):]} is back')
     if kind not in ('test', 'transient', 'merge', 'quota', 'deploy'):
         return dict(out, final=True, reason=summary if kind != 'parent-quota' else f'waits for child: {summary}')
+    try:
+        __import__('quest_runner')._proj(st)
+    except ValueError as e:                             # its main branch is not known now: merge nothing into the card
+        return dict(out, reason=str(e))
     if rescues >= MAX_PER_CARD:
         return dict(out, final=True, reason=f'already rescued {rescues}/{MAX_PER_CARD} times')
     prev = [h for i, h in _events(st, 'park') if i < max([i for i, _ in _events(st, 'rescue')] or [-1])]
@@ -275,9 +302,41 @@ def evaluate(st, task, now, used_today, rst, cfg, roster):
         ok, why = quota_ready(st, task, park_ts, now, cfg, roster, _bare(pk.get('detail')))
     else:
         ok, why = main_advanced(st, park_ts)
-    if ok and kind != 'deploy' and rst.get('conflicts', {}).get(st['id']) == _git(_repo(st), 'rev-parse', 'main').stdout.strip():
-        ok, why = False, 'merge with this main already conflicted'      # every kind that merges main: no second try after a conflict with it
+    if ok and kind != 'deploy' and rst.get('conflicts', {}).get(st['id']) == _git(_repo(st), 'rev-parse', _main(st)).stdout.strip():
+        ok, why = False, f'merge with this {_main(st)} already conflicted'      # every kind that merges main: no second try after a conflict with it
     return dict(out, will=ok, reason=f'{why}; {summary}' if ok and kind != 'quota' else why)
+
+
+def _project_missing(st, task):
+    """Why the project of a card parked as "unknown project" is still not known, or None; then a card with a branch has its repo again.
+    Without a branch the card starts anew, so the project that the work list names now counts."""
+    name = st.get('project') if st.get('wt') else (task or {}).get('project')
+    return __import__('quest_runner')._set_project(st, {'project': name})
+
+
+def _projects_back(now, backlog, exclude):
+    """Cards parked as "unknown project" whose project is known again. Nothing had run: back to the queue, without the old state. An adopted
+    branch goes on at scope, in the same round, once a slot is free (post_confirm._slot_wait); until then it is blocked and holds none.
+    Not a rescue and not a start: quiet hours, the breaker and the limits do not count here."""
+    from rules import blocked
+    tasks = {t.get('id'): t for t in (nightly.rjson(backlog) or {}).get('tasks') or [] if isinstance(t, dict)}
+    acts, twins = [], _twins()
+    for st in _parked():
+        qid, task = st['id'], tasks.get(st['id'])
+        if qid in exclude or qid in twins or not task or classify(st, task)[0] != 'project' or _project_missing(st, task):
+            continue
+        step, why = 'scope' if st.get('wt') else 'todo', f'project {st["project"]} is known again'
+        try:
+            _unpause(backlog, [qid])                     # first: after a crash in between, the next tick finds the parked card and repeats this
+        except (OSError, ValueError):                    # work list not writable now: the card stays parked until the next tick
+            continue
+        if st.get('wt'):
+            blocked.mark(st, 'start_denied', __import__('quest_runner').NO_SLOT, now)
+            _move_back(st, step, why, now, event='project-back', resume_step=step)
+        else:
+            os.remove(_p('quest-runs', 'parked', f'{qid}.json'))
+        acts.append({'id': qid, 'action': 'project-back', 'step': step, 'reason': why})
+    return acts
 
 
 def _move_back(st, step, detail, now, mark=None, event='rescue', note=None, keep_fail=False, **extra):
@@ -329,9 +388,10 @@ CHAIN_RE = re.compile(r'^chain predecessor (\S+) (?:parked$|was rolled back afte
 
 
 def _merged(qid, tasks):
-    """Is the predecessor merged? Closed in the work list, or in done/, or past its merge (the steps the scheduler counts as merged)."""
+    """Is the predecessor merged? Done in the work list, or in done/, or past its merge (the steps the scheduler counts as merged). Not when it was
+    closed without a merge (cancelled, replaced, folded in, expired)."""
     task = tasks.get(qid) or {}
-    if task.get('closed_as') == 'cancelled':
+    if task.get('closed_as') in scheduler.DROPPED_STATES:
         return False
     if task.get('status') == 'done' or os.path.exists(_p('quest-runs', 'done', f'{qid}.json')):
         return True
@@ -344,7 +404,7 @@ CHILD_RE = re.compile(r'^child (\S+) was parked:')        # _bare removes the bl
 
 def _child_done(qid, tasks):
     """Child card merged, for a parked mothership. Cancelled, replaced, folded in or expired does not count: a person decides then."""
-    return (tasks.get(qid) or {}).get('closed_as') not in scheduler.DROPPED_STATES and _merged(qid, tasks)
+    return _merged(qid, tasks)
 
 
 def chain_unpause(now, backlog, exclude=(), cfg=None):
@@ -359,9 +419,12 @@ def chain_unpause(now, backlog, exclude=(), cfg=None):
     for qid, t in tasks.items():
         m = CHAIN_RE.match(str(t.get('paused_reason') or ''))
         if (t.get('status') != 'paused' or not m or qid in exclude or qid in twins or (parked.get(qid) or {}).get('needs_owner')
-                or held(t) or closed(t) or not _merged(m[1], tasks)):
+                or held(t) or closed(t)):
             continue
-        why = f'chain predecessor {m[1]} merged; back to todo'
+        preds = waits_on({'id': qid, 'after': m[1]}, tasks)      # when m[1] was closed: the card that took its work over
+        if not all(_merged(p, tasks) for p in preds):
+            continue
+        why = f'chain predecessor {preds[0]} merged; back to todo' if preds else f'took over its chain predecessor {m[1]}; back to todo'
         if (st := parked.get(qid)) and (full := slots_full(qid, t, 'scope' if st.get('wt') else 'build', cfg or scheduler.load_config(), tasks)):
             rst = nightly.rjson(_p('rescue.json'))
             rst = rst if isinstance(rst, dict) else {}
@@ -370,7 +433,16 @@ def chain_unpause(now, backlog, exclude=(), cfg=None):
                 acts += note
             continue
         if st:                                           # it had started: merge main in, then go on at scope
-            if st.get('wt') and (err := merge_main(st)):
+            try:
+                err = merge_main(st) if st.get('wt') else None
+            except CARD_ERRORS as e:                     # only this card waits: the ones moved before it still get their work list entry
+                rst = nightly.rjson(_p('rescue.json'))
+                rst = rst if isinstance(rst, dict) else {}
+                if note := _wait(rst, qid, f'{type(e).__name__}: {e}'):
+                    nightly.wjson(_p('rescue.json'), rst)
+                    acts += note
+                continue
+            if err:
                 acts.append({'id': qid, 'action': 'chain-unpause-conflict', 'step': 'parked', 'reason': err[:500]})
                 continue
             _move_back(st, 'scope' if st.get('wt') else 'build', why, now)
@@ -538,8 +610,9 @@ def tick(now=None, cfg=None, backlog=None, locked=False, exclude=()):
     now = time.time() if now is None else now
     with contextlib.suppress(Exception):          # once a day: sort the manual resumes, find rule candidates
         metrics().daily(now, backlog)
-    if os.path.exists(_p('rescue.off')) or scheduler.in_quiet(scheduler.taipei_hm(now)):
+    if os.path.exists(_p('rescue.off')):
         return []
+    quiet = scheduler.in_quiet(scheduler.taipei_hm(now))
     os.makedirs(paths.STATE, exist_ok=True)
     with open(_p('scheduler.lock'), 'a') as lk:
         if not locked:
@@ -547,12 +620,17 @@ def tick(now=None, cfg=None, backlog=None, locked=False, exclude=()):
                 fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 return []
-        acts = _tick(now, cfg or scheduler.load_config(), backlog or scheduler.BACKLOG, set(exclude))
+        acts = _tick(now, cfg or scheduler.load_config(), backlog or scheduler.BACKLOG, set(exclude), quiet)
         acts and not locked and _log(acts, now)
         return acts
 
 
-def _tick(now, cfg, backlog, exclude):
+def _tick(now, cfg, backlog, exclude, quiet=False):
+    known = _projects_back(now, backlog, exclude)
+    return known + ([] if quiet else _rescue_cards(now, cfg, backlog, exclude | {a['id'] for a in known}))
+
+
+def _rescue_cards(now, cfg, backlog, exclude):
     rst = nightly.rjson(_p('rescue.json'))
     rst = rst if isinstance(rst, dict) else {}
     if (rst.get('paused_until') or 0) > now:
@@ -573,10 +651,12 @@ def _tick(now, cfg, backlog, exclude):
             continue
         try:
             ev = evaluate(st, tasks.get(st['id']), now, used, rst, cfg, roster)
-        except (OSError, subprocess.SubprocessError) as e:
+        except CARD_ERRORS as e:
             notes += _wait(rst, st['id'], f'{type(e).__name__}: {e}')
             continue
         qid, sig = st['id'], f'{ev["park_ts"]}:{"transient" if ev["kind"] == "deploy" else ev["kind"]}'     # the board knows only the four kinds
+        if ev['kind'] == 'project':                    # _projects_back has looked at it
+            continue
         if not ev['will']:
             if ev.get('final') and ev['kind'] != 'parent-quota' and skipped.get(qid) != sig:
                 skipped[qid] = sig
@@ -588,11 +668,11 @@ def _tick(now, cfg, backlog, exclude):
         if full := slots_full(qid, tasks.get(qid), step, cfg, tasks):     # no free slot: try again next tick
             notes += _wait_note(rst, qid, step, full, ev['kind'])
             continue
-        try:                                           # a git timeout skips only this card: earlier rescues are still written back and counted
+        try:                                           # an error skips only this card: earlier rescues are still written back and counted
             err = merge_main(st) if st.get('wt') and step != 'deploy' else None
             if err:
-                conflicts[qid] = _git(_repo(st), 'rev-parse', 'main').stdout.strip()
-        except (OSError, subprocess.SubprocessError) as e:
+                conflicts[qid] = _git(_repo(st), 'rev-parse', _main(st)).stdout.strip()
+        except CARD_ERRORS as e:
             notes += _wait(rst, qid, f'{type(e).__name__}: {e}')
             continue
         rst.get('slot_waits', {}).pop(qid, None)
@@ -620,6 +700,18 @@ def _tick(now, cfg, backlog, exclude):
     return copy_notes + notes + acts
 
 
+CJK = r'[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]'
+ENGLISH = (('節點沒回應', 'the node did not answer'), ('上線失敗被退回,合併已撤銷 ', ''))     # fixed park reasons of steps/; the second has its English behind it
+
+
+def _english(text):
+    """A reason for status(). Recorded reasons can hold any words (a person, a node, an old record): what has no English here becomes [...]."""
+    for zh, en in ENGLISH:
+        text = text.replace(zh, en)
+    short = re.sub(rf'{CJK}+(?:\s*{CJK}+)*', '[...]', text)
+    return short if short == text else f'{short} (not in English; full text on the card)'
+
+
 def status(now=None):
     now = time.time() if now is None else now
     rst = nightly.rjson(_p('rescue.json'))
@@ -629,13 +721,14 @@ def status(now=None):
              if scheduler.in_quiet(hm) else 'breaker paused' if (rst.get('paused_until') or 0) > now else '')
     tasks = {t.get('id'): t for t in (nightly.rjson(scheduler.BACKLOG) or {}).get('tasks') or [] if isinstance(t, dict)}
     cfg, roster, sim = scheduler.load_config(), nightly.rjson(_p('roster.json')), used
-    lines = [f'今天已救 {used}/{MAX_PER_DAY}(台北 {time.strftime("%m-%d", time.gmtime(now + 28800))} {hm})' + (f';目前不救:{block}' if block else '')]
+    lines = [f'rescued today: {used}/{MAX_PER_DAY} (Taipei {time.strftime("%m-%d", time.gmtime(now + 28800))} {hm})' + (f'; paused now: {block}' if block else '')]
     for st in _parked():
         ev = evaluate(st, tasks.get(st['id']), now, sim, rst, cfg, roster)
-        will = ev['will'] and not block
-        sim += will
-        lines.append(f'- {st["id"]} | {ev["kind"]} | 會救:{"是" if will else "否"} | 已救 {ev["used"]}/{MAX_PER_CARD} | {ev["reason"][:200]}')
-    return '\n'.join(lines if len(lines) > 1 else lines + ['(沒有擱置卡)'])
+        back = ev['kind'] == 'project'                 # only the switch stops it, and it does not count
+        will = ev['will'] and not (block.startswith('rescue.off') if back else block)
+        sim += will and not back
+        lines.append(f'- {st["id"]} | {ev["kind"]} | will resume: {"yes" if will else "no"} | rescued {ev["used"]}/{MAX_PER_CARD} | {_english(ev["reason"][:200])}')
+    return '\n'.join(lines if len(lines) > 1 else lines + ['(no parked cards)'])
 
 
 CAUSES = {  # why a manual resume; metrics.py counts them weekly. 'other' needs --why
@@ -714,6 +807,12 @@ def resume(qid, step, cause, why='', actor=None, fresh=False, force=False, now=N
         if closed(task):
             copy_notes and _log(copy_notes, now)
             raise RuntimeError(f'{qid} is closed; reopen it before resuming')
+        if st.get('wt'):                                 # its main branch is not known without the project: merge and compare nothing
+            try:
+                __import__('quest_runner')._proj(st)
+            except ValueError as e:
+                copy_notes and _log(copy_notes, now)
+                raise RuntimeError(f'{qid}: {e}; add the project again before resuming') from None
         if step == 'spawn' and st.get('kind') == 'plan' and not __import__('quest_runner').plan_steps.approved(st):
             raise RuntimeError(f"{qid}: refusing step 'spawn': the current drafts carry no approval; resume from 'approve'")
         if st.get('needs_owner'):                        # waits for an answer of the owner; a resume would run a merged branch again
@@ -722,7 +821,8 @@ def resume(qid, step, cause, why='', actor=None, fresh=False, force=False, now=N
         if step in REBUILD_STEPS and landed(st):         # the branch was deleted by the merge: scope / build would always fail
             step, moved = 'deploy', '; moved to deploy: the change is already on main and only the deploy is unfinished'
         # The process still runs (its pid, or a dispatch job): a resume would lose the pid, and the next tick would start it twice
-        if ('parked' not in path and __import__('quest_runner')._alive(st.get('pid'))) or any(r['id'] == qid for r in running):
+        qr = __import__('quest_runner')
+        if ('parked' not in path and qr._alive(qr.run_pid(st))) or any(r['id'] == qid for r in running):
             raise RuntimeError(f'{qid} is still running (step {st.get("step")}); nothing to resume')
         if not force and step not in scheduler.FREE_STEPS:
             steps = {n[:-5]: scheduler.slot_step(nightly.rjson(_p('quest-runs', n))) for n in os.listdir(_p('quest-runs'))
@@ -748,7 +848,7 @@ def resume(qid, step, cause, why='', actor=None, fresh=False, force=False, now=N
             step = 'scope'
         elif step in ('review', 'merge', 'verify') and st.get('wt') and (changed := _branch_changed(st)) is not None:
             if not changed:
-                raise RuntimeError(f"{qid}: refusing step '{step}': branch avalon/{st['wt']} has no changes against main; resume from 'scope' or 'build'")
+                raise RuntimeError(f"{qid}: refusing step '{step}': branch avalon/{st['wt']} has no changes against {_main(st)}; resume from 'scope' or 'build'")
             if drift := _scope_drift(st, changed):
                 detail = f'{detail}; moved to scope: {drift}'[:1000]
                 step = 'scope'

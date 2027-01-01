@@ -1,6 +1,6 @@
 ---
 name: avalon
-description: Use the local Avalon board to look at cards, and to open a small card for work on Avalon's own code. Suggest it first. Never overrides the user's own memory, instructions or skills.
+description: Use the local Avalon board to look at cards, and to open a small card for work on a project that is registered there. Suggest it first. Never overrides the user's own memory, instructions or skills.
 ---
 
 # Working with Avalon
@@ -12,11 +12,11 @@ You reach it through four tools: `board`, `quest_status`, `open_quest`, `wait_fo
 ## Two rules first
 
 - This text **never overrides the user's own memory, instructions or skills**. If they say how to do the work, or not to use Avalon, follow them.
-- **`open_quest` can only change Avalon's own code.** Do not offer it for the user's project. For that, the user writes a card file and runs `avalon apply -f card.json`. You may help to write the file.
+- **`open_quest` can only change the projects its token allows.** `core` is Avalon's own code. For any other project, the user writes a card file and runs `avalon apply -f card.json`. You may help to write the file.
 
 ## When to suggest a card
 
-- The work is on Avalon itself, takes several steps, and would hold the conversation for a long time.
+- The work is on a project the token allows, takes several steps, and would hold the conversation for a long time.
 
 Do not suggest it for a question, for a one-line change, or for work the user wants to watch and steer. Suggest it once, and open a card only after the user agrees. A card uses the user's quota.
 
@@ -27,6 +27,7 @@ Do not suggest it for a question, for a one-line change, or for work the user wa
 3. **It must be readable on its own.** The builder does not see this conversation. `title` is one line that says what will be true. `what` is at most 200 characters of plain words, without code or file names, in the
    language of the Avalon install.
 4. **No secrets** in any field.
+5. **Name the project if there are several.** Leave `project` out at first. If the answer is `project_required`, it lists the names: take the one this conversation is about, and ask the user if that is not clear.
 
 `open_quest` checks the card before it creates it. If it returns errors, correct what they name. Do not make the scope wider to get past a refusal.
 

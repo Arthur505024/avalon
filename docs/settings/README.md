@@ -64,8 +64,16 @@ An empty file with one of these names switches a part off. Remove the file to sw
 2. For `plans.json`, `projects.json` and `environments.json`, a key that is missing in your copy is filled in from the version that came with the
    code. Your own values always win, including lists and `null`. The file on disk is not changed, and each filled key is
    written to the log once.
-3. If your file is not valid, Avalon uses the version that came with the code, and logs one warning per file and day. **The scheduler does not
-   stop, but your settings are not in force.** A project that exists only in your copy is then unknown.
+3. If your file is not valid (a typo in the JSON, an unknown field), Avalon goes on with the last valid version that was committed, and logs one warning
+   per file and day that names the file and the place. **The scheduler does not stop, but your last edit is not in force.** Without a valid
+   commit it uses the version that came with the code.
+
+`avalon setup` does not save while `projects.json` is not valid: it says what to correct and leaves the file as it is. When anything else saves over an invalid
+file, your text is kept next to it as `<name>.invalid`; one kept earlier is renamed to `<name>.invalid.1` and so on.
+On an old system or file system that can neither exchange two files in one step nor make hard links, a save by your editor in the same few milliseconds may be lost.
+
+If a project is missing from `projects.json`, its running cards wait, and new ones are parked as `unknown project`. Both go on by themselves once the
+project is there again, also in quiet hours; parked cards not while `rescue.off` exists.
 
 The three files of step 2 are copied into the settings repository the first time one of them is read.
 
@@ -102,4 +110,4 @@ Do not put secrets in these files. A file that Avalon writes itself is scanned f
   for types. A test keeps the field tables on these pages equal to the schemas.
 - Read and write through `orchestration/config_store.py`. It checks the schema, scans for secrets, writes the file in one step and commits it. If the
   commit fails, the file goes back to what it was.
-- Tracing and metrics are configured in `orchestration/observability.json`. Both are off.
+- Tracing and metrics are configured in `orchestration/observability.json`. Both are off. See [Tracing](../tracing.md).

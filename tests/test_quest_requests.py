@@ -262,6 +262,56 @@ class LinkAndPauseTest(Base):
         self.assertEqual(self.saved()['ccc']['after'], ['bb'])
         self.assertEqual(self.order(), ['a'])           # the chain is one unit; only its first card can start
 
+    def test_link_keeps_the_ids_written_on_the_card(self):
+        """a was taken over by n: the card waits for n, but a stays on it, so that it counts again when it is reopened."""
+        self.load([self.card('a', status='done', closed_as='merged_into', closed_into='n'), self.card('n'), self.card('t'),
+                   self.card('f', after=['a'])])
+        rid = self.ask('link', 'f', target='t')
+        self.run_all()
+        self.assertTrue(self.answer(rid)['ok'])
+        self.assertEqual(self.saved()['f']['after'], ['a', 't'])
+        self.assertEqual(next(q for q in self.snap['quests'] if q['id'] == 'f')['after'], ['n', 't'])
+
+    def linked_to(self, cards, target):
+        self.load([*cards, self.card('f')])
+        rid = self.ask('link', 'f', target=target)
+        self.run_all()
+        self.assertTrue(self.answer(rid)['ok'], self.answer(rid))
+        return self.saved()['f']['after']
+
+    def test_link_finds_the_end_of_a_chain_with_closed_cards(self):
+        gone = dict(status='done', closed_as='merged_into', closed_into='n', chain='a')
+        n, b = self.card('n', status='done'), self.card('b', chain='a', after=['a'])
+        self.assertEqual(self.linked_to([b, self.card('a', **gone), n], 'b'), ['b'])
+        self.assertEqual(self.order(), ['b'])                   # f does not start before b
+        # a closed card in the middle or at the end, and a finished one that nothing comes after
+        x = self.card('x', chain='a')
+        self.assertEqual(self.linked_to([b, self.card('a', after=['x'], **gone), n, x], 'b'), ['b'])
+        self.assertEqual(self.linked_to([x, b, self.card('a', after=['x'], **gone), n], 'x'), ['b'])
+        self.assertEqual(self.linked_to([x, self.card('a', after=['x'], **gone), n], 'x'), ['x'])
+        self.assertEqual(self.linked_to([x, self.card('d', status='done', chain='a')], 'x'), ['x'])
+
+    def test_a_start_from_the_board_notes_the_card_that_took_over(self):
+        self.load([self.card('a', status='done', closed_as='merged_into', closed_into='n'), self.card('n', status='done'), self.card('f', after=['a'])])
+        move = quest_requests._Move(self.snap, self.cfg, self.tasks, self.busy, NOW, self.backlog, str(self.dir))
+        def start(task, cfg, now):
+            quest_runner.save({'id': 'f', 'step': 'build'})
+            return {'id': 'f', 'action': 'start', 'step': 'build', 'reason': 'go'}
+        self.addCleanup(lambda: os.path.exists(p := quest_runner._path('f')) and os.remove(p))
+        with patch.object(quest_runner, 'start', side_effect=start):
+            self.assertTrue(move.start({'quest': 'f'})[0])
+        self.assertEqual(quest_runner.load('f')['built_on'], {'a': 'n'})
+
+    def test_an_edit_keeps_the_card_that_took_over_as_the_predecessor_of_this_tick(self):
+        self.load([self.card('a', status='done', closed_as='merged_into', closed_into='n'), self.card('n', status='done'),
+                   self.card('x', status='done', closed_as='cancelled'), self.card('f', after=['a', 'x'])])
+        move = quest_requests._Move(self.snap, self.cfg, self.tasks, self.busy, NOW, self.backlog, str(self.dir))
+        move.apply({'f': {'after': ['a']}})                     # as when a cancelled child is taken out of the plan
+        self.assertEqual((self.saved()['f']['after'], move.by_id['f']['after']), (['a'], ['n']))
+        with patch.object(quest_runner, 'start', return_value={'id': 'f', 'action': 'start', 'step': 'build', 'reason': 'go'}):
+            ok, msg, _ = move.start({'quest': 'f'})
+        self.assertTrue(ok, msg)
+
     def test_link_refuses_loops_self_and_cards_already_in_a_chain(self):
         self.load([self.card('p'), self.card('q', after=['p']), self.card('r', chain='c1'), self.card('s')])
         answers = {}

@@ -1,5 +1,6 @@
 """An imitated Mac: no /proc, no timeout(1), no bwrap, BSD date / stat / sed. Install, `avalon setup`'s quota reading and scheduler ticks
-run for real in it: a read-only card starts, a write card is refused with the sandbox reason. Plus the start rules without PSI, and
+run for real in it: a read-only card starts, a write card is refused with the sandbox reason. Where Python also says it is a Mac, Claude's
+cards need the token file and a sandbox that holds. Plus the start rules without PSI, and
 the same decisions as before with it. A job that outlives a tick is left alone, or stopped at its time limit."""
 import _util
 import json
@@ -7,6 +8,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -20,6 +22,7 @@ import scheduler
 from rules import evaluate, start
 from steps import procs
 from test_first_quest import CLAUDE, ENFORCE
+import test_mac_sandbox
 from test_public_boot import GUARD
 
 LIMIT_S = 60
@@ -85,7 +88,7 @@ class ImitatedMac(unittest.TestCase):
         self.write(f'{t}/bin/ps', PS.replace('PROCFS', f'{t}/procfs'), 0o755)
         guard = "if os.path.basename(os.path.dirname(os.getcwd())) != 'worktrees':"      # a report reads the project folder itself
         self.assertIn(guard, CLAUDE)
-        self.write(f'{home}/.local/bin/claude', CLAUDE.replace(guard, "if 'plan' not in args:").replace("'VERDICT: ACCEPT'", REPORT)
+        self.write(f'{home}/.local/bin/claude', CLAUDE.replace(guard, guard.replace('if ', "if 'plan' not in args and ")).replace("'VERDICT: ACCEPT'", REPORT)
                    .replace('if answer is None:', HOLD, 1), 0o755)
         self.write(f'{t}/guard/sitecustomize.py', GUARD)
         reset = lambda h: time.strftime('%b %d, %I:%M%p (UTC)', time.gmtime(demo.NOW + h * 3600))     # noqa: E731
@@ -146,6 +149,61 @@ class ImitatedMac(unittest.TestCase):
         step, rc, log = self.start(id='b' * 16, title='Add a line to the introduction')
         self.assertEqual((step, rc, 'bwrap not found' in log), ('build', '1', True), log)
         self.assertEqual(len(self.prompts()), 1, 'the refused write card reached the model')
+
+    def test_claude_cards_on_darwin_need_the_token_and_a_sandbox_that_holds(self):
+        self.run_ok('python3', '-c', 'import sys; sys.path.insert(0, "orchestration"); import setup_cli as s; s.make_sample_project(); s.read_roster()')
+        exe, log, token = f'{self.tmp}/bin/sandbox-exec', f'{self.tmp}/sandbox.log', f'{self.env["HOME"]}/.config/avalon/claude-worker-token'
+        fake = ''.join(f'os.environ[{k!r}] = {v!r}\n' for k, v in self.env.items() if k.startswith('FAKE_'))      # the sandbox drops them on purpose
+        good = test_mac_sandbox.STAND_IN.replace('PYTHON', '/usr/bin/env python3').replace('TESTS', self.tmp).replace('LOG', log).replace('BWRAP', 'none')
+        good = good.replace("if 'none' ==", fake + "if 'none' ==")
+        shutil.copy(f'{_util.CORE}/tests/_sbpl.py', self.tmp)
+        self.write(f'{self.tmp}/guard/sitecustomize.py', GUARD + "\nimport types\nsys.platform = 'darwin'\n"
+                   'sys.modules["_scproxy"] = types.SimpleNamespace(_get_proxy_settings=dict, _get_proxies=dict)\n')
+        code = Path(self.core, 'skills/dispatch/mac_sandbox.py')
+        self.write(str(code), code.read_text().replace("'/usr/bin/sandbox-exec'", repr(exe), 1))
+        report = dict(title='Report: what the introduction says', kind='report')
+        for n, (box_text, has_token, reason) in enumerate(((None, True, 'sandbox-exec not found'), (good, False, 'because the macOS sandbox was not applied: no Claude sign-in for workers: run `claude setup-token`'), (test_mac_sandbox.NOTHING, True, 'did not hold'))):
+            self.write(exe, box_text, 0o755) if box_text else None
+            self.write(token, 'fake-token-for-the-tests-0001', 0o600) if has_token else os.path.exists(token) and os.remove(token)
+            step, rc, said = self.start(id=str(n) * 16, **report)
+            self.assertEqual((rc, reason in said), ('1', True), said)
+        self.assertFalse(os.path.exists(self.calls) and self.prompts(), 'a refused card reached the model')
+        self.write(exe, good, 0o755)
+        for n, (card, step) in enumerate(((report, 'compute'), ({'title': 'Add a line to the introduction'}, 'build'))):
+            got, rc, said = self.start(id=str(5 + n) * 16, **card)
+            self.assertEqual((got, rc), (step, '0'), said)
+            self.assertEqual(len(self.prompts()), n + 1)
+        self.assertEqual(Path(log).read_text().split(), ['proof', 'job'] * 2)
+
+    def test_enter_runs_the_command_with_the_token_and_the_private_home(self):
+        b, ms = test_mac_sandbox.Base(), test_mac_sandbox.ms
+        b.setUp()
+        self.addCleanup(b.doCleanups)
+        wt = b.worktree(test_mac_sandbox.ODD)[1]
+        log = f'{b.top}/log'
+        exe = b.stand_in(log)
+        say = ('import json, os, subprocess, sys\ndef t(f):\n    try: return bool(f())\n    except OSError: return False\n'
+               f'h = {b.home!r}\n'
+               'print(json.dumps({"token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"), "leak": os.environ.get("GITHUB_TOKEN"), "home": os.environ["HOME"],\n'
+               ' "ssh": t(lambda: os.listdir(h + "/.ssh")), "wrote": t(lambda: open("new file", "w").write("x")), "cwd": os.getcwd(),\n'
+               ' "tokenfile": t(lambda: open(h + "/.config/avalon/claude-worker-token").read()), "argv": sys.argv[1:],\n'
+               ' "git": subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout}))\n')
+        b.write(f'{b.home}/.ssh/id', 'x')
+        b.write(f'{b.home}/.local/share/claude/versions/2', f'#!{sys.executable}\n{say}', 0o755)
+        env = {**b.outer, 'HOME': b.home, 'GITHUB_TOKEN': 's', 'AVALON_STATE': f'{b.home}/.avalon/state', 'AVALON_TESTS_RUNNING': '1'}
+        code = ('import sys; sys.path.insert(0, %r); import mac_sandbox as m\nm.SANDBOX_EXEC = %r\n'
+                'c = m.wrap(["claude", "-p", "x y"], %r, managed="/nonexistent")\nassert c[2] == "enter"\nm.enter(c[3], c[4], c[7:], %r, proven=c[5])'
+                % (os.path.dirname(ms.__file__), exe, wt, exe))
+        r = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        self.assertEqual(got.pop('argv')[:2], ['-p', 'x y'])
+        self.assertTrue(got.pop('home').startswith(b.base))
+        self.assertEqual(got, {'token': 'fake-token-for-the-tests-0001', 'leak': None, 'ssh': False, 'wrote': True, 'cwd': wt, 'tokenfile': False,
+                               'git': '?? "new file"\n'})
+        self.assertTrue(os.path.exists(f'{wt}/new file'))
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ['proof', 'job'])
 
     def test_a_job_that_outlives_a_tick(self):
         def tick(after_s):

@@ -9,7 +9,7 @@ Needs only paths.py and jsonio.py, so it can be copied out and used alone. _host
   model_catalogue.py refresh
   model_catalogue.py show [--json]
 """
-import json, os, re, sys, time, urllib.request
+import contextlib, fcntl, json, os, re, sys, time, urllib.request
 
 import jsonio
 import paths
@@ -89,6 +89,8 @@ def refresh(fetch=None, path=None, cfg_path=None, now=None):
     if not cfg:
         return False, err
     path = path or CATALOGUE
+    with contextlib.suppress(OSError):          # the time of this try, for keep_fresh; a success writes the file again
+        os.utime(path, (now or time.time(),) * 2)
     try:
         raw = (fetch or _fetch)(cfg.get('source') or 'https://models.dev/api.json')
         data = json.loads(raw)
@@ -111,6 +113,21 @@ def refresh(fetch=None, path=None, cfg_path=None, now=None):
     return True, f'{sum(len(v) for v in out.values())} models from {len(out)} providers' + (f'; kept {kept}' if kept else '')
 
 
+def keep_fresh(now=None, path=None, **kw):
+    """For the usage job of an install without the daily timer (public edition): fetch again, once a day and after a failure at most once an
+    hour, a list that a person once fetched (avalon setup, or `refresh`). No list = no request: a person always starts the first one."""
+    now, path = now or time.time(), path or CATALOGUE
+    if not os.path.exists(path):
+        return False
+    with open(f'{path}.lock', 'a') as lock:     # two usage runs at once: only one passes the check and takes this hour
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cat, _ = _read(path)
+        if not isinstance(cat, dict) or now - (cat.get('fetched_at') or 0) < 86400 or now - os.path.getmtime(path) < 3600:
+            return False
+        os.utime(path, (now, now))
+    return refresh(path=path, now=now, **kw)[0]
+
+
 # -- resolve: reads files only --
 def split_effort(name):
     """x-pro-5-5-high -> ('x-pro-5-5', 'high'); without effort (name, None)."""
@@ -119,6 +136,23 @@ def split_effort(name):
         if base.endswith('-' + e) and len(base) > len(e) + 1:
             return base[:-len(e) - 1], e
     return base, None
+
+
+def gone(x, name):
+    """Does the vendor of this roster entry no longer offer the name? refused: a call said so. offered: the last list of its own tool; a vendor
+    without such a list has none, and there only refused and retired count (retired by a veto does not: that is a rule of the owner).
+    A name without effort is offered when it is listed with any effort, and gone when all its efforts are."""
+    ms, offered, base = x.get('models') or {}, x.get('offered'), split_effort(name)[0]
+    listed = isinstance(offered, list) and (name in offered or name in {split_effort(o)[0] for o in offered})
+
+    def out(n):
+        e = ms.get(n) or {}
+        why = str(e.get('retired_reason') or '')
+        return bool(e.get('refused')) or (e.get('status') == 'retired' and not why.startswith('vetoed') and (why.startswith('calls failed') or not listed))
+    own = [n for n in (name, base) if n in ms][:1] or [n for n in ms if split_effort(n)[0] == base]
+    if (ms.get(base) or {}).get('refused') or (own and all(map(out, own))):
+        return True
+    return isinstance(offered, list) and not listed
 
 
 def _efforts(entry):
@@ -169,11 +203,17 @@ def _rank(found):
     return [n for n, _ in priced if n not in tied], unranked + tied
 
 
+def never_listed(entry):
+    """A start value of policy.json that the vendor's tool does not list: missing in a complete list and never seen in one. Not to be used, without
+    waiting for the second check that retires a model once seen."""
+    return entry.get('source') == 'seed' and bool(entry.get('missing')) and not entry.get('last_seen')
+
+
 def _vendor(agent, vcfg, cat, roster, vetoed, pinned, as_of):
-    veto, pinned = set(_lst(vetoed, agent)), _lst(pinned, agent)
     x = ((roster or {}).get('agents') or {}).get(agent) or {}
+    veto, pinned = set(_lst(vetoed, agent)), [p for p in _lst(pinned, agent) if not gone(x, p)]
     ms = x.get('models') if isinstance(x.get('models'), dict) else {}
-    names = [m for m, e in ms.items() if isinstance(e, dict) and e.get('status') != 'retired' and m not in veto]
+    names = [m for m, e in ms.items() if isinstance(e, dict) and e.get('status') != 'retired' and m not in veto and not gone(x, m) and not never_listed(e)]
     names += [p for p in pinned if p not in names and p not in veto]
     seen_eff, found, detail, unmatched = {}, {}, {}, []
     for n in names:
@@ -192,7 +232,7 @@ def _vendor(agent, vcfg, cat, roster, vetoed, pinned, as_of):
             ev = [e for e in order if e in seen_eff[base]]
         detail[base] = {'id': m.get('id'), 'family': m.get('family'), 'release_date': m.get('release_date'),
                         'output': _out_price(m), 'efforts': ev}
-    tiers = [t for t in x.get('tiers') or [] if isinstance(t, str) and (ms.get(t) or {}).get('status') == 'active' and t not in veto]
+    tiers = [t for t in x.get('tiers') or [] if isinstance(t, str) and (ms.get(t) or {}).get('status') == 'active' and t not in veto and not gone(x, t)]
     listed, lp_unranked = _rank(found.values())
     if tiers and all(ms[t].get('promoted') or (ms[t].get('exam') or {}).get('ok') for t in tiers):   # a start value without an exam
         tiers += [p for p in pinned if p not in tiers and p not in veto]
@@ -252,15 +292,18 @@ def role_tiers(pol=None, catalogue=None, roster=None, cfg_path=None, sources=Non
     out = {}
     for a in sorted(set(seed) | {a for a in (pinned or {}) if _lst(pinned, a)}):
         v, veto = {} if res['note'] else res['vendors'].get(a) or {}, set(_lst(vetoed, a))
-        ms, top = ((r.get('agents') or {}).get(a) or {}).get('models') or {}, {}
+        x = (r.get('agents') or {}).get(a) or {}
+        ms, top = x.get('models') or {}, {}
         for m, e in ms.items():
             base, eff = split_effort(m)
-            if eff and (e or {}).get('status') != 'retired' and m not in veto and EFFORT_SUFFIX.index(eff) >= EFFORT_SUFFIX.index(top.get(base, eff)):
+            if not eff or (e or {}).get('status') == 'retired' or m in veto or gone(x, m) or never_listed(e or {}):
+                continue
+            if EFFORT_SUFFIX.index(eff) >= EFFORT_SUFFIX.index(top.get(base, eff)):
                 top[base] = eff
         names = [n if n in ms or n not in top else f'{n}-{top[n]}' for n in list((v.get('roles') or {}).values()) + list(v.get('unranked') or [])]
         names = [n for i, n in enumerate(names) if n not in veto and n not in names[:i]]
-        src, names = ('catalogue', names) if names else ('policy', [m for m in seed.get(a, []) if m not in veto])
-        if names := names + [p for p in _lst(pinned, a) if p not in names and p not in veto]:
+        src, names = ('catalogue', names) if names else ('policy', [m for m in seed.get(a, []) if m not in veto and not gone(x, m)])
+        if names := names + [p for p in _lst(pinned, a) if p not in names and p not in veto and not gone(x, p)]:
             out[a], (sources if sources is not None else {})[a] = names, src
     return out
 

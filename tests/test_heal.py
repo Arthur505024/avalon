@@ -179,6 +179,34 @@ class Triage(Base):
         heal.scan(d, now=40, journal=[], checks={'ts': 3, 'checks': [{'key': 'route', 'ok': True}]}, services=[])
         self.assertEqual(inc['status'], 'resolved')
 
+    def test_no_result_opens_no_test_incident_and_closes_none(self):
+        d = heal.load()
+        row = {'key': 'tests', 'name': 'Unit tests', 'ok': False, 'detail': '3 / 4 passed; first failure: test_x'}
+        def scan(ts, **k):
+            heal.scan(d, now=ts, journal=[], checks={'ts': ts, 'checks': [dict(row, **k)]}, services=[], work={'rows': [], 'runs': [], 'units': []})
+            return {i['kind']: i['status'] for i in d['items'].values()}
+        cut = {'ok': None, 'detail': 'the suite did not finish in 900 s: no result'}
+        busy = {'ok': None, 'slot_busy': True, 'detail': 'test slot busy; no result this hour'}
+        self.assertEqual(scan(1, **cut, no_result=1), {})
+        self.assertEqual(scan(2), {'tests': 'open'})
+        self.assertEqual(scan(3, **busy, no_result=1), {'tests': 'open'})
+        self.assertEqual(scan(4, **cut, no_result=2), {'tests': 'open'})
+        self.assertEqual(scan(5, **cut, no_result=3), {'tests': 'open', 'no-result': 'open'})
+        self.assertEqual(scan(6, **cut, no_result=4), {'tests': 'open', 'no-result': 'open'})
+        self.assertEqual(len(d['items']), 2)                                    # one incident, however long it lasts
+        inc = next(i for i in d['items'].values() if i['kind'] == 'no-result')
+        self.assertIn('The hourly test check gives no answer: the suite did not finish', inc['title'])
+        self.assertIn(inc, heal.candidates(d, 7000))
+        self.assertEqual(scan(8), {'tests': 'open', 'no-result': 'resolved'})   # failing tests are an answer
+        self.assertEqual(scan(9, ok=True, detail='4 / 4 passed'), {'tests': 'resolved', 'no-result': 'resolved'})
+
+    def test_busy_slot_three_times_is_recorded_but_not_diagnosed(self):
+        d = heal.load()
+        heal.scan(d, now=3, journal=[], checks={'ts': 3, 'checks': [{'key': 'tests', 'name': 'Unit tests', 'ok': None, 'no_result': 3, 'slot_busy': True,
+                                                                     'detail': 'test slot busy; no result this hour'}]}, services=[])
+        self.assertEqual([(i['kind'], i['status']) for i in d['items'].values()], [('no-result', 'watching')])
+        self.assertEqual(heal.candidates(d, 7000), [])
+
     def test_service_only_after_layer_one_gave_up(self):
         d = heal.load()
         rows = [{'action': 'self-heal', 'ts': 990, 'ok': False, 'detail': {'unit': 'screen.service', 'attempt': 2}}]
@@ -225,6 +253,29 @@ class Forbidden(Base):
         for p in ['hub-web/server.py', 'hub-web/index.src.html', 'orchestration/decide.py', 'orchestration/checks.py', 'tests/test_decide.py']:
             self.assertIsNone(heal.forbidden_path(p), p)
             self.assertIsNone(heal.relaxed_path(p), p)
+
+    def test_git_hook_programs_and_their_settings_are_locked_at_the_top(self):
+        for p in ('.husky', '.husky/pre-commit', '.Husky/_/h', '.githooks/post-merge', './.githooks/x', '.lefthook/pre-push/a.sh', '.lefthook-local/x', 'lefthook.yml',
+                  '.lefthook.toml', 'Lefthook-Local.yaml', '.config/lefthook.json', '.pre-commit-config.yaml', '.pre-commit-config.yml', '.githooks/é\nb'):
+            self.assertEqual(heal.forbidden_path(p), 'git hook programs and their settings', p)
+            self.assertFalse(heal.judge_diff(self._diff([(p.replace('\n', ' '), 1, 0, 'x')]))['ok'], p)
+        for p in ('src/husky.py', 'docs/lefthook.yml', 'lefthook.md', 'githooks/x', 'tests/test_githooks.py', '.huskyx/a', 'x/.husky/a'):
+            self.assertIsNone(heal.forbidden_path(p), p)
+        self.assertIn('.husky/', heal.FORBIDDEN_TEXT)
+
+    def test_letter_case_and_invisible_characters_do_not_unlock(self):
+        for p in ('Policies/secrets.md', 'Orchestration/Policy.JSON', '.Claude/settings.json', 'sub/.CODEX/x', '.Mcp.json', 'agents.md', 'Claude.Local.md', '.SSH/config',
+                  'Skills/Vault/x', 'skills/Agent-Logins/x', 'Skills/Hardening/x', 'Orchestration/SecretScan.py', '.\u017fsh/config',
+                  'a\nb/x\n.pem', '.claude/\udcff', '.claude/é\n', 'policies/a\tb.md'):
+            self.assertTrue(heal.forbidden_path(p), p)
+            self.assertIsNone(heal.relaxed_path(p), p)
+        # relaxed only in the exact spelling
+        for p in ('Skills/dispatch/wt.py', 'skills/Dispatch/wt.py', 'skills/dispatch/Dispatch', 'skills/dispatch/wt.PY', 'skills/dispatch/wt.py\n', 'skills/dispatch/wt.py ',
+                  'skills/dispatch/\udcff.py', 'Orchestration/heal.py', 'orchestration/Heal.py', 'orchestration/heal.py\n', ' hub-web/access.py', 'hub-web/Access.py', 'Hub-Web/deploy.sh'):
+            self.assertTrue(heal.forbidden_path(p), p)
+            self.assertIsNone(heal.relaxed_path(p), p)
+        for p in ('說明.md', 'docs/é.md', 'src/Policy.py', 'Hub-Web/x.py'):
+            self.assertIsNone(heal.forbidden_path(p), p)
 
     def test_relaxed_zone_not_forbidden_but_flagged(self):
         relaxed = {'orchestration/heal.py': 'self-healer, deploy and backup safety nets',

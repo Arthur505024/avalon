@@ -3,7 +3,8 @@ import _util  # noqa: F401  replaces HOME first
 import paths    # defaults for host paths are written only in paths.py
 import json, os, shutil, subprocess, tempfile, unittest
 from unittest import mock
-import brief, language, quest_runner as qr, recheck
+import brief, goals, language, quest_runner as qr, recheck
+import test_git_integration as tgi
 
 CFG = dict(_util.fixture_config('scheduler.json', load=True), wip_live=2)
 NOW, SHA = 1_800_000_000, 'abcdef1234567890'
@@ -35,6 +36,14 @@ class Recheck(unittest.TestCase):
 
     def advance(self, quota=None, busy=(), now=NOW):
         return recheck.advance(CFG, quota or {'codex': True, 'claude': True}, set(busy), now)
+
+    def reads(self, repo):
+        """The compared commits are the one before the merge and the merge, from this repository; nothing is written there."""
+        clone = next(c for c in self.cmds if 'clone' in c)
+        self.assertEqual(clone[-2], repo)
+        self.assertEqual([c[2:] for c in self.cmds if 'update-ref' in c],
+                         [[clone[-1], 'update-ref', f'refs/heads/{b}', rev] for b, rev in (('main', f'{SHA}^1'), ('avalon/recheck', SHA))])
+        self.assertFalse(os.path.exists(clone[-1]))
 
     def test_plain_card_same_vendor_review_flags_and_queues(self):
         qr.start(dict(TASK), CFG, NOW)
@@ -76,7 +85,7 @@ class Recheck(unittest.TestCase):
         for part in ('ask codex', '--request recheck:t1 ', '--mode read', '--kind review', f'--dir {qr.MAIN}', '--title-stdin'):
             self.assertIn(part, self.launches[0])
         self.assertNotIn('--model', self.launches[0])
-        self.assertIn(['git', '-C', qr.MAIN, 'diff', f'{SHA}^1', SHA], self.cmds)
+        self.reads(qr.MAIN)
         sent = open(recheck._load()['running']['log'][:-4] + '.in').read()
         self.assertIn(language.review_bundle('en')[0], sent)
         self.assertIn('Recheck QUEST t1: Fix the thing', sent)
@@ -97,7 +106,7 @@ class Recheck(unittest.TestCase):
                 mock.patch.object(language, 'interface_language', return_value='en'):
             self.assertEqual(self.advance()[0]['step'], 'start')
         self.assertIn(f'--dir {repo} --work-language zh-TW', self.launches[0])
-        self.assertIn(['git', '-C', repo, 'diff', f'{SHA}^1', SHA], self.cmds)
+        self.reads(repo)
         sent = open(recheck._load()['running']['log'][:-4] + '.in').read()
         self.assertIn('補審 QUEST t1:Fix the thing', sent)
         self.assertIn('用白話英文說明', sent)
@@ -110,8 +119,49 @@ class Recheck(unittest.TestCase):
         c = card['contract']                                                           # the original card stays closed; its grade is kept
         self.assertEqual((orig['status'], card['grade'], card['priority'], c['allowed_paths']), ('todo', 'simple', 'P1', ['orchestration/foo.py']))
         self.assertTrue('BLOCKER: a is wrong' in c['done_when'] and 'BLOCKER: b is missing' in c['done_when'])
-        self.assertEqual((c['verify'], brief.check(card['brief']), card.get('after')), ('tests/run.sh passes, and every BLOCKER has a matching test', [], None))
+        self.assertEqual((c['verify'], brief.check(card['brief']), card.get('after')), ("the project's test command passes, and every BLOCKER has a matching test", [], None))
         self.assertEqual((recheck._load()['items'], recheck._load()['running']), ([], None))
+
+    def test_the_fix_card_goes_into_the_goal_that_the_merged_card_has_now(self):
+        self.enterContext(mock.patch.dict(os.environ, {'AVALON_PRIVATE': os.path.join(os.path.dirname(self.backlog), 'private')}))
+        first, second = (goals.create(name, 'arthur')['id'] for name in ('Run a marathon', 'Learn to sail'))
+        goals.add_milestone(second, {'name': 'Base', 'short': 'base', 'state': 'now', 'needs': []}, 'arthur', 'setup')
+
+        def write(text):
+            with open(self.backlog, 'w') as f:
+                f.write(text)
+        write(json.dumps({'tasks': [dict(TASK, goal=first)]}))
+        self.queued('claude'), self.advance()
+        self.assertNotIn('goal', recheck._load()['running'])                           # a queue written before cards passed on their goal looks the same
+        self.finish('VERDICT: REJECT\nBLOCKER: a is wrong\n')
+        write('{"tasks": [')                                                           # cut off: no card without its goal, tried again later
+        self.assertEqual([a['step'] for a in self.advance()], ['reject', 'fix_card_wait'])
+        write(json.dumps({'tasks': [dict(TASK, goal=second, milestone=0)]}))
+        self.assertEqual([a['step'] for a in self.advance(now=NOW + 3600)], ['fix_card'])
+        card = json.load(open(self.backlog))['tasks'][1]
+        self.assertEqual((card['goal'], card['milestone']), (second, 0))
+        goals.set_switch(second, False, 'arthur', 'stop')
+        self.assertEqual(goals.hold(card)[1]['goal'], second)
+
+    def test_the_fix_card_keeps_its_milestone_when_the_order_changes_before_the_lock(self):
+        import requests
+        self.enterContext(mock.patch.dict(os.environ, {'AVALON_PRIVATE': os.path.join(os.path.dirname(self.backlog), 'private')}))
+        g = goals.create('Run a marathon', 'arthur')['id']
+        for name in ('Base', 'Race'):
+            goals.add_milestone(g, {'name': name, 'short': name.lower(), 'state': 'next', 'needs': []}, 'arthur', 'setup')
+        with open(self.backlog, 'w') as f:
+            json.dump({'tasks': [dict(TASK, goal=g, milestone=1)]}, f)
+        real = requests._backlog
+
+        def swapped(*a, **k):                                                          # the last moment before the lock of the work list
+            goals.reorder_milestones(g, [1, 0], 'arthur', 'race first')
+            return real(*a, **k)
+        self.queued('claude'), self.advance()
+        self.finish('VERDICT: REJECT\nBLOCKER: a is wrong\n')
+        with mock.patch.object(requests, '_backlog', swapped), mock.patch('nightly.BACKLOG', self.backlog):
+            self.assertEqual([a['step'] for a in self.advance()], ['reject', 'fix_card'])
+        with open(self.backlog) as f:
+            self.assertEqual([(t['goal'], t['milestone']) for t in json.load(f)['tasks']], [(g, 0)] * 2)
 
     def test_accept_closes_without_card(self):
         self.queued('codex'), self.advance()
@@ -127,6 +177,56 @@ class Recheck(unittest.TestCase):
         self.advance(now=NOW + 86400), self.finish('still nothing')
         self.assertEqual(self.advance(now=NOW + 86400)[0]['step'], 'gave_up')
         self.assertEqual((self.advance(now=NOW + 2 * 86400), len(self.launches), recheck._load()['items']), ([], 2, []))   # no third attempt
+
+    def merged(self, change, base=None):
+        """A queued card whose branch is merged in a real repository, with a later commit on main. -> git in that repository"""
+        self.enterContext(mock.patch.object(qr, 'run', subprocess.run))
+        repo = tgi.branch_repo(self, base or {'keep.txt': 'x\n'}, change)['repo']
+        git = lambda *a: subprocess.run(['git', '-C', repo, *a], check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+        merge = git('commit-tree', '-m', 'merge', '-p', 'main', '-p', 'avalon/wt-0000000b', 'avalon/wt-0000000b^{tree}')
+        self.merge = merge
+        later = git('commit-tree', '-m', 'later', '-p', merge, 'main^{tree}')
+        git('update-ref', 'refs/heads/main', later), git('update-ref', '-d', 'refs/heads/avalon/wt-0000000b')
+        self.assertTrue(recheck.enqueue({'id': 't1', 'review_fallback': 'same-vendor', 'merge_sha': merge, 'built_by': ['claude'], 'repo': repo,
+                                         'project': 'pilot', 'files': ['a.py', 'big.py']}, NOW))      # a project other than core
+        return git
+
+    def sent(self):
+        self.assertEqual([a['step'] for a in self.advance()], ['start'])
+        with open(recheck._load()['running']['log'][:-4] + '.in', encoding='utf-8') as f:
+            return f.read()
+
+    def test_whole_files_are_shown_and_the_others_named_with_their_size(self):
+        big, png = 'x = 1\n' * 15000, b'\x89PNG\0' * 100
+        git = self.merged({'a.py': 'a = 1\n', 'big.py': big, 'logo.png': png, 'old.png': None, 'z.py': 'z = 1\n\0', '說明.md': 'text\n'}, {'keep.txt': 'x\n', 'old.png': png})
+        refs = git('for-each-ref')
+        text = self.sent()
+        for part in ('+a = 1\n', '+z = 1\n', '+++ b/說明.md\n', '- big.py (+15000 -0)\n', f'- logo.png (binary, {len(png)} bytes)\n', '- old.png (binary, deleted)\n',
+                     f'git show "{self.merge}:<file>"', f'git diff "{self.merge}^1" {self.merge} -- <file>'):
+            self.assertIn(part, text)
+        self.assertNotIn(language.PROMPTS['en']['omitted'].split('{rows}')[1], text)   # not the current folder: main has moved on
+        self.assertEqual(git('show', f'{self.merge}:big.py'), big.strip())
+        self.assertNotIn('big.py', git('ls-tree', '--name-only', 'main'))
+        self.assertNotIn('x = 1\n', text)                                              # no part of a file
+        self.assertLess(text.index('+z = 1'), text.index('- big.py'))
+        self.assertEqual(git('for-each-ref'), refs)                                    # nothing is written to the repository
+
+    def test_a_small_merge_is_shown_whole_with_nothing_left_out(self):
+        self.merged({'a.py': 'a = 1\n'})
+        text = self.sent()
+        self.assertTrue(text.endswith('+++ b/a.py\n@@ -0,0 +1 @@\n+a = 1\n\n'), text[-200:])
+
+    def test_without_a_diff_the_files_of_the_card_are_named(self):
+        for broken in ({'side_effect': OSError(28, 'No space left on device')}, {'side_effect': subprocess.TimeoutExpired('git', 60)},
+                       {'return_value': subprocess.CompletedProcess([], 128, '', 'fatal')}):
+            with self.subTest(broken), mock.patch.object(qr, 'run', **broken):
+                self.assertEqual(recheck._diff({'merge_sha': SHA, 'files': ['a.py', 'b.py']}), ('', None))
+        for lang in ('en', 'zh-TW'):
+            note = recheck._left_out({'merge_sha': SHA, 'files': ['a.py', 'b.py']}, None, language.prompts(lang))
+            for part in ('- a.py\n- b.py\n', f'git diff "{SHA}^1" {SHA}', f'git show "{SHA}:<'):
+                self.assertIn(part, note)
+            self.assertNotIn('+0', note)
+        recheck._left_out({'merge_sha': SHA}, None, language.prompts('en'))             # an old item without files
 
     def test_errors_never_raise(self):
         with mock.patch.object(recheck, '_load', side_effect=RuntimeError('boom')):

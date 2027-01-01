@@ -41,6 +41,7 @@ sys.path.insert(0, ORCHESTRATION)
 import paths        # where all host paths come from (orchestration/paths.py)
 import language     # load it early: later modules put the main folder first on sys.path, and a work copy would get the old version
 import wt_git       # git on a work copy, outside the sandbox (orchestration/wt_git.py)
+import test_sandbox     # names of the files that tools leave behind (orchestration/test_sandbox.py)
 ROOT = paths.ROOT
 STATE = paths.STATE
 USAGE_DIR = f'{STATE}/usage'
@@ -83,13 +84,21 @@ def taipei(ts):
 STALE_GAP = 1800
 
 
+def _claude_usage(*args):
+    """Read the Claude quota into its cache. The script itself takes 60 + 120 s at most. No answer = a failed read: the old reading stays, and the
+    other vendors are still read."""
+    try:
+        subprocess.run([f'{CLAUDE_USAGE}/claude-usage.sh', *args, '--write', f'{USAGE_DIR}/claude.json'], capture_output=True, timeout=200)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def quota_claude(refresh):
     if not os.path.isfile(f'{CLAUDE_USAGE}/claude_usage.py'):     # an install without the quota tool: no reading, but no crash
         return None
     if refresh:
         os.makedirs(USAGE_DIR, mode=0o700, exist_ok=True)
-        subprocess.run([f'{CLAUDE_USAGE}/claude-usage.sh', '--write', f'{USAGE_DIR}/claude.json'],
-                       capture_output=True, timeout=150)
+        _claude_usage()
     j = _cu().merge(rjson(f'{USAGE_DIR}/claude.json'), rjson(CLAUDE_STATUS))      # the newest reading of each window
     if not j:
         return None
@@ -155,14 +164,14 @@ QUOTA = {'claude': quota_claude, 'antigravity': quota_antigravity, 'antigravity_
          'codex': lambda refresh: _vendor_quota('codex', refresh), 'grok': lambda refresh: _vendor_quota('grok', refresh)}
 
 
-def models_for(key, p):
+def models_for(key, p, refresh=False):
     if p.get('models'):
         return p['models']
     if not (p.get('models_rpc') or (p.get('models_cmd') and shutil.which(p['models_cmd'][0]))):
         return []
     cache = f'{USAGE_DIR}/models-{key}.json'
     old = rjson(cache)
-    if old and time.time() - old.get('t', 0) < 86400:
+    if old and not refresh and time.time() - old.get('t', 0) < 86400:
         return old['models']
     try:
         if p.get('models_rpc') == 'codex':
@@ -178,6 +187,33 @@ def models_for(key, p):
     except Exception:
         pass
     return (old or {}).get('models', [])
+
+
+def model_gone(to, model):
+    """Does the vendor no longer offer this model (model_roster)? Cannot tell = no."""
+    try:
+        return _orchestration('model_roster').is_gone(to, model) is True
+    except Exception:
+        return False
+
+
+def own_default(p):
+    """The model of a call that names none."""
+    return p.get('default_model') or (vendors.codex_config_model() if p.get('output') == 'codex_jsonl' else None)
+
+
+def note_model_gone(to, p, model, text, err_class=None):
+    """A call failed with "no such model": read the vendor's own list again now, and mark the model, so that nothing picks it (model_roster)."""
+    try:
+        roster = _orchestration('model_roster')
+        if err_class != 'not_found' and not roster.NOT_FOUND.search(text):
+            return
+        for k, q in providers().items():         # agclaude has its list from the tool of gemini: same sign-in
+            if k == to or p.get('login') and q.get('login') == p['login']:
+                models_for(k, q, refresh=True)
+        roster.tick(refresh=False, refused=(to, model) if model else None)
+    except Exception as e:
+        print(f'model list not updated: {type(e).__name__}: {e}', file=sys.stderr)
 
 
 # Jev judges whether a job succeeded (skills/jev/gate.py keeps the data boundary; job_result = an agent's reply to a system job). Not asked:
@@ -246,7 +282,7 @@ def who(refresh=False, due=False):
     for a in (rjson(f'{ROOT}/status/logins.json') or {}).get('agents', []):
         if a.get('account') == me:
             logins = {p['provider']: p for p in a.get('providers', [])}
-    out = []
+    out, released, began = [], False, time.time()
     rd, rd_req = readiness.load(), readiness.required()
     for key, p in providers().items():
         if p.get('kind') == 'ollama':
@@ -285,7 +321,8 @@ def who(refresh=False, due=False):
                 if w.get('group', 'gemini') != 'other' and not w.get('model') and window_blocked(key, w, now, pol):
                     blocked = f'{w["name"]} 額度已用 {w["used_pct"]}%'
         if q:                                            # early reset: a reading newer than the pause is below every limit → lift the pause
-            vendors.release_if_reset(key, q, lambda w: window_blocked(key, w, now, pol), now)
+            released = bool(vendors.release_if_reset(key, q, lambda w: window_blocked(key, w, now, pol), now)) or released
+        judged_at = time.time()                          # before the pause is read: a later one has seen at least the same (save_roster)
         ex = vendors.exhausted_until(key)
         if ex:
             blocked = f'quota exhausted until {taipei(ex)} Taipei'
@@ -296,9 +333,27 @@ def who(refresh=False, due=False):
                     'tested': bool(p.get('tested', False) and verified) or (key in rd_req and verified),
                     'verify': ((rd['agents'].get(key) or {}).get('state') or 'not_signed_in') if key in rd_req else None,
                     'account': (li or {}).get('account'), 'models': models_for(key, p) if installed and (signed or not own) else [], 'default_model': p.get('default_model'),
-                    'quota': q, 'ready': ready, 'ready_unverified': bool(installed and signed and not blocked),
+                    'quota': q, 'judged_at': judged_at, 'ready': ready, 'ready_unverified': bool(installed and signed and not blocked),
                     'why_not': None if ready else ('沒有安裝' if not installed else ('not signed in' if own or (li or {}).get('source') == 'local' else '沒有登入或還沒檢查到') if not signed else blocked or readiness.why_not(key, rd))})
-    return {'environment': me, 'checked_at': int(time.time()), 'agents': out}
+    w = {'environment': me, 'began_at': began, 'checked_at': int(time.time()), 'agents': out}
+    if released:             # also in the check before a job: routing and the scheduler read the roster, which still has the pause and the old reading
+        w = save_roster(w)
+    return w
+
+
+def save_roster(w):
+    """Write roster.json. Another run may have saved a newer reading while this one was still asking: its entries stay. Returns what holds."""
+    path = f'{STATE}/roster.json'
+    try:
+        with vendors.file_lock(path):
+            disk = rjson(path)
+            disk = disk.get('agents') if isinstance(disk, dict) else None
+            began = w.get('began_at', float('-inf'))     # legacy rosters have no start time: consider every newer judgement
+            w = dict(w, agents=vendors.newer_entries(w['agents'], disk if isinstance(disk, list) else [], began))
+            _wjson(path, w)
+    except OSError:
+        pass
+    return w
 
 
 # Texts of `who` for people, in the interface language: zh for Traditional and Simplified Chinese, en for the rest. Not for --json
@@ -313,6 +368,13 @@ WHO_TEXT = {
            'usage': 'Usage: dispatch ask <agent> --from <you> "task"', 'sep': '; ', 'quota': 'quota: ', 'unread': 'quota: cannot be read',
            'hidden': 'quota: not visible (estimated from token counts and quota errors only)', 'used': '{name} {pct}% used', 'reset': ' (resets {t})',
            'own': ' (read {t})', 'own_stale': ' (read {t}, may be out of date)', 'read': ' [read {t}]'},
+}
+# Why a job does not start on macOS, for people, in the interface language
+MAC_TEXT = {
+    'zh-TW': {'no_box': '{to} 的改檔工作沒有派出,因為 Avalon 在 macOS 上沒有給它的沙盒(docs/macos.md)。',
+              'not_applied': '{to} 的工作沒有派出,因為 macOS 沙盒沒有套上:{why}。'},
+    'en': {'no_box': 'The {to} work job was not started, because Avalon has no sandbox for {to} on macOS (docs/macos.md).',
+           'not_applied': 'The {to} job was not started, because the macOS sandbox was not applied: {why}.'},
 }
 # why_not in roster.json stays as it is, because the site uses it too; the words are replaced only when printing in English
 WHY_EN = ((r'服務沒有回應或模型不在', 'the service does not answer or the model is missing'), (r'保管庫沒有 aistudio 金鑰', 'no aistudio key in the vault'),
@@ -401,13 +463,24 @@ def fable_probe():
             _wjson(fails_path, {'fails': 0, 'at': int(time.time())})
         return
     os.makedirs(USAGE_DIR, mode=0o700, exist_ok=True)
-    subprocess.run([f'{CLAUDE_USAGE}/claude-usage.sh', '--write', f'{USAGE_DIR}/claude.json'], capture_output=True, timeout=150)
+    _claude_usage()
     if _cu().in_quiet():      # the quiet hours began while reading: no probe, and leave the count of failures alone
         return
     fails = 0 if not cur()[0] else int((rjson(fails_path) or {}).get('fails') or 0) + 1
     _wjson(fails_path, {'fails': fails, 'at': int(time.time())})
     if fails >= 2:
-        subprocess.run([f'{CLAUDE_USAGE}/claude-usage.sh', '--model', m, '--write', f'{USAGE_DIR}/claude.json'], capture_output=True, timeout=150)
+        _claude_usage('--model', m)
+
+
+def _model_lists():
+    """The public edition has neither the hourly checks (checks.py) nor the daily catalogue timer, so the lists the model matrix needs are kept
+    up to date here. Calls no model. The catalogue is fetched again only if a person fetched it once. A failure never changes the quota reading."""
+    try:
+        _orchestration('model_roster').tick(refresh=False)
+        if not os.environ.get('AVALON_NO_MODEL_FETCH'):      # set by `avalon setup`, which asks models.dev itself, after it said so
+            _orchestration('model_catalogue').keep_fresh()
+    except Exception as e:
+        print(f'list of models not updated: {type(e).__name__}: {e}', file=sys.stderr)
 
 
 def cmd_who(a):
@@ -422,15 +495,13 @@ def cmd_who(a):
         w = who(a.refresh, due=True)
     else:
         w = who(a.refresh)
-    try:
-        os.makedirs(STATE, mode=0o700, exist_ok=True)
-        _wjson(f'{STATE}/roster.json', w)
-    except OSError:
-        pass
+    w = save_roster(w)
     try:
         _estimate().ingest(w)          # add every reading to quota-history.jsonl (the same reading only once)
     except Exception:
         pass
+    if due and paths.EDITION == 'public':
+        _model_lists()
     if a.json:
         return print(json.dumps(w, ensure_ascii=False, indent=1))
     tx = who_text()
@@ -492,18 +563,23 @@ def wt_new_code():
     return 'wt-' + secrets.token_hex(4)
 
 
-def wt_create(d, code, die=sys.exit):
+def wt_from(branch):
+    """What a work copy starts from and is compared with: --branch (a local one, or a full refs/... name), else whatever is checked out."""
+    return 'HEAD' if not branch else branch if branch.startswith('refs/') else f'refs/heads/{branch}'
+
+
+def wt_create(d, code, die=sys.exit, branch=None):
     """Create the branch and the work copy under a code that was made, and locked, before. Calls die() on failure."""
     os.makedirs(WT_BASE, mode=0o700, exist_ok=True)
     path = wt_path(code)
-    r = git(d, 'worktree', 'add', '-b', f'avalon/{code}', path, 'HEAD')
+    r = git(d, 'worktree', 'add', '-b', f'avalon/{code}', path, wt_from(branch))
     if r.returncode != 0:
         die(f'建立 worktree 失敗:{(r.stderr or r.stdout).strip()}')
     os.chmod(path, 0o700)
     return code, path
 
 
-def wt_attach(d, code, die):
+def wt_attach(d, code, die, branch=None, card=None):
     """Take over the work copy of an earlier job (--use-worktree). The branch must still exist; if the folder is gone, attach it again with git
     worktree add (without -b); uncommitted changes are committed first. Returns (code, path); calls die() on any failure."""
     br = f'avalon/{code}'
@@ -528,12 +604,13 @@ def wt_attach(d, code, die):
     st = git(path, 'status', '--porcelain')
     if st.returncode != 0:
         die(f'讀不到 {path} 的狀態:{st.stderr.strip()}')
-    if st.stdout.strip():
-        git(path, 'add', '-A')
-        r = git(path, '-c', 'user.name=avalon', '-c', 'user.email=avalon@localhost', 'commit', '-m', f'avalon/{code}: 前一手留下的未提交改動(接手前代為提交)')
+    if st.stdout.strip() and (ra := wt_stage(path)):
+        note = f'avalon/{code}: 前一手留下的未提交改動(接手前代為提交)'
+        r = ra if ra.returncode != 0 else git(path, '-c', 'user.name=avalon', '-c', 'user.email=avalon@localhost', 'commit', '-F', '-',
+                                              input=wt_commit_message(d, code, path, 'the previous agent', card=card) if card else note)
         if r.returncode != 0:
             die(f'代為提交前一手的改動失敗:{(r.stderr or r.stdout).strip()}')
-    note = wt_slot_sync(d, path, code)
+    note = wt_slot_sync(d, path, code, branch)
     note and print(f'接手 {code}:{note}', file=sys.stderr)
     return code, path
 
@@ -544,7 +621,7 @@ INNER_LOOP = 'orchestration/test_loops.py'   # with this file too, the builder r
 SLOT_FILES = ('tests/run.sh', 'orchestration/test_select.py', 'orchestration/test_loops.py', 'orchestration/wt_git.py')
 
 
-def wt_slot_sync(d, path, code):
+def wt_slot_sync(d, path, code, branch=None):
     """An older branch may lack the test slot or the inner loop and would run the whole suite. If main has them, merge main into it first.
     On a conflict, undo that and bring in only SLOT_FILES, unless the branch has changed them. Returns a note, or None if nothing was done."""
     def hooked(p):
@@ -555,7 +632,7 @@ def wt_slot_sync(d, path, code):
             return False
     if hooked(path) or not hooked(d):
         return None
-    head = git(d, 'rev-parse', 'HEAD').stdout.strip()
+    head = git(d, 'rev-parse', wt_from(branch)).stdout.strip()
     ident = ('-c', 'user.name=avalon', '-c', 'user.email=avalon@localhost')
     if git(path, *ident, 'merge', '--no-edit', '-m', f'avalon/{code}: sync main (shared test slot) before rebuild', head).returncode == 0:
         return '分支較舊、沒有測試槽:已把 main 合進來'
@@ -677,30 +754,97 @@ def _commit_subject(numstat, status=''):
     return line if len(line) <= 72 else head[:72 - len(tail) - 3].rstrip(', ') + '...' + tail
 
 
-def wt_commit_message(d, code, path, agent, draft=True):
+def backlog_card(card):
+    """The Backlog card with this id (--request), or None."""
+    try:
+        tasks = (rjson(_orchestration('nightly').BACKLOG) or {}).get('tasks') or [] if card else []
+        return next((t for t in tasks if isinstance(t, dict) and t.get('id') == card), None)
+    except Exception:
+        return None
+
+
+def card_title(card):
+    """(card id, its title as a commit line or None) of a Backlog card; None when there is no such card."""
+    t = backlog_card(card)
+    return (card, activity.commit_title(t.get('title'))) if t else None
+
+
+def wt_commit_message(d, code, path, agent, draft=True, card=None):
     """Message for a commit made on behalf of the agent. The subject comes from the diff by rule (free, no model); "avalon/wt-…: uncommitted
-    changes by <agent>" goes into the body. Without numstat or changes, the message is only that line."""
+    changes by <agent>" goes into the body. Without numstat or changes, the message is only that line.
+    card = card_title(): the card's title is the subject (the rule above when it does not pass); its id and the changed files are in the body."""
     base = f'avalon/{code}: uncommitted changes by {agent}'
-    if not draft:
+    if not draft and not card:
         return base
     try:
         r = git(path, 'diff', '--cached', '--numstat')
         line = _commit_subject(r.stdout, git(path, 'diff', '--cached', '--name-status').stdout) if r.returncode == 0 else None
     except Exception:
         line = None
-    return f'{line}\n\n{base}' if line else base
+    if not (line and card):
+        return f'{line}\n\n{base}' if line else base
+    named = git(path, '-c', 'core.quotepath=off', 'diff', '--cached', '--numstat', errors='replace')      # names as they are, not "\346\270..."
+    rows = [ln.split('\t', 2) for ln in named.stdout.split('\n') if ln.count('\t') == 2]
+    return '\n'.join([card[1] or line, '', f'Card {card[0]}, built by {agent} (avalon/{code}).', 'Changed files:',
+                      *(f'- {f} (+{a} -{b})' for a, b, f in rows)])
+
+
+def wt_merge_message(br, card=None):
+    """Message of the merge commit. The branch name (avalon/wt-<code>) always stays in it: the merge is found by that later."""
+    named = f"Merge branch '{br}'"
+    if not card:
+        return named
+    head = f'Merge {card[0]}'
+    title = activity.commit_title(card[1], max(20, 72 - len(head) - 2)) if card[1] else None
+    return f'{head}: {title}\n\n{named}' if title else f'{head}\n\n{named}'
+
+
+def wt_card(d, target):
+    """Id of the card that the commits of this branch name (wt_commit_message), for a merge without --request: by the site or by hand."""
+    r = git(d, 'log', '-1', '-E', '--grep=^Card [^ ]+, built by ', '--format=%B', f'HEAD..{target}')
+    m = re.search(r'^Card (\S+), built by ', r.stdout, re.M) if r.returncode == 0 else None
+    return m.group(1) if m else None
+
+
+def agent_files(files):
+    """Those of the files (paths from the top of a work copy) that are agent settings: the top name is in _agent_files of providers.json, in any
+    letter case, because some disks open .Claude when asked for .claude. steps/review.py (settings_blocked) compares in the same way."""
+    names = {n.casefold() for n in rjson(f'{HERE}/providers.json')['_agent_files']}
+    return [f for f in files if f.split('/')[0].casefold() in names]
+
+
+WT_LEFTOVERS_OK = []        # --allowed-leftover of this job
+NOT_LEFTOVERS = test_sandbox.but_leftovers()
+
+
+def wt_stage(path):
+    """git add -A for a commit on behalf of the agent, without new files that only a tool left behind (test_sandbox.LEFTOVERS): they stay in the
+    work copy, untracked. Files that git tracks are staged whatever their name. Returns git's result, or None when nothing is staged."""
+    r = git(path, 'add', '-u')
+    if r.returncode == 0:
+        r = git(path, 'add', '-A', '--', *NOT_LEFTOVERS)
+    if r.returncode == 0 and WT_LEFTOVERS_OK:       # listed first: git add refuses a path without a file, and one that the project ignores
+        new = git(path, 'ls-files', '-o', '--exclude-standard', '-z', '--', *WT_LEFTOVERS_OK, text=False)
+        if new.returncode == 0 and new.stdout:
+            r = git(path, '--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul', text=False, input=new.stdout)
+            r.stdout, r.stderr = os.fsdecode(r.stdout), os.fsdecode(r.stderr)
+    return None if r.returncode == 0 and git(path, 'diff', '--cached', '--quiet').returncode == 0 else r
 
 
 def agent_files_off_branch(path, changed=True):
-    """Agent settings files (_agent_files in providers.json) at the top of the work copy that are in no commit, ignored ones too; not *.lock.
-    changed=False lists only untracked files, not changed ones. git not readable: None."""
-    names, found = rjson(f'{HERE}/providers.json')['_agent_files'], set()
-    for args in [('ls-files', '-o', '-z')] + ([('diff', '--name-only', '-z', 'HEAD')] if changed else []):
-        r = git(path, *args, '--', *names, text=False)
+    """Agent settings files at the top of the work copy that are in no commit, ignored ones too; not *.lock.
+    changed=False lists only untracked files, not changed ones. The work copy or git not readable: None."""
+    try:
+        there = agent_files(os.listdir(path))
+    except OSError:
+        return None
+    found, asks = set(), [('ls-files', '-o', '-z', '--', *(f':(top,literal){n}' for n in there or ['.claude']))]      # without a name git lists all
+    for args in asks + ([('diff', '--name-only', '--no-renames', '-z', 'HEAD')] if changed else []):
+        r = git(path, *args, text=False)
         if r.returncode != 0:
             return None
         found |= {os.fsdecode(f) for f in r.stdout.split(b'\0') if f}
-    return sorted(f for f in found if not f.endswith('.lock'))
+    return sorted(f for f in agent_files(found) if not f.endswith('.lock'))
 
 
 def names_text(files):
@@ -724,11 +868,11 @@ def agent_files_on_branch(root, main):
     head = git(main, 'rev-parse', 'HEAD') if main else None
     if head is None or head.returncode != 0:
         return None
-    r = git(root, 'diff', '--name-only', '--no-renames', '-z', f'{head.stdout.strip()}...HEAD', '--', *rjson(f'{HERE}/providers.json')['_agent_files'])
-    return [f for f in r.stdout.split('\0') if f] if r.returncode == 0 else None
+    r = git(root, 'diff', '--name-only', '--no-renames', '-z', f'{head.stdout.strip()}...HEAD', text=False)
+    return agent_files([os.fsdecode(f) for f in r.stdout.split(b'\0') if f]) if r.returncode == 0 else None
 
 
-def wt_finalize(d, code, path, agent, draft=True):
+def wt_finalize(d, code, path, agent, draft=True, branch=None, card=None):
     """Commit for an agent that changed files but did not. Returns (diffstat, ok); if it fails: ok=False, a note first, the work copy stays."""
     warn, WT_PROJECT[path] = '', d
     # Agent settings can carry hooks or orders, and the reviewer starts here outside a sandbox: commit hidden ones too, so the scope check sees them
@@ -740,18 +884,19 @@ def wt_finalize(d, code, path, agent, draft=True):
     st = git(path, 'status', '--porcelain')
     if st.returncode != 0:
         warn = f'(讀不到工作副本 {path},沒有代為提交:{st.stderr.strip()[:300]})\n'
-    if st.returncode == 0 and st.stdout.strip():
-        ra = git(path, 'add', '-A')
-        rc = ra if ra.returncode != 0 else git(path, '-c', 'user.name=avalon', '-c', 'user.email=avalon@localhost', 'commit', '-m', wt_commit_message(d, code, path, agent, draft))
+    if st.returncode == 0 and st.stdout.strip() and (ra := wt_stage(path)):
+        # the message goes in by stdin, not -m: a long list of files does not fit in one argument
+        rc = ra if ra.returncode != 0 else git(path, '-c', 'user.name=avalon', '-c', 'user.email=avalon@localhost', 'commit', '-F', '-',
+                                               input=wt_commit_message(d, code, path, agent, draft, card))
         if rc.returncode != 0:
             warn = f'(代為提交失敗,改動還留在工作副本 {path} 裡沒進分支:{(rc.stderr or rc.stdout).strip()[:300]})\n'
-    st = git(path, 'status', '--porcelain')
+    st = git(path, 'status', '--porcelain', '--', *NOT_LEFTOVERS)
     if not warn and st.returncode == 0 and not st.stdout.strip():
-        n = git(d, 'rev-list', '--count', f'HEAD..avalon/{code}')
+        n = git(d, 'rev-list', '--count', f'{wt_from(branch)}..avalon/{code}')
         if n.returncode == 0 and n.stdout.strip() == '0':
             wt_remove(d, code)      # nothing changed: remove the empty branch and the work copy
             return '', True
-    return warn + git(d, 'diff', '--stat', f'HEAD...avalon/{code}').stdout.strip(), not warn
+    return warn + git(d, 'diff', '--stat', f'{wt_from(branch)}...avalon/{code}').stdout.strip(), not warn
 
 
 def wt_remove(d, code):
@@ -797,7 +942,11 @@ def cmd_wt(a):
             if cur != a.head:
                 sys.exit(f'{br} 已經不是你看過的那一版({a.head[:10]} → {cur[:10] or "不存在"}),沒有合併。請重新檢視。')
             target = a.head
-        r = git(d, 'merge', '--no-ff', '--no-edit', '-m', f"Merge branch '{br}'", target)
+        if want := getattr(a, 'branch', None):
+            on = git(d, 'symbolic-ref', '-q', 'HEAD').stdout.strip().removeprefix('refs/heads/')
+            if on != want:
+                sys.exit(f'{d} is on {on or "no branch"}, not on {want}: nothing was merged or changed.')
+        r = git(d, 'merge', '--no-ff', '--no-edit', '-m', wt_merge_message(br, card_title(getattr(a, 'request', None) or wt_card(d, target))), target)
         if r.returncode != 0:
             print((r.stdout + r.stderr).strip())
             ab = git(d, 'merge', '--abort')     # leave the main folder clean (this fails, harmlessly, if no merge is in progress)
@@ -1159,9 +1308,31 @@ def write_guard(g):
         pass
 
 
+def change_guard(change):
+    """The only way to change the pauses: read, change(guard) → new guard, write, all under one lock, so parallel jobs keep each other's entry."""
+    try:
+        Path(READ_GUARD).parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with open(f'{READ_GUARD}.lock', 'w') as lock:       # its own file: the guard itself is replaced on every write
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            write_guard(change(read_guard()))
+    except OSError:
+        pass
+
+
+def guard_recheck(agent, kind):
+    """Paused: if the sandbox opens now (bwrap was just installed), end the pause and return True. Only for bwrap that did not open before a job
+    (before_job): it can be tried without quota. When this check passed and the job itself then failed, it proves nothing: the 24 hours stay."""
+    started = time.time()
+    if kind != 'bwrap' or not (read_guard().get(agent) or {}).get('before_job') or not claude_sandbox.works(agent, providers()[agent].get('bin')):
+        return False
+    change_guard(lambda g: sandboxes.guard_lift(g, agent, started))
+    return not sandboxes.guard_blocked(read_guard(), agent)      # another job may have noted a new failure in the meantime
+
+
 def sandbox_kind_for(p, mode):
-    """Sandbox kind from providers.json. With the file claude-sandbox.off the bwrap of Claude counts as none (off, not failed); others keep it."""
-    kind = vendors.sandbox_kinds(p).get(mode, 'none')
+    """Sandbox kind from providers.json, for this system (os_kind). With the file claude-sandbox.off Claude's bwrap counts as none (off, not failed); others keep it.
+    On macOS the file does nothing: no job of Claude starts there outside the sandbox."""
+    kind = sandboxes.os_kind(vendors.sandbox_kinds(p).get(mode, 'none'), p.get('bin') == 'claude')
     return 'none' if kind == 'bwrap' and p.get('bin') == 'claude' and os.path.exists(f'{STATE}/claude-sandbox.off') else kind
 
 
@@ -1192,10 +1363,11 @@ def resolve_work_model(a):
             m = _orchestration('decide').matrix_model(a.to, grade)
         except Exception:
             m = None
-        if isinstance(m, tuple) and not (m[2] == 'matrix:shipped' and agent == a.to and model):
+        keep = agent == a.to and model and not model_gone(a.to, model)
+        if isinstance(m, tuple) and not (m[2] == 'matrix:shipped' and keep):
             a.effort = getattr(a, 'effort', None) or m[1]
             return m[0], f'resolved:{m[2]}[{grade}] ({basis})'
-        if agent == a.to and model:
+        if keep:
             return model, f'resolved:crew_default[{grade}] ({basis})'
         dec = _orchestration('decide')
         model = dec.choose_model(_policy(), a.to, a.kind)[0]
@@ -1248,7 +1420,8 @@ def cmd_ask(a):
         if modes == ['read']:
             die(f'{a.to} 只開唯讀(read);要改檔的工作請交給別家。')
         die(f'{a.to} 不支援 {a.mode} 模式。')
-    rd = os.path.realpath(os.path.expanduser(a.dir))      # folders below HOME (a test's temporary HOME) are not the live folder
+    a.dir = os.path.expanduser(a.dir)      # the shell does not expand --dir=~/x
+    rd = os.path.realpath(a.dir)           # folders below HOME (a test's temporary HOME) are not the live folder
     if a.mode == 'work' and not (a.worktree or a.use_worktree or getattr(a, 'conductor', False)) and not rd.startswith(os.path.expanduser('~') + '/') and (rd == paths.CORE or rd.startswith(paths.CORE + '/')):
         msg = f'--mode work 改線上的 {paths.CORE} 必須加 --worktree(在獨立副本做,不直接動 main);見 orchestration/CONDUCTOR.md。'
         wt_lock_release()
@@ -1267,10 +1440,12 @@ def cmd_ask(a):
                     die(f'{a.to} 的沙盒允許寫入 {unsafe}，不能以 {directory} 為工作目錄。')
     if a.mode == 'work' and vendors.sandbox_kinds(p)['work'] == 'none':
         die(f'{a.to} 不能做 work:providers.json 沒有給它沙盒,改檔的工作不會在沒有隔離的情況下執行。')
+    if a.mode == 'work' and sandboxes.os_kind(vendors.sandbox_kinds(p)['work'], p.get('bin') == 'claude') == 'none':
+        die(language.words(MAC_TEXT)['no_box'].format(to=a.to))
     sandbox_kind = sandbox_kind_for(p, a.mode)      # the `sandbox` field of providers.json decides how to wrap it (sandboxes.py)
-    if sandbox_kind != 'none':
+    if sandbox_kind not in ('none', 'seatbelt'):      # seatbelt is tried before every job instead
         paused = [a.to] + ([sandboxes.work_key(a.to)] if a.mode == 'work' and not getattr(a, 'conductor', False) else [])
-        if any(sandboxes.guard_blocked(read_guard(), k, verifying=a.verifying) for k in paused):      # the verification must be able to retry
+        if any(sandboxes.guard_blocked(read_guard(), k, verifying=a.verifying) and not (k == a.to and guard_recheck(k, sandbox_kind)) for k in paused):      # the verification must be able to retry
             die(f'{a.to} 的派工暫停中:上次它的沙盒沒有套上(24 小時後或沙盒檢查通過後恢復)。')
     if getattr(a, 'title_stdin', False) and a.task != '-':
         die('--title-stdin 必須搭配 -- -。')
@@ -1317,6 +1492,8 @@ def cmd_ask(a):
         die(f'{a.to} 現在不可調度:{w["why_not"]}。')
     if why := model_blocked(a.to, w, a.model, time.time(), _policy()):
         die(why)
+    if p.get('bin') and not getattr(a, 'conductor', False) and not os.path.isdir(a.dir):     # a mistake in this job, not a broken sandbox: no pause
+        die(language.words({'en': f'--dir {a.dir} is not a folder; nothing was sent.', 'zh-TW': f'--dir {a.dir} 不是資料夾,沒有派出。'}))
     flow = activity.metadata(a, frm, pwd.getpwuid(os.getuid()).pw_name)
     if depth == 0 and frm in activity.CONDUCTOR_SOURCES and round_parent():
         flow['role'] = 'conductor'
@@ -1334,7 +1511,7 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
     tokens = usage = None
     sandbox_kind = sandbox_kind_for(p, a.mode)
 
-    a.effort = getattr(a, 'effort', None)
+    a.effort, a.branch = getattr(a, 'effort', None), getattr(a, 'branch', None)
     eff_args, eff = effort_args(p, a.effort)
 
     def log_job(row):
@@ -1404,11 +1581,15 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
         eff_args, eff = effort_args(p, a.effort)     # effort of the matrix cell (resolve_work_model may have set it)
         if resolved_src is None:
             model = p.get('default_model')
+            if model_gone(a.to, own_default(p)):
+                model = _orchestration('model_matrix').usable(a.to, own_default(p))[1]
             if a.mode == 'work':
                 resolved_src = 'fallback-default'
+    WT_LEFTOVERS_OK[:] = getattr(a, 'allowed_leftover', None) or []
     reported_model = None
     wt, workdir, task_text = None, a.dir, a.task
-    says = language.prompts(work)
+    card = backlog_card(getattr(a, 'request', None)) or {}
+    says, tests_note = language.prompts(work), language.tests_note(work, a.dir, card.get('project'))
     five_h = 0
     for qw in ((w.get('quota') or {}).get('windows') or []):
         if str(qw.get('name', '')).startswith('5h') and qw.get('group', 'gemini') != 'other':
@@ -1421,20 +1602,20 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
         new_code = wt_new_code()          # take the lock first, then create the branch and the work copy
         if wt_lock_acquire(new_code) is None:
             die('這個工作副本正被另一個工作使用中')
-        wt, workdir = wt_create(a.dir, new_code, die)
-        task_text = says['worktree'] + task_text
+        wt, workdir = wt_create(a.dir, new_code, die, a.branch)
+        task_text = says['worktree'] + tests_note + task_text
     elif a.use_worktree:
         if wt_lock_acquire(a.use_worktree) is None:     # take the lock first; touch git only with it
             die('這個工作副本正被另一個工作使用中')
-        wt, workdir = wt_attach(a.dir, a.use_worktree, die)
-        task_text = says['worktree'] + task_text
+        wt, workdir = wt_attach(a.dir, a.use_worktree, die, a.branch, card_title(getattr(a, 'request', None)))
+        task_text = says['worktree'] + tests_note + task_text
     # work mode runs in an OS sandbox for every vendor, also without a work copy (the working folder is writable). codex / grok have their own inside
-    # it. Conductors and the fake CLIs of the tests stay outside. To switch it off (Claude only): touch claude-sandbox.off in the state folder
+    # it. Conductors and the fake CLIs of the tests stay outside. To switch it off (Claude on Linux only): touch claude-sandbox.off in the state folder
     # (STATE). Without bwrap the job is not run bare: sandboxes.wrap below returns applied=False, so it fails and the vendor is paused
-    in_box = bool((sandbox_kind == 'bwrap' or (a.mode == 'work' and sandbox_kind != 'none')) and not getattr(a, 'conductor', False)
+    in_box = bool((sandbox_kind in sandboxes.OS_BOXES or (a.mode == 'work' and sandbox_kind != 'none')) and not getattr(a, 'conductor', False)
                   and (not os.environ.get('AVALON_TESTS_RUNNING') or os.environ.get('AVALON_CLAUDE_SANDBOX_TEST')))
     if in_box:
-        task_text = says['sandbox'] + task_text
+        task_text = (says['sandbox'] if a.mode == 'work' else '') + (sandboxes.mac_sandbox.NOTE if sandbox_kind == 'seatbelt' else '') + task_text
     if getattr(a, 'conductor', False):
         task_text = says['conductor'] + task_text
     base_rules = os.path.join(paths.CORE, 'AGENTS-BASE.md')
@@ -1496,25 +1677,30 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
                     pass
         except OSError:
             die('無法準備輪次與派工狀態，指揮者未啟動。')
-    if sandbox_kind != 'none' and (in_box or sandbox_kind != 'bwrap'):      # bwrap is used only under the in_box condition above
-        rules, guard_key = {'vendor': a.to, 'mode': a.mode, 'conductor': conductor, 'state': STATE, 'codex_home': os.environ.get('CODEX_HOME')}, a.to
+    guard_key, box_t0 = a.to, time.time()
+    if sandbox_kind != 'none' and (in_box or sandbox_kind not in sandboxes.OS_BOXES):      # these are used only under the in_box condition above
+        rules = {'vendor': a.to, 'mode': a.mode, 'conductor': conductor, 'state': STATE, 'codex_home': os.environ.get('CODEX_HOME'),
+                 'files': [f for f in rule_files if os.path.isabs(f)]}
         try:
             boxed = sandboxes.wrap(sandbox_kind, cmd, workdir, rules)
-            if in_box and sandbox_kind != 'bwrap' and boxed.applied is True:      # its own sandbox is on: wrap one more around it
+            if in_box and sandbox_kind not in sandboxes.OS_BOXES and boxed.applied is True:      # its own sandbox is on: wrap one more around it
                 boxed, guard_key = sandboxes.wrap('bwrap', boxed.cmd, workdir, rules), sandboxes.work_key(a.to)
         except claude_sandbox.SandboxError as e:     # only this folder cannot be wrapped: refuse this job, do not pause the vendor
             if wt and a.worktree:
                 wt_remove(a.dir, wt)
             die(f'{a.to} 的沙盒不能用在這個工作資料夾({e}),沒有派出。')
-        if boxed.applied is True and in_box and (why := claude_sandbox.preflight(boxed.cmd, claude_sandbox.PROFILES.get(a.to, {}).get('probe'))):
+        if boxed.applied is True and in_box and sandbox_kind != 'seatbelt' and (why := claude_sandbox.preflight(boxed.cmd, claude_sandbox.PROFILES.get(a.to, {}).get('probe'))):
             boxed = boxed._replace(applied=False, detail=why)
         if boxed.applied is not True:   # sandbox not applied, whatever kind: do not start the job, and pause the vendor for 24 hours (fail closed)
             if wt and a.worktree:       # remove only a work copy we just made
                 wt_remove(a.dir, wt)
-            write_guard(sandboxes.guard_fail(read_guard(), guard_key))
+            if sandbox_kind == 'seatbelt':
+                die(language.words(MAC_TEXT)['not_applied'].format(to=a.to, why=boxed.detail))
+            mark = {'before_job': True} if guard_key == a.to and sandbox_kind == 'bwrap' else {}      # guard_recheck may end this one early
+            change_guard(lambda g: {**g, guard_key: {**sandboxes.guard_fail({}, guard_key)[guard_key], **mark}})
             die(f'{a.to} 的沙盒沒有套上({boxed.detail}),沒有派出;{a.to} 的{"改檔工作" if guard_key != a.to else "派工"}暫停 24 小時。')
-        if guard_key != a.to and guard_key in (g := read_guard()):      # it opens this time: lift the earlier pause
-            write_guard({k: v for k, v in g.items() if k != guard_key})
+        if guard_key != a.to and guard_key in read_guard():      # it opens this time: lift the earlier pause
+            change_guard(lambda g: sandboxes.guard_lift(g, guard_key, box_t0))
         cmd = boxed.cmd
     if setpriv:      # the kernel keeps the agent from gaining rights: sudo / setuid do nothing, so we do not rely on the prompt alone
         cmd = [setpriv, '--no-new-privs', '--'] + cmd
@@ -1567,11 +1753,11 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
         code, reply, conv = r.returncode, (r.stdout.strip() or r.stderr.strip()[-2000:]), None
         if claude_stream:
             try:
-                _cu().record_stream(r.stdout.splitlines(), f'{USAGE_DIR}/claude.json', model)    # an old reading never replaces a newer one
+                _cu().record_stream(r.stdout.split('\n'), f'{USAGE_DIR}/claude.json', model)    # an old reading never replaces a newer one
             except Exception:
                 pass
             res = None
-            for line in r.stdout.splitlines():
+            for line in r.stdout.split('\n'):      # not splitlines: that also cuts at U+2028 / U+0085, which a JSON string may contain
                 try:
                     ev = json.loads(line)
                 except ValueError:
@@ -1590,7 +1776,7 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
                 code = code or 1
         elif stream:
             res = None
-            for line in r.stdout.splitlines():
+            for line in r.stdout.split('\n'):      # not splitlines, as above
                 try:
                     ev = json.loads(line)
                     if ev.get('event') == 'result':
@@ -1617,15 +1803,14 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
                 if res['reply'] and res.get('error'):
                     reply = f'{res["reply"]}\n\n(沒有正常結束:{res["error"]})'
             if sandbox_kind == 'landlock_verified':
-                g, ok = sandboxes.guard_update(read_guard(), a.to, r.stderr)
-                sandbox_failed = not ok
+                sandbox_failed = not sandboxes.post_check(r.stderr)[0]
+                change_guard(lambda g: sandboxes.guard_update(g, a.to, r.stderr, started=t0)[0])
                 if sandbox_failed:
                     code = code or 1
                     reply = f'(沙盒沒有套上,這次結果不採用;{a.to} 的 read / work 工作暫停 24 小時)\n\n' + reply
-                write_guard(g)
         elif use_json and r.stdout.strip():
             try:
-                j = json.loads(r.stdout.strip().splitlines()[-1] if not r.stdout.strip().startswith('{') else r.stdout)
+                j = json.loads(r.stdout.strip().split('\n')[-1] if not r.stdout.strip().startswith('{') else r.stdout)
                 conv = j.get(p['conv_key'])
                 reported_model = vendors.claude_reported_model(j)
                 tokens, usage = usage_tokens(j.get('usage')), usage_kinds(j.get('usage'))
@@ -1645,14 +1830,19 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
                 os.unlink(prompt_path)
             except OSError:
                 pass
+    # The sandbox opened in the preflight but not for the job itself: the model never ran, so pause as above (finalize drops the unchanged copy)
+    box_error = sandboxes.bwrap_start_error(r.returncode, r.stdout, r.stderr) if in_box and r is not None else None
+    if box_error:
+        change_guard(lambda g: sandboxes.guard_fail(g, guard_key))
+        code, reply = 1, f'{a.to} 的沙盒沒有套上({box_error}),工作沒有執行;{a.to} 的{"改檔工作" if guard_key != a.to else "派工"}暫停 24 小時。'
     try:
-        diffstat, fin_ok = wt_finalize(a.dir, wt, workdir, a.to, draft=not a.verifying) if wt and not sandbox_failed else (None, True)
+        diffstat, fin_ok = wt_finalize(a.dir, wt, workdir, a.to, draft=not a.verifying, branch=a.branch, card=card_title(getattr(a, 'request', None))) if wt and not sandbox_failed else (None, True)
     finally:
         wt_lock_release()       # in every case only after finalize (or when it fails): release the lock and delete the marker
     if not fin_ok:
         code = code or 1        # the commit on behalf of the agent failed: the job counts as failed and the work copy stays
     err_class = None
-    if code not in (0, 124) and p.get('errors'):
+    if code not in (0, 124) and p.get('errors') and not box_error:      # a sandbox that did not start is no fault of the vendor
         err_text = f'{agy_err}\n{(getattr(r, "stderr", "") or "")[-4000:]}' if stream else f'{reply}\n{(getattr(r, "stderr", "") or "")[-4000:]}'
         err_class = vendors.classify(err_text, p['errors'])
         if err_class == 'quota_exhausted':      # pause until the reset ("Resets in", else the reading, else next midnight UTC+8)
@@ -1660,8 +1850,11 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
             if not until:
                 q_now = QUOTA[p['quota']](True) if p.get('quota') in QUOTA else None
                 until = vendors.reset_after_exhausted(q_now)
-            vendors.mark_exhausted(a.to, until)
-            reply = f'{reply}\n\n(quota exhausted: {a.to} is paused until {taipei(vendors.exhausted_until(a.to) or time.time())} Taipei)'
+            held = vendors.mark_exhausted(a.to, until)
+            state = f'{a.to} is paused until {taipei(held)} Taipei' if held else f'a newer reading already shows room, so {a.to} is not paused'
+            reply = f'{reply}\n\n(quota exhausted: {state})'
+    if code not in (0, 124) and not tokens and not box_error:      # a call that used tokens had a model
+        note_model_gone(a.to, p, model or own_default(p), f'{agy_err}\n{reply[-1000:]}\n{(getattr(r, "stderr", "") or "")[-2000:]}', err_class)
     wt_head = None
     if wt:
         hr = git(a.dir, 'rev-parse', '--verify', '--quiet', f'refs/heads/avalon/{wt}')
@@ -1677,7 +1870,7 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
     if route_note:
         reply = f'({route_note})\n\n{reply}'
     logged_model, model_source = vendors.resolve_model(
-        reported_model, a.model or (model if resolved_src != 'fallback-default' else None), p.get('default_model') or (vendors.codex_config_model() if p.get('output') == 'codex_jsonl' else None))
+        reported_model, a.model or (model if resolved_src != 'fallback-default' else None), own_default(p))
     if resolved_src:                  # record how the model was chosen (which one ran is still what the CLI reports)
         model_source = resolved_src
         if resolved_src == 'fallback-default':
@@ -1705,7 +1898,7 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
         if wt:
             D = os.path.abspath(__file__)
             print(f'\nworktree:{wt}(路徑 {workdir},分支 avalon/{wt})\n'
-                  f'diffstat(git diff --stat HEAD...avalon/{wt}):\n{quote_wt(diffstat) or "(沒有差異)"}\n'
+                  f'diffstat(git diff --stat {a.branch or "HEAD"}...avalon/{wt}):\n{quote_wt(diffstat) or "(沒有差異)"}\n'
                   f'合併:{D} wt merge {wt} --dir {a.dir}\n丟棄:{D} wt discard {wt} --dir {a.dir}\n看完整 diff:{D} wt diff {wt} --dir {a.dir}')
         if a.mode == 'work':          # always the last line, printed on failure too: whatever the model wrote before it does not count
             print('\n' + RESULT_LINE + json.dumps({'worktree': wt, 'path': workdir if wt else None}, ensure_ascii=False))
@@ -1715,9 +1908,15 @@ def run_ask(a, p, frm, depth, w, unsafe_dirs, flow, die):
 def cmd_log(a):
     try:
         with conductor_ledgers.read(f'{STATE}/{conductor_ledgers.DISPATCH_LOG}') as f:
-            rows = [json.loads(l) for l in f.read().splitlines()[-a.n:]]
+            lines = f.read().rstrip('\n').split('\n')[-a.n:]
     except OSError:
-        rows = []
+        lines = []
+    rows = []
+    for l in lines:
+        try:
+            rows.append(json.loads(l))
+        except ValueError:            # a row that was cut off (disk full, killed): skip it, print the rest
+            pass
     if a.json:
         return print(json.dumps(rows, ensure_ascii=False, indent=1))
     for r in rows:
@@ -1793,7 +1992,9 @@ def main():
     s.add_argument('--effort', type=_effort_arg, help='思考強度;各家怎麼帶見 providers.json 的 effort(沒有旗標的那家不帶,記 effort_dropped)')
     s.add_argument('--parent', help='關聯的上層派工 ID，例如審查原實作')
     s.add_argument('--verifying', action='store_true', help='只給 readiness.py:登入後的驗證工作(對象登入了但還沒通過驗證時也送)')
-    s.add_argument('--use-worktree', metavar='WT_CODE', help='只配 --mode work,與 --worktree 互斥:接手前一手留下的工作副本(wt-加 8 位十六進位)'); s.set_defaults(fn=cmd_ask)
+    s.add_argument('--use-worktree', metavar='WT_CODE', help='只配 --mode work,與 --worktree 互斥:接手前一手留下的工作副本(wt-加 8 位十六進位)')
+    s.add_argument('--allowed-leftover', action='append', default=[], metavar='PATH', help='commit new files here although a tool leaves such files behind (test_sandbox.LEFTOVERS)')
+    s.add_argument('--branch', help='start the work copy from this branch (or full refs/... name) and compare with it (default: whatever is checked out in --dir)'); s.set_defaults(fn=cmd_ask)
     s = sub.add_parser('wt', help='管理 --worktree 產生的工作副本'); wsub = s.add_subparsers(dest='wtcmd', required=True)
     for name in ('list', 'diff', 'merge', 'discard', 'active'):
         w = wsub.add_parser(name)
@@ -1801,6 +2002,8 @@ def main():
             w.add_argument('code', help='wt-加 8 位十六進位')
         if name == 'merge':
             w.add_argument('--head', help='只在分支還是這個 commit 時才合併')
+            w.add_argument('--request', help='Backlog card of this branch: its title and id go into the merge message')
+            w.add_argument('--branch', help='merge only when this branch is checked out in --dir')
         w.add_argument('--dir', default=paths.CORE); w.set_defaults(fn=cmd_wt)
     s = sub.add_parser('log'); s.add_argument('-n', type=int, default=20); s.add_argument('--json', action='store_true'); s.set_defaults(fn=cmd_log)
     a = ap.parse_args()

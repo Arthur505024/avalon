@@ -18,6 +18,53 @@ def _alive(pid):
     return True
 
 
+def start_ticks(pid):
+    """Start time of a process in clock ticks since boot (field 22 of /proc/<pid>/stat); None when it is gone or there is no /proc.
+    The name in that line is cut at 15 bytes, also in the middle of a character: never decode it strictly."""
+    try:
+        with open(f'{PROC}/{pid}/stat', errors='replace') as f:
+            return f.read().rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _lstart(pid):
+    """The same without /proc (macOS): the date ps prints, '' when the process is gone; OSError when ps itself cannot be asked."""
+    try:
+        return subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, timeout=10,
+                              env={'PATH': os.environ.get('PATH', os.defpath), 'LC_ALL': 'C', 'TZ': 'UTC'}).stdout.strip()
+    except subprocess.SubprocessError as e:
+        raise OSError(f'ps failed: {e}') from e
+
+
+def _boot():
+    """Changes with every restart: the boot id and the number space processes live in (WSL and containers restart with the same kernel);
+    without /proc the start of process 1."""
+    if not os.path.isdir(PROC):
+        return _lstart(1)
+    with open(f'{PROC}/sys/kernel/random/boot_id') as f:
+        return f'{f.read().strip()}/{os.readlink(f"{PROC}/self/ns/pid")}'
+
+
+def born(pid):
+    """What tells this process from a later one with the same number: [boot, start], start None when it is gone. None = cannot be read here."""
+    try:
+        return [_boot(), (start_ticks(pid) if os.path.isdir(PROC) else _lstart(pid)) or None]
+    except OSError:
+        return None
+
+
+def run_pid(st):
+    """The process number stored in a run record (pid, pid_born from launch), or None when it no longer stands for that run: another process
+    has the number now, or it is from before a restart. Ask this before trusting or signalling a stored number. A record without
+    pid_born (older) and a host where nothing can be read: the number as it is."""
+    pid, was = (st or {}).get('pid'), (st or {}).get('pid_born')
+    if not (pid and was and was[1] and (now := born(pid))):
+        return pid
+    # gone but the same boot: its number may still name the session of processes it left behind, which _sweep removes
+    return pid if now[0] == was[0] and now[1] in (None, was[1]) else None
+
+
 def _ps():
     """_procs without /proc, with the same fields. The session comes from getsid, because ps on macOS does not print it.
     A failing ps raises OSError: it must not look like "nothing is running"."""
@@ -36,7 +83,7 @@ def _procs():
         yield from _ps()
         return
     for name in os.listdir('/proc'):
-        with contextlib.suppress(OSError, ValueError, IndexError), open(f'/proc/{name}/stat') as f:
+        with contextlib.suppress(OSError, ValueError, IndexError), open(f'/proc/{name}/stat', errors='replace') as f:
             yield int(name), f.read().rsplit(')', 1)[1].split()
 
 

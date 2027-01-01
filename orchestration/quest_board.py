@@ -241,6 +241,10 @@ def _card(task, quest, state, run, needs_owner):
     if step == 'test' and (label := {'ci': 'test · CI', 'local': 'test · local'}.get(run.get('test_runner'))):
         card['reason'] = f'{label} ({run["runner_note"]})' if run.get('runner_note') else label   # note = why not on GitHub (steps/test.py)
         # the step id stays test; the reason of a host timeout replaces this line later
+    if step == 'final' and state in ('running', 'review'):
+        card['reason'] = 'Running the final check'
+    if state == 'running' and (note := __import__('test_sandbox').running_note(run)):      # quest.html finds it at the end of the reason
+        card['reason'] = ' · '.join(x for x in (card.get('reason'), note) if x)
     return card
 
 
@@ -547,7 +551,7 @@ def publish(state_dir, tasks, snap, cfg, actions, queue):
         elif state in ('running', 'review'):
             lane = 'review' if state == 'review' or card['step'] in ('review', 'owner') else (
                 'deploy' if card['step'] in DEPLOY_STEPS else 'running')
-            lanes[lane].append(dict(card, reason='Running the final check') if card['step'] == 'final' else card)
+            lanes[lane].append(card)
         elif state in ('live', 'closed', 'awaiting_confirmation', 'merged'):
             lanes['live'].append(card)
 

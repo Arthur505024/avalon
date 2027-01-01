@@ -101,5 +101,5 @@
 <text x="574" y="558" class="h" text-anchor="start">Your repository</text>
 <text x="574" y="582" class="t" text-anchor="start">A work copy per card, on its own branch</text>
 <text x="574" y="602" class="t" text-anchor="start">Merged into the branch checked out there</text>
-<text x="574" y="630" class="w" text-anchor="start">Your tests run as you, without a sandbox</text>
+<text x="574" y="630" class="w" text-anchor="start">Local tests: sandbox by default (Linux)</text>
 </svg>

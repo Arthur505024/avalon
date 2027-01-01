@@ -9,7 +9,6 @@ import contextlib, datetime, json, os, re, sys, time
 import config_store
 import paths
 import schema_check
-from jsonio import rjson
 
 NAME = 'spend-origins.json'
 LOG = 'spend-origins.jsonl'
@@ -45,6 +44,15 @@ def _log_path():
     return os.path.join(paths.STATE, LOG)
 
 
+def _append(row):
+    """One line into the spend log. If it cannot be written, the call goes on."""
+    try:
+        with open(os.open(_log_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as f:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
 def _pre_gate_install():
     """The dispatch log is older than the gate: this machine used the automations before, so the owner had switched them on."""
     for p in ('conductor-ledgers/dispatch.jsonl', 'dispatch.jsonl'):
@@ -57,11 +65,18 @@ def _pre_gate_install():
 
 
 def settings():
-    try:                        # only read: config_store.path would create ~/.config, and that changes the arguments of the sandbox
-        v = rjson(os.path.join(paths.get('PRIVATE'), 'settings', NAME))
-    except OSError:
-        v = None
-    if v is not None and not schema_check.validate(v, SCHEMA):
+    # only read: config_store.path would create ~/.config, and that changes the arguments of the sandbox
+    f = os.path.join(paths.get('PRIVATE'), 'settings', NAME)
+    v, errs = config_store._load(NAME, f)
+    if not errs and (v is not None or os.path.lexists(f)):
+        errs = schema_check.validate(v, SCHEMA)
+    if errs:        # the owner's file is there but broken: not the same as none. Never write it; paid automations stop
+        problem = f'settings/{NAME} is broken: {schema_check.describe(errs)}'[:300]
+        if schema_check.warn_once(NAME, errs, using='every automation off'):
+            # stderr may be captured and dropped (the quota refresh does that): keep today's warning in the spend log too
+            _append({'ts': int(time.time()), 'warning': problem})
+        return dict(defaults(), problem=problem)
+    if v is not None:
         # Settings from before 'usage' existed: add it, switched off, and keep what the user chose
         configured = {a['id'] for a in v['automations']}
         v['automations'].extend(a for a in defaults()['automations'] if a['id'] == 'usage' and a['id'] not in configured)
@@ -146,6 +161,8 @@ def resolve(frm, to, provider_kind, flow, env, conf, unit=None, now=None):
         rec['why'] = {'kind': 'none'}
         rec.update(valid=False, reason=f'no task, conversation or enabled automation behind caller "{frm}"'
                    + (f' (unit {unit})' if unit else ''))
+    if not rec['valid'] and conf.get('problem'):
+        rec['reason'] = f"{conf['problem']}; {rec['reason']}"
     if rec['valid'] and rec['account']['plan'] == 'personal' and acct.get('person', owner) != rec['who']['person']:
         rec.update(valid=False, team=True, reason=f'for team use see {TEAM_DOC}')
     return rec
@@ -162,10 +179,9 @@ def gate(frm, to, provider_kind, flow, env=None, now=None, *, create_state=False
     try:
         if create_state:        # the command line may create it; dispatch must not before the sandbox is set up
             os.makedirs(paths.STATE, mode=0o700, exist_ok=True)
-        with open(os.open(_log_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + '\n')
     except OSError:
         pass
+    _append(rec)
     return rec['allowed'], ('' if rec['valid'] else f'not sent: {rec["reason"]}')
 
 

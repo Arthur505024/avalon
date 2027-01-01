@@ -43,12 +43,13 @@ def board(parked=False):
             'drain': {'active': False, 'unmerged': 0, 'threshold': 3, 'reason': None}, 'sky': {}}
 
 
-DRIVER = r'''
+DRIVER = L.QUICK + r'''
 const { chromium } = require('playwright');
 const fs = require('fs');
 const [pagePath, protoPath, dataPath] = process.argv.slice(2), DATA = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
 async function open(browser, width) {
   const page = await (await browser.newContext({viewport: {width, height: 900}})).newPage();
+  await page.addInitScript(QUICK);
   const st = {phase: 'a', errors: [], posts: [], answer: {pending: true}, answered: 0};
   page.on('pageerror', e => st.errors.push(e.message));
   await page.route('**/*', route => {
@@ -76,9 +77,11 @@ const face = (page, id) => page.evaluate(id => { const c = document.querySelecto
     seg: seg && getComputedStyle(seg).backgroundColor + ' ' + getComputedStyle(seg).animationName, now: c.querySelectorAll('.pbL .now').length}; }, id);
 (async () => {
   const out = {}, browser = await chromium.launch();
-  for (const w of [1280, 390]) { const p = await open(browser, w); await p.page.goto('http://quest.test/proto'); await p.page.waitForSelector('#tele b');
+  const strips = Promise.all([1280, 390].map(async w => { const has = fs.existsSync(protoPath), p = has && await open(browser, w);
+    if (has) { await p.page.goto('http://quest.test/proto'); await p.page.waitForSelector('#tele b'); }      // the public copy has no prototype
     const q = await open(browser, w); await q.page.goto('http://quest.test/quests'); await q.page.waitForSelector('#tele b');
-    out['tele' + w] = [await tele(p.page), await tele(q.page)]; if (w === 390) out.phoneErrors = q.st.errors; }
+    out['tele' + w] = [has ? await tele(p.page) : null, await tele(q.page)]; if (w === 390) out.phoneErrors = q.st.errors; }));
+  strips.catch(() => {});                // a failure is reported by the await below
   const {page, st} = await open(browser, 1280); await page.goto('http://quest.test/quests'); await page.waitForSelector('#board .card[data-id]');
   out.status = await page.evaluate(() => [document.getElementById('status').textContent, getComputedStyle(document.getElementById('status')).display, /slot is open|slots are in use/i.test(document.body.innerText)]);
   out.waiting = await face(page, 'w1aaaaaa');
@@ -116,6 +119,7 @@ const face = (page, id) => page.evaluate(id => { const c = document.querySelecto
   st.phase = 'b'; await page.evaluate(() => window.__tower.refresh()); await until(() => tele(page), v => v.items.includes('Test 1 / 1'));
   out.after = [await face(page, 's1aaaaaa'), (await tele(page)).items];
   out.errors = st.errors;
+  await strips;
   await browser.close();
   console.log(JSON.stringify(out));
 })().catch(error => { console.log(JSON.stringify({fail: String(error.stack || error.message || error)})); process.exit(0); });
@@ -148,7 +152,8 @@ class RoundThreeInBrowser(unittest.TestCase):
     def test_slot_strip_has_the_prototype_s_values_and_shows_only_what_the_board_sends(self):
         for width, size in ((1280, '14.5px'), (390, '14.5px')):                  # larger type, Arthur 12-09: 14 / 13 px before
             proto, page = self.out[f'tele{width}']
-            self.assertEqual((page['box'], page['b']), (proto['box'], proto['b']), width)
+            if proto or os.path.isdir(f'{_util.CORE}/design/proposals'):           # the public copy has no such folder; here a missing prototype is a failure
+                self.assertEqual((page['box'], page['b']), (proto['box'], proto['b']), width)
             self.assertEqual(page['box'][:3], [size, '1.45px', 'rgb(161, 161, 166)'])
         self.assertEqual(self.out['tele1280'][1]['items'], ['Model 1 / 2', 'Deploy free', 'Waiting for deploy 2'])     # no test-slot data yet: no TEST item
         self.assertEqual(self.out['after'][1], ['Model 1 / 2', 'Test 1 / 1', 'Deploy busy', 'Waiting for test 1'])

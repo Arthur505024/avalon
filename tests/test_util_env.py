@@ -26,6 +26,12 @@ class UtilEnv(unittest.TestCase):
     def test_no_override_unchanged(self):
         self.assertNotIn('AVALON_STATE', os.environ)
 
+    def test_outer_settings_folder_is_not_used(self):
+        # git warns about a settings folder it cannot read, and tests compare its output
+        env = dict(os.environ, XDG_CONFIG_HOME='/made-up/settings', PYTHONPATH=os.pathsep.join(sys.path))
+        r = subprocess.run([sys.executable, '-c', "import _util, os\nprint(os.environ.get('XDG_CONFIG_HOME'))"], cwd=os.path.dirname(__file__), env=env, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, 'None'), r.stderr)
+
     def test_outer_core_readable_not_writable(self):
         # the outer AVALON_CORE is a temporary folder unrelated to the checkout, so the result is the same wherever the test runs
         with tempfile.TemporaryDirectory() as c:

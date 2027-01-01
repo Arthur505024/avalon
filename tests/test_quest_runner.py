@@ -2,7 +2,7 @@
 Popen and the git output are fake: no real state is touched and nothing is dispatched."""
 import _util  # noqa: F401  replaces HOME first
 import paths    # defaults for host paths are written only in paths.py
-import fcntl, json, os, shutil, subprocess, tempfile, time, unittest
+import fcntl, json, os, re, shutil, subprocess, tempfile, time, unittest
 from unittest import mock
 
 import nightly
@@ -50,15 +50,15 @@ class Base(unittest.TestCase):
             return FakeProc(_util.NO_PID + len(self.launches))
 
         self.cmds = []
-
         def run(cmd, **kw):
             for pre in (list(qr.wt_git.SAFE), list(qr.GIT_ID)):                   # the -c of the engine and of work copies do not count
                 cmd = [cmd[0], *cmd[1 + len(pre):]] if cmd[0] == 'git' and cmd[1:1 + len(pre)] == pre else cmd
             self.cmds.append(cmd)
             if cmd[0] == 'git':
-                key = ' '.join(cmd[3:5]) if cmd[3] == 'diff' and cmd[4].startswith('--') else cmd[3]
-                out = '' if key == 'log' and self.merge_rc else self.git.get(' '.join(cmd[3:]), self.git.get(key, ''))  # full command, or short key
-                return subprocess.CompletedProcess(cmd, 0 if out is not None else 1, out or '', '')
+                sub = [x for x in cmd[3:] if x not in ('-z', '-c', 'core.quotePath=off', '--text', '-U3', *qr.SHOW)]     # how a diff is printed does not count
+                key = ' '.join(sub[:2]) if sub[0] == 'diff' and sub[1].startswith('--') else sub[0]
+                out = '' if key == 'log' and self.merge_rc else self.git.get(' '.join(sub), self.git.get(key, ''))  # full command, or short key
+                return subprocess.CompletedProcess(cmd, 0 if out is not None else 1, (out or '').replace('\n', '\0' if '-z' in cmd else '\n'), '')
             if cmd[1:3] == ['wt', 'merge']:
                 return subprocess.CompletedProcess(cmd, self.merge_rc, '', 'conflict' if self.merge_rc else '')
             raise AssertionError(f'unexpected command {cmd}')
@@ -70,8 +70,9 @@ class Base(unittest.TestCase):
             json.dump({'tasks': [task()]}, f)
         for p in (mock.patch.object(qr, 'Popen', side_effect=popen), mock.patch.object(qr, 'run', side_effect=run),
                   mock.patch.object(qr, '_alive', return_value=True), mock.patch.object(qr, 'BACKLOG', self.backlog),
-                  mock.patch.object(qr, '_sweep'),        # nothing was started, so nothing is left to sweep
-                  mock.patch.object(qr.test_loops, 'needs_full', return_value=False)):   # full verify before deploy: test_test_loops
+                  mock.patch.object(qr, '_sweep'), mock.patch.object(qr.test_sandbox, 'launch_line', _util.plain_launch_line),   # nothing is started
+                  mock.patch.object(qr.test_loops, 'needs_full', return_value=False),   # full verify before deploy: test_test_loops
+                  mock.patch.object(qr.test_loops, 'checkout_tree', side_effect=lambda d, real=qr.test_loops.checkout_tree: 't' * 40 if d == _util.CORE else real(d))):   # this checkout: clean
             p.start()
             self.addCleanup(p.stop)
         import deploy_guard
@@ -127,7 +128,7 @@ class Runner(Base):
             self.assertIn(part, sh)
         inp = self.stdin_of('t1')
         self.assertTrue(inp.startswith('QUEST t1 Fix the thing\n'))
-        for part in ('button shows', 'orchestration/foo.py', 'max_diff_lines:50', 'tests pass', 'no redesign', 'git commit'):
+        for part in ('button shows', 'orchestration/foo.py', 'max_diff_lines:50', 'tests pass', 'no redesign'):
             self.assertIn(part, inp)
         st = qr.load('t1')
         self.assertEqual({k for k in ('id', 'step', 'round', 'wt', 'pid', 'log', 'started', 'step_started', 'history')} - set(st), set())
@@ -288,7 +289,7 @@ class Runner(Base):
         self.assertEqual(self.step()['step'], 'merge')
         a = self.step()
         self.assertEqual((a['action'], a['step']), ('merge', 'verify'))
-        self.assertEqual((self.launches[-1]['cwd'], qr.load('t1')['merge_sha']), (qr.MAIN, '2226035'))
+        self.assertEqual((self.launches[-1]['cwd'], qr.load('t1')['merge_sha']), (os.path.join(paths.WORKTREES, 'main-t1'), '2226035'))
         self.assertIn('tests/run.sh', self.launches[-1]['sh'])
         self.assertIsNone(self.step())                                      # the tests on main are still running
         self.finish('t1', 0, 'OK')
@@ -746,7 +747,7 @@ class Runner(Base):
     def test_relaxed_added_only_runs_when_relaxed_zone_touched(self):
         # no relaxed file changed: no extra check (as on main) and no git diff call
         self.assertEqual(qr._relaxed_added({'wt': WT}, ['hub-web/server.py']), [])
-        self.assertFalse(any(c[3:5] == ['diff', f'main...avalon/{WT}'] for c in self.cmds))
+        self.assertFalse(any(c[3] == 'diff' for c in self.cmds))
         self.git = {f'diff main...avalon/{WT}': self.one_line_diff('skills/dispatch/dispatch', 'pkexec true')}
         self.assertTrue(qr._relaxed_added({'wt': WT}, ['skills/dispatch/dispatch']))
 
@@ -864,9 +865,9 @@ class Runner(Base):
 
     def test_advance_all_isolates_errors(self):
         qr.start(task(), CFG, NOW)
+        nightly.wjson(qr.BACKLOG, {'tasks': []})         # a good list without the card: it is gone
         acts = qr.advance_all({}, CFG, {}, NOW)
-        self.assertEqual(acts[0]['action'], 'park')
-        self.assertEqual(qr.active(), [])
+        self.assertEqual((acts[0]['action'], qr.active()), ('park', []))
 
 
 class Ladder(Base):
@@ -1707,7 +1708,7 @@ class LaunchPath(unittest.TestCase):
         if with_node:
             os.makedirs(os.path.join(home, '.local/node/bin'))
         seen = {}
-        with mock.patch.object(qr.os.path, 'expanduser', return_value=home), \
+        with mock.patch.object(qr.os.path, 'expanduser', side_effect=lambda p: re.sub('^~[^/]*', home, p)), \
              mock.patch.object(qr, 'Popen', side_effect=lambda a, **kw: seen.update(kw) or FakeProc(1)), \
              mock.patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
             qr.launch({'id': 'x', 'step': 's', 'round': 1}, ['true'])

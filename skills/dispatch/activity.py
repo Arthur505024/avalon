@@ -55,12 +55,13 @@ def round_parent(core, pid):
         return False
 
 
+def looks_secret(value):
+    return bool(re.search(r'[A-Za-z0-9]{20}|[0-9]{6}|\b(?:token|password|secret|api[ -]?key)\b', value, re.I)
+                or any(word.casefold().startswith(('sk-', 'ghp-', 'ghp_', 'xoxb-')) for word in value.split()))
+
+
 def public_title(value, task):
-    if not value or not re.fullmatch(r'[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff .()\-]{0,59}', value):
-        return None
-    if re.search(r'[A-Za-z0-9]{20}|[0-9]{6}|\b(?:token|password|secret|api[ -]?key)\b', value, re.I):
-        return None
-    if any(word.casefold().startswith(('sk-', 'ghp-', 'ghp_', 'xoxb-')) for word in value.split()):
+    if not value or not re.fullmatch(r'[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff .()\-]{0,59}', value) or looks_secret(value):
         return None
     label = value.strip()
     normalized, body = (''.join(re.findall(r'[^\W_]+', text.casefold())) for text in (label, task))
@@ -86,6 +87,25 @@ def task_title(task):
     if any(re.search(pattern, value) for _, pattern in PATTERNS for value in (line, clean)):
         return None
     return clean[:80].rstrip() or None
+
+
+def commit_title(title, limit=72):
+    """A card's title as one line of a commit message, None when it may hold a secret or a private word. The checks of public_title and
+    task_title on the whole title, before it is cut; ordinary punctuation is fine here, because the message stays in the project's repository."""
+    line = ' '.join(''.join(c if c.isprintable() else ' ' for c in title).split()) if isinstance(title, str) else ''
+    try:
+        from secretscan import PATTERNS
+        import config_store
+        words = (config_store.read('engine-privacy.json', os.devnull, {}) or {}).get('words') or []
+    except (ImportError, OSError, ValueError, AttributeError):
+        return None
+    if not line or looks_secret(line) or any(re.search(p, line) for _, p in PATTERNS) or \
+            any(isinstance(w, str) and w and w.casefold() in line.casefold() for w in words):
+        return None
+    if len(line) <= limit:
+        return line
+    words = line[:limit - 3].rsplit(' ', 1)[0]            # end at a word, unless one long word (a test id, Chinese) would leave next to nothing
+    return (words if len(words) >= limit // 2 else line[:limit - 3]).rstrip(' ,;:') + '...'
 
 
 def metadata(a, frm, account, env=None):

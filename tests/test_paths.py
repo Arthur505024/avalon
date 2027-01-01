@@ -49,12 +49,15 @@ class Paths(unittest.TestCase):
         with _clean_env(HOME=self.home, AVALON_STATE='/tmp/env-state'):
             self.assertEqual(paths.STATE, '/tmp/env-state')
 
-    def test_bad_config_falls_back(self):
+    def test_bad_config_stops_with_the_file_name(self):
         os.makedirs(os.path.join(self.home, '.config', 'avalon'))
         with open(os.path.join(self.home, '.config', 'avalon', 'paths.json'), 'w') as f:
             f.write('{not json')
         with _clean_env(HOME=self.home):
-            self.assertEqual(paths.STATE, os.path.join(self.home, ST))
+            with self.assertRaisesRegex(paths.PathsError, 'paths.json'):
+                paths.get('STATE')
+        with _clean_env(HOME=self.home, AVALON_STATE='/tmp/env-state'):
+            self.assertEqual(paths.STATE, '/tmp/env-state')      # a variable needs no file
 
     def test_home_change_follows(self):
         other = tempfile.mkdtemp(prefix='avalon-paths-other-')

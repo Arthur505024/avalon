@@ -533,7 +533,7 @@ class FinishTalk(GoalCase):
         self.assertEqual(self.git('rev-list', '--count', f'{head}..HEAD'), '1')                 # one commit with who and why
         self.assertTrue(self.git('log', '-1', '--format=%s').endswith(': done picking'))
         changed = set(self.git('show', '--name-only', '--format=', 'HEAD').split('\n'))
-        self.assertEqual(changed, {f'goals/{self.gid}/{x}' for x in (f'talks/{self.sid}.json', f'archive/{self.sid}.json', 'memory.json')})
+        self.assertEqual(changed, {f'goals/{self.gid}/{x}' for x in (f'talks/{self.sid}.json', f'archive/{self.sid}.json', 'memory.json', 'goal.json')})
         rec = rjson(os.path.join(self.talks_dir(), self.sid + '.json'))
         self.assertEqual(schema_check.validate(rec, rjson(os.path.join(schema_check.SCHEMA_DIR, 'goal-talk.jsonschema'))), [])
         self.assertNotIn('messages', rec)
@@ -770,7 +770,7 @@ class IdleFinish(FinishTalk):
             server.goal_idle_sweep(NOW + 120).join(10)
         self.assertEqual(ran, [NOW, NOW + 120])
         src = inspect.getsource(server.housekeeper)
-        self.assertGreater(src.index('goal_idle_sweep(now)'), src.index("_maint['readiness_ran'] = True"))     # outside the hourly block
+        self.assertGreater(src.index('goal_idle_sweep(time.time())'), src.index("_maint['readiness_ran'] = True"))     # outside the hourly block
 
     def test_message_after_the_sweep_looked_keeps_the_talk_open(self):
         real = gt.finish

@@ -25,6 +25,16 @@ python3 orchestration/test_select.py status        # {"limit": 1, "used": 1, "ru
 
 A slot is free again as soon as the test process and everything it started have ended. A crash does not leave it taken.
 
+## When the tests start
+
+In the same tick in which the scope check passes:
+
+1. The scheduler chooses where the tests run (`test_runners` in [Projects](settings/projects.md#tests-on-a-ci-service)) and pushes to GitHub if they run there.
+2. If something is to run on this machine and the slot is free with nobody ahead, it starts at once. Otherwise the card joins the line now, and keeps its place while GitHub works.
+
+The push comes before the slot is taken, so a slow push never holds the slot, and the time limit of the tests starts after it. If the push fails, the next place in the list takes the card. With `auto`, the slot that was found free is the one the tests run with: it is not given back in between. If no place is left, the card waits without a slot, and every tick tries the list again.
+The tests start some ticks later when a page has to be built before the push, and when a branch that was tested before is brought up to date with `main`.
+
 ## Who is first
 
 1. Tests on `main` after a merge, and the tests before a deploy
@@ -33,7 +43,9 @@ A slot is free again as soon as the test process and everything it started have 
 4. Tests of a branch
 5. Tests that somebody starts by hand
 
-Inside each group `P0` goes first, then whoever has waited longest. After 30 minutes (`cpu_starve_min`) a run goes to the front, whatever its group.
+Inside each group `P0` goes first, then whoever has waited longest.
+
+After 30 minutes (`cpu_starve_min`) a run of the groups 3 to 5 goes before all other runs of these groups. It never goes before the groups 1 and 2: a merge is not overtaken by tests that waited long. In the groups 1 and 2, a run that waited that long goes first of its own group. If several runs waited that long, `P0` goes first among them too, then whoever has waited longest.
 
 ## Your own project
 
@@ -61,6 +73,8 @@ It takes a slot by itself, but not everywhere:
 | In a worktree with `AVALON_TEST_LOOP=outer` | Waits for a slot for up to 300 seconds (`AVALON_TEST_SLOT_WAIT`), and then runs everything |
 | Below a process that has a slot | Runs at once |
 
+On GitHub it runs with two more variables. `AVALON_TEST_PART=2/3` runs the second of three parts. `AVALON_TEST_LIST_SKIPS=1` writes a line for each test file and for each skipped test, before the number of tests. The test step reads them: a public file in which GitHub skipped a test runs on this machine too ([Projects](settings/projects.md#tests-in-the-public-repository)).
+
 The two limits for worktrees are `test_loops.inner_max_files` and `test_loops.inner_max_s` in `scheduler.json`. The scheduler's own test step runs the rest.
 
 If you name no files, a worktree runs them in this order until a limit is reached: the files in `test_loops.first_files`, test files that you changed, the files that failed most often in the last 14 days
@@ -84,7 +98,17 @@ A test never starts a second suite beside another one. The hourly check of the m
 | `~/.cache/avalon-cpu-slots/runs/` | One file for each running `run.sh` |
 | `~/.cache/avalon-cpu-slots/often-failed.json` | Test files that failed most often. The scheduler writes it after each test step |
 
-The folder is writable inside the sandbox, so that a builder's test runs are seen too. Whether a slot is in use is read from `/proc/locks`. Without that file, for example on macOS, the answer can be `unknown`.
+The folder is writable inside the sandbox of a builder, so that a builder's test runs are seen too. So Avalon trusts no name in it. It opens the folder and its subfolders as real folders, never follows a link, writes only to new files, and cleans up only regular files with names of its own form. An entry of another kind, or a file with a second name (a hard link, which can lead outside), is skipped or replaced (a folder with content is renamed to `.odd-…`), a claim with a time in the future is skipped too, and the scheduler's log says so once: `test slot folder: 'queue' is a link: not used`. A folder or file of Avalon that lost its owner's rights gets them back and stays in use, so a taken slot stays taken. `<state>/slot-folder-odd.json` holds what was said already, at most 500 entries.
+
+Whether a slot is in use is read from `/proc/locks`. Without that file, for example on macOS, the answer can be `unknown`.
+
+### Tests in the sandbox
+
+`python3 orchestration/test_sandbox.py run <work copy> <main checkout> -- tests/run.sh` runs the tests without network, sign-ins, state or `/run`. In a worktree this is the quick run, without the files that failed often: that list is hidden inside. In a test run the lock files cannot be changed: they are hidden, and read-only with `test_sandbox.mode` `off` (without a working `bwrap`, nothing protects them). The runner, not the tests, writes the record of the tested tree, outside the sandbox. So start a whole run only from a process that has a slot already, with `AVALON_TEST_SLOT=held`.
+
+`/tmp` lives in memory there. A whole run needed at most 29 MiB of it, inside and outside alike: watch that when you add a test that writes large files.
+
+Some tests are skipped where a program, a right or a folder is missing, for example Node.js, a browser or a home folder that can be written. No test is switched off because of the sandbox. If you add a test that can be skipped, decide first what happens to it inside: it should run there too, or be skipped inside and outside alike.
 
 ### Temporary files
 

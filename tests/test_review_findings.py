@@ -37,6 +37,38 @@ class ParseTest(unittest.TestCase):
         r = rf.parse('VERDICT: REJECT')
         self.assertEqual(r['blockers'][0]['text'], rf.PLACEHOLDER)
 
+    def test_finding_marked_the_other_way_round(self):
+        for bullet in ('', '- '):
+            for mark, key in (('BLOCKER', 'blockers'), ('FOLLOWUP', 'followups')):
+                with self.subTest(bullet=bullet, mark=mark):
+                    tail = '\nBLOCKER: other\nVERDICT: REJECT'
+                    turned = rf.parse(f'{bullet}Not fixed: {mark}: loses x in orchestration/a.py:3{tail}')
+                    self.assertEqual(turned, rf.parse(f'{mark}: Not fixed: loses x in orchestration/a.py:3{tail}'))
+                    self.assertEqual(turned[key][0]['files'], ['orchestration/a.py'])
+        self.assertEqual(rf.finding_lines('沒修:BLOCKER: 少一筆\nVERDICT: REJECT'), ['BLOCKER: 沒修: 少一筆'])
+
+    def test_fixed_line_is_never_a_finding(self):
+        r = rf.parse('Fixed: BLOCKER: loses x\n- Fixed: the BLOCKER: about y\n已修:BLOCKER: z\nVERDICT: ACCEPT')
+        self.assertEqual((r['verdict'], r['blockers'], r['followups']), ('ACCEPT', [], []))
+        r = rf.parse('Fixed: BLOCKER: loses x\nVERDICT: REJECT')
+        self.assertEqual([b['text'] for b in r['blockers']], [rf.PLACEHOLDER])
+
+    def test_reject_that_names_something_gets_no_placeholder(self):
+        for text, want in (('Not fixed: loses x', 'BLOCKER: Not fixed: loses x'), ('- BLOCKER: loses x', 'BLOCKER: loses x'),
+                           ('Not fixed: FOLLOWUP: old label', 'BLOCKER: Not fixed: old label')):
+            with self.subTest(text):
+                self.assertEqual([b['text'] for b in rf.parse(text + '\nVERDICT: REJECT')['blockers']], [want])
+        self.assertEqual(rf.finding_lines('Not fixed: loses x\nVERDICT: ACCEPT'), [])
+
+    def test_list_number_and_bold_do_not_hide_a_finding(self):
+        for head in ('1. Not fixed: BLOCKER:', '**Not fixed:** BLOCKER:', '- **Not fixed**: **BLOCKER:**', 'NOT FIXED: BLOCKER:', '2) BLOCKER:', '**BLOCKER:**', '1. Not fixed:'):
+            with self.subTest(head):
+                found = [b['text'].lower() for b in rf.parse(f'{head} loses x\nVERDICT: REJECT')['blockers']]
+                self.assertEqual(found, ['blocker: not fixed: loses x' if 'not fixed' in head.lower() else 'blocker: loses x'])
+        for head in ('1. Fixed: BLOCKER:', '**Fixed:** BLOCKER:', '- Fixed: Not fixed: BLOCKER:'):
+            with self.subTest(head):
+                self.assertEqual([b['text'] for b in rf.parse(f'{head} loses x\nVERDICT: REJECT')['blockers']], [rf.PLACEHOLDER])
+
     def test_missing_verdict(self):
         r = rf.parse('BLOCKER: x')
         self.assertIsNone(r['verdict'])
@@ -481,6 +513,11 @@ class OwnerChoice(nv.NoVerdict):
         a, st = self.choice('park')
         self.assertEqual(a['action'], 'park')
         self.assertIn('my reason', a['reason'])
+        import owner_questions
+        with open(qr._path('t1', ('parked',)), encoding='utf-8') as f:
+            run = json.load(f)
+        self.assertTrue(owner_questions._he_parked(run))          # the list of what waits for him shows it as put off
+        self.assertFalse(owner_questions._he_parked(dict(run, history=run['history'] + [{'event': 'rescue'}, {'event': 'park'}])))
 
     def test_default_round_after_2h(self):
         a, st = self.choice(None, now=T.NOW + 2 * 3600 - 1)

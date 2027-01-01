@@ -63,12 +63,13 @@ def engine_data():
     return body
 
 
-DRIVER = r'''
+DRIVER = qb.QUICK + r'''
 const { chromium } = require('playwright'), fs = require('fs'), [pagePath, dataPath, shots] = process.argv.slice(2);
 const DATA = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
 async function open(browser, width, hash) {
   const page = await (await browser.newContext({viewport: {width, height: 900}})).newPage(), errors = [];
   page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(QUICK);
   await page.route('**/*', route => {
     const path = new URL(route.request().url()).pathname, json = o => route.fulfill({contentType: 'application/json', body: JSON.stringify(o)});
     if (path === '/quests') return route.fulfill({contentType: 'text/html', body: fs.readFileSync(pagePath, 'utf8')});

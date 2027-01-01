@@ -1,0 +1,12 @@
+{
+ "doc.kit": "Parts of the new pages · Avalon",
+ "menu.label": "Main menu", "menu.skip": "Skip to the page",
+ "time.sec": "{n} s", "time.min": "{n} min", "time.hour": "{n} h", "time.day": ["{n} day", "{n} days"],
+ "none.cost": "cost not recorded", "none.time": "time not recorded",
+ "read.signin": "Sign in through Avalon first.", "read.demo": "This is a demo, so nothing was sent.", "read.refused": "Avalon did not accept this.", "read.unavailable": "Avalon cannot answer right now. It is tried again by itself.", "read.offline": "No connection to Avalon. This is the last copy; it is tried again by itself.",
+ "stage.build": "build", "stage.test": "test", "stage.review": "review", "stage.deploy": "deploy", "stage.confirm": "confirm", "stage.at": "Step {n} of {of}: {step}",
+ "kit.title": "Parts of the new pages", "kit.lede": "Made-up data. Every new page is put together from these parts.", "kit.cards": "Cards by priority", "kit.p0": "P0: goes first", "kit.p1": "P1: next", "kit.p2": "P2: everyday work", "kit.p3": "P3: when there is room", "kit.meta": "A1B2 · made up",
+ "kit.states": "The same card in work, held, waiting for you, stopped", "kit.run": "Somebody is working on it", "kit.wait": "It waits for its turn", "kit.you": "It waits for you", "kit.stop": "It stopped", "kit.mother": "A mothership and its quests", "kit.fleet": "3 of 5 quests done", "kit.text": "Text and buttons",
+ "kit.body": "Reading text. One thought per sentence, with the number in it.", "kit.note": "A remark that needs a look.", "kit.main": "Main choice", "kit.other": "Other choice", "kit.quiet": "A quiet link", "kit.numbers": "Numbers and times", "kit.count": "Counting", "kit.today": "Today", "kit.earlier": "Three days ago", "kit.cost": "Cost",
+ "kit.nocost": "Unknown cost", "kit.redraw": "A part that changes while you write", "kit.label": "Write something here", "kit.stays": "Your text, the cursor and the focus stay.", "kit.times": ["Written again {n} time", "Written again {n} times"], "kit.clear": "Clear"
+}

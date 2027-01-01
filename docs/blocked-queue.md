@@ -15,12 +15,12 @@ avalon describe quest ID           # one card
 | Code | The card waits for | It goes on when |
 |---|---|---|
 | `quota` | A vendor with enough quota | A newer reading shows that there is some |
-| `chain_unmerged` | The card before it, which is not merged yet | That card is merged |
+| `chain_unmerged` | The card before it, which is not merged yet | That card is merged, or the card that [took it over](chain-unpause.md#what-happens) |
 | `chain_parked` | The card before it, which is parked | That card is put back to work and merged ([Cards in a chain](chain-unpause.md)) |
 | `scope_held` | A file that its scope was widened to, and that another running card is using | The other card is finished |
 | `quiet_window` | The end of the [quiet hours](settings/environments.md#quiet-hours) | They are over |
 | `goal_off`, `goal_budget` | Its [goal](settings/goals.md#switches-and-weekly-budget), which is off, or has used up its budget | The goal is switched on again |
-| `deploy_lock` | Another card that is being deployed | It is this card's turn |
+| `deploy_lock` | Its turn to be deployed: another card is being deployed, a [visual change on `main`](confirm-before-deploy.md#what-happens) is not confirmed or was rejected and is still there, or the main checkout has uncommitted changes. The reason says which | None of these is left. In the main checkout, commit or undo the changes; `backlog/tasks.json` and untracked files do not count |
 | `main_red` | A repair of tests that already fail on `main` | The repair is merged. Then `main` is merged into this card's branch and its tests run again. Does not occur in the public edition, where Avalon [does not open repair cards](public-edition.md#failing-tests-that-no-card-caused) |
 | `environment` | A CI service that did not work | After 15 minutes it is tried again. With `local` or `auto` in the [list of test runners](settings/projects.md#tests-on-a-ci-service) the tests run on this machine instead, and the card does not wait |
 | `start_denied` | Another [start gate](settings/rules.md#the-start-gates), named in `rule_id` | The gate says yes |
@@ -37,7 +37,7 @@ These are the card's own faults and never count as blocked: its own failing test
 
 ## Cards that keep losing their slot
 
-A card that lost its slot and got it back three times within an hour is parked with the cause `flapping`. Otherwise it could take a slot again and again without getting anywhere. The numbers are `flap_max` and `flap_window_min` in
+A card that lost its slot and got it back three times within an hour is parked with the cause `flapping`. Otherwise it could take a slot again and again without getting anywhere. Cards that wait to be deployed are not counted: they hold no slot. The numbers are `flap_max` and `flap_window_min` in
 [`scheduler.json`](settings/scheduler.md#what-waits-for-what).
 
 ## How long cards waited

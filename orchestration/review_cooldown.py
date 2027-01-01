@@ -1,7 +1,8 @@
 """Cooldown of a reviewer across cards: a vendor twice without a verdict (timeout, empty, no readable VERDICT) in window_min minutes is
 skipped by new reviews for cooldown_min minutes; fallback in the same vendor still works, a verdict from a running review ends it early.
 A review log that does not grow for silent_min minutes counts as no verdict: a number, or {vendor: {full, list}} (missing: 8).
-<state>/review-cooldown.json = {vendor: {"fails": [ts...], "until": ts, "full": [1|0...]}}. full: last 10 full reviews; 5 without: put last."""
+<state>/review-cooldown.json = {vendor: {"fails": [ts...], "until": ts, "full": [1|0...], "full_at": [ts...]}}. full: last 10 full reviews of
+the past 7 days (one without a time counts as older); 5 without a verdict: put last."""
 import json, os, time
 
 import paths
@@ -25,6 +26,7 @@ def params(cfg):
 
 
 SILENT_LO, SILENT_HI, FULL_KEEP, BEHIND_AT = 2, 60, 10, 5
+FULL_MAX_AGE = 7 * 86400
 
 
 def _minutes(value):
@@ -47,17 +49,26 @@ def silent_for(cfg, vendor, kind):
     return DEFAULTS['silent_min']
 
 
-def _ends(v):
-    raw = v.get('full') if isinstance(v, dict) else None
-    return [x for x in raw if type(x) is int and x in (0, 1)][-FULL_KEEP:] if isinstance(raw, list) else []
+def _ends(v, now):
+    """[(result, time)] of the full reviews that still count."""
+    full, at = (v.get('full'), v.get('full_at')) if isinstance(v, dict) else (None, None)
+    if not isinstance(full, list) or not isinstance(at, list) or len(full) != len(at):
+        return []
+    return [(x, t) for x, t in zip(full, at) if type(x) is int and x in (0, 1) and type(t) is int and now - t <= FULL_MAX_AGE][-FULL_KEEP:]
 
 
-def behind_reasons(vendors):
+def _with_ends(v, ends):
+    if ends:
+        v['full'], v['full_at'] = [x for x, _ in ends], [t for _, t in ends]
+    return v
+
+
+def behind_reasons(vendors, now=None):
     """At least 5 of the last 10 full reviews without a verdict -> {vendor: reason for the skip}."""
-    d, out = load(), {}
+    now, d, out = int(now or time.time()), load(), {}
     for name in vendors:
-        ends = _ends(d.get(name))
-        if (n := sum(x == 0 for x in ends)) >= BEHIND_AT:
+        ends = _ends(d.get(name), now)
+        if (n := sum(x == 0 for x, _ in ends)) >= BEHIND_AT:
             out[name] = f'behind: {n} of last {len(ends)} full reviews gave no verdict'
     return out
 
@@ -95,11 +106,10 @@ def record_no_verdict(vendor, cfg, now=None, full=False):
     prev = d.get(vendor) if isinstance(d.get(vendor), dict) else {}
     fails = [t for t in prev.get('fails') or [] if now - t < p['window_min'] * 60] + [now]
     v = {'fails': fails, 'until': prev.get('until') or 0}
-    ends = _ends(prev)
+    ends = _ends(prev, now)
     if full:
-        ends = (ends + [0])[-FULL_KEEP:]
-    if ends:
-        v['full'] = ends
+        ends = (ends + [(0, now)])[-FULL_KEEP:]
+    _with_ends(v, ends)
     if len(fails) >= STRIKES:
         v['until'] = now + p['cooldown_min'] * 60
     d[vendor] = v
@@ -115,7 +125,8 @@ def record_verdict(vendor, full=False):
     if changed:
         v['until'] = 0
     if full and vendor and vendor != '?':
-        v['full'] = (_ends(prev) + [1])[-FULL_KEEP:]
+        now = int(time.time())
+        _with_ends(v, (_ends(prev, now) + [(1, now)])[-FULL_KEEP:])
         changed = True
     if changed:
         d[vendor] = v

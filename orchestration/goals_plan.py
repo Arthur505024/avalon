@@ -443,7 +443,7 @@ def start_run(gid, trigger, who, now=None, backlog=None):
     name, path = goals.read(gid)['goal'].get('name') or gid, str(backlog or nightly.BACKLOG)
     with open(f'{path}.lock', 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        d = nightly.rjson(path) or {}
+        d = nightly.backlog_read(path)       # a broken file raises and is left as it is
         tasks = d.setdefault('tasks', [])
         plans = [t for t in tasks if t.get('kind') == KIND and t.get('goal') == gid and not _finished(t)]
         if busy := next((t['id'] for t in plans if trigger != 'manual' or not _parked(t)), None):

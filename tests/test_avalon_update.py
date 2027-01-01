@@ -119,7 +119,8 @@ class UpdateTest(Base):
         self.assertEqual((rc, seen), (1, ['v0.2.0']))
         self.assertEqual(self.version(), 'v0.1.0')
         self.assertEqual(sh(self.core, 'git', 'rev-parse', 'HEAD'), before)
-        self.assertIn('rolled back to v0.1.0', out)
+        self.assertIn('still on v0.1.0', out)    # it was never switched: the check runs in a folder of its own
+        self.assertEqual(os.listdir(os.path.join(self.core, '.git', 'worktrees')) if os.path.isdir(os.path.join(self.core, '.git', 'worktrees')) else [], [])
 
     def test_failed_doctor_rolls_back_to_branch(self):
         rc, _ = self.run_main(['--yes'], fetch=fake_github(REL), doctor=self.bad, health=self.ok)

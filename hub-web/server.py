@@ -7,9 +7,12 @@ Runs as the account that Avalon is installed under and reads the shared state fi
   GET /api/state   the whole state (JSON)
 """
 import base64
+import ctypes
 import datetime
+import errno
 import fcntl
 import grp
+import hashlib
 import hmac
 import http.client
 import json
@@ -17,6 +20,7 @@ import os
 import re
 import threading
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -51,7 +55,7 @@ import quest_options
 import quest_requests
 import quota_view
 from projects import DEFAULT as DEFAULT_PROJECT
-from avalon import api_tokens, api_v1, decisions, design_preview, edition, page_cache, perf, request_limits, rule_proposals, rules_matrix, selfimprove
+from avalon import api_tokens, api_v1, decisions, design_preview, edition, local_session, page_cache, perf, request_limits, rule_proposals, rules_matrix, selfimprove, ui_routes
 import i18n as web_i18n
 from i18n import switch as lang_switch
 from avalon.config import (  # noqa: E402  paths and constants
@@ -863,6 +867,15 @@ def provider_light(provider_entry, remote_map, busy_map):
     return {'level': 'good', 'why': rule['good']}
 
 
+def check_issue(c, handled=False):
+    """A row of checks.json as a line of the home page, or None. A run without a result is unknown, never "failing"."""
+    if not c.get('ok') and not c.get('no_result'):
+        return None if handled else {'owner': 'system', 'level': 'warn', 'text': f'Check failing: {c["name"]}: {c["detail"]}'}
+    if not c.get('ok') or c.get('info') and c.get('level') == 'warn':     # only information (cut off, plans differ): no red light, no message
+        return {'owner': 'system', 'level': 'info', 'text': f'{c["name"]}: {c["detail"]}'}
+    return None
+
+
 def build_state(issues_only=False, dry_run=False):
     now = int(time.time())
     issues = []
@@ -987,10 +1000,8 @@ def build_state(issues_only=False, dry_run=False):
     work_fixed_ = any(i_.get('kind') in ('run', 'jobs') and i_.get('status') == 'verified_fixed' and now - (i_.get('ts') or 0) < 86400
                       for i_ in incidents_)
     for c_ in ck_.get('checks', []):
-        if not c_.get('ok') and not (c_.get('key') == 'work' and (healing_ or work_fixed_)):     # already being repaired: gray line, no red light
-            issues.append({'owner': 'system', 'level': 'warn', 'text': f'Check failing: {c_["name"]}: {c_["detail"]}'})
-        elif c_.get('ok') and c_.get('info') and c_.get('level') == 'warn':     # only information (plans differ): no red light, no message
-            issues.append({'owner': 'system', 'level': 'info', 'text': f'{c_["name"]}: {c_["detail"]}'})
+        if i_ := check_issue(c_, c_.get('key') == 'work' and (healing_ or work_fixed_)):     # already being repaired: gray line, no red light
+            issues.append(i_)
     try:                                    # not ready for a sign-in (root commands are listed), or signed in but not verified (blocked) → Needs you
         readiness_ = readiness.public()
         issues.extend(readiness.issues())
@@ -1166,6 +1177,11 @@ def doc_text(doc_id):
     return open(os.path.join(CORE, doc_id)).read()
 
 
+def doc_version(text):
+    """Names exactly this text. A file time cannot: two writes can fall into the same second or clock tick."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def blocked_owner(blocked_on, task=None):
     if isinstance(blocked_on, dict):
         owner = blocked_on.get('owner')
@@ -1210,7 +1226,7 @@ def _origins():
     its own local origin, for tests in a browser; there every request needs that token anyway."""
     if TEST_MODE:
         return {ORIGIN, f'http://127.0.0.1:{PORT}'}
-    return {ORIGIN}
+    return {ORIGIN, f'http://127.0.0.1:{PORT}', f'http://localhost:{PORT}'} if local_session.enabled() else {ORIGIN}
 
 
 def _matrix_auto_path():
@@ -1237,6 +1253,10 @@ def _confirm_marks(board):
 def _quest_request_dir():
     """The test site must never drop a request the real scheduler would pick up."""
     return os.path.join(STATE_DIR, 'quest-test') if TEST_MODE else STATE_DIR
+
+
+def _ui_site():
+    return ui_routes.Site(STATE_DIR, BACKLOG, _quest_request_dir(), audit)
 
 
 _lock = __import__('threading').Lock()
@@ -1425,6 +1445,58 @@ def _mem_body(b):
     return text.replace('\r\n', '\n').rstrip('\n') + '\n'
 
 
+def _swap_files(a, b):
+    """Exchange two files in one step (Linux renameat2 with RENAME_EXCHANGE): neither name is ever missing."""
+    if ctypes.CDLL(None, use_errno=True).renameat2(-100, os.fsencode(a), -100, os.fsencode(b), ctypes.c_uint(2)):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), a)
+
+
+def _open_for_writing(path):
+    """Whether some process still has the file open to write: the system then refuses a read lease on it."""
+    with open(path, 'rb') as f:
+        try:
+            fcntl.fcntl(f, fcntl.F_SETSIG, signal.SIGURG)       # the default signal for a broken lease would end this process
+            fcntl.fcntl(f, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            fcntl.fcntl(f, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        except OSError as e:
+            return e.errno == errno.EAGAIN
+    return False
+
+
+def _read_doc(path):
+    with open(path, errors='replace') as f:
+        return f.read()
+
+
+def _replace_version(path, text, version):
+    """Write text over the file only if it still has this version; False if not. The caller holds _git_lock, as every writer inside the site does.
+    The other agents take no lock of ours and can write even between the last check and the swap, so what each swap took out is checked too:
+    if it is not what we knew to be there, it is newer and goes back, until a swap takes out nothing new. Only a known text is ever deleted."""
+    tmp = f'{path}.{os.urandom(4).hex()}.tmp'
+    known = False                                   # is the text in tmp ours, or one that a newer text has replaced?
+    try:
+        with open(tmp, 'x') as f:
+            known = True
+            f.write(text)
+        if doc_version(_read_doc(path)) != version:
+            return False
+        inside, outside = doc_version(text), version        # what we last saw in tmp, and in the file
+        for turn in range(1000):                    # an even number: if it never settles, the file is again the one that was there
+            _swap_files(tmp, path)
+            known = False
+            busy = _open_for_writing(tmp)           # asked before the read: once nobody has it open, nobody can change it any more
+            came_out = doc_version(_read_doc(tmp))
+            if came_out == outside and not busy:
+                known = True
+                return turn == 0
+            inside, outside = came_out, inside
+        return False
+    finally:
+        if known:
+            os.unlink(tmp)
+
+
 def act_memory_save(who, b):
     doc_id = b.get('id')
     if not isinstance(doc_id, str) or not re.fullmatch(r'memory/[a-z0-9][a-z0-9-]*\.md|memory/INDEX\.md', doc_id):
@@ -1433,15 +1505,12 @@ def act_memory_save(who, b):
     with _git_lock:
         if not os.path.isfile(path):
             raise Bad('File not found')
-        if int(os.path.getmtime(path)) != b.get('mtime'):
-            raise Bad('This file changed since you opened it. Reopen it and try again.')
         text = _mem_body(b)
-        with open(path + '.tmp', 'w') as f:
-            f.write(text)
-        os.replace(path + '.tmp', path)
+        if not _replace_version(path, text, b.get('version')):
+            raise Bad('This file changed since you opened it. Reopen it and try again.')
         _git_commit([doc_id], f'memory: edit {os.path.basename(doc_id)} from the console ({who})')
     _docs_cache['t'] = 0.0
-    return f'Saved {os.path.basename(doc_id)}', {'id': doc_id, 'bytes': len(text.encode())}
+    return f'Saved {os.path.basename(doc_id)}', {'id': doc_id, 'bytes': len(text.encode()), 'version': doc_version(text)}
 
 
 def act_memory_create(who, b):
@@ -1534,6 +1603,7 @@ def act_screen_close(who, b):
 # The kernel keeps every child process of such a job from gaining rights (sudo / setuid do nothing), so we do not rely on the prompt alone
 NO_PRIV = ['setpriv', '--no-new-privs', '--'] if shutil.which('setpriv') else []
 _running = {}
+_job_died = {}       # message id → why its thread died before the result was saved (the row in TALK still says running)
 _procs = {}
 
 
@@ -1600,7 +1670,7 @@ def upload_path(name):
 def talk_tail(n=30, *, for_archive=False):
     rows = {}
     try:
-        lines = open(TALK).read().splitlines()
+        lines = open(TALK, errors='replace').read().splitlines()
         for l in lines if n is None else lines[-max(400, n * 3):]:
             try:
                 r = json.loads(l)
@@ -1616,42 +1686,16 @@ def talk_tail(n=30, *, for_archive=False):
         if not for_archive:
             r.pop('frm', None)
         if r.get('status') == 'running' and r['id'] not in _running:
-            r['status'], r['reply'] = 'failed', '(The console restarted before this finished.)'
+            r['status'], r['reply'] = 'failed', _job_died.get(r['id'], '(The console restarted before this finished.)')
     return out
 
 
-_USAGE_KINDS = ('input', 'output', 'thinking', 'cache_write', 'cache_read')
-
-
-def _ledger_usage(j):
-    """Usage by kind from dispatch (form of usage_kinds): only the five keys, integers >= 0. Missing or broken → None, never an error."""
-    try:
-        u = j.get('usage') if isinstance(j, dict) else None
-        if not isinstance(u, dict):
-            return None
-        got = {k: int(u[k]) for k in _USAGE_KINDS
-               if isinstance(u.get(k), (int, float)) and not isinstance(u.get(k), bool) and 0 <= u[k] < 1e15}
-        return got or None
-    except Exception:
-        return None
-
-
-def _clip_reply(reply, n=20000):
-    """Cut a reply to n characters but keep a closing ```memory block (goal talks) whole, so its proposals survive."""
-    i = reply.rfind('```memory\n')
-    keep = reply[i:] if len(reply) > n and i >= 0 and len(reply) - i <= n // 2 else ''
-    return reply[:n - len(keep)] + keep
-
-
-def _talk_done_row(tid, tokens, usage, ok, reply, elapsed, conv, clip=20000):
-    return {'id': tid, 'tokens': tokens, **({'usage': usage} if usage else {}), 'status': 'done' if ok else 'failed',
-            'reply': _clip_reply(reply, clip), 'seconds': elapsed, 'conv': conv}
+from avalon.job_rows import _append_row, _clip_reply, _ledger_usage, _talk_done_row      # noqa: E402
 
 
 def _talk_write(row):
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    with open(TALK, 'a') as f:
-        f.write(json.dumps(row, ensure_ascii=False) + '\n')
+    _append_row(TALK, row)
     os.chmod(TALK, 0o600)
 
 
@@ -1739,7 +1783,7 @@ def _talk_start(who, provider, mode, prompt, shown, task_id=None, conv=None, fil
 
     def run():
         nonlocal_tokens, job_id = [None], [None]
-        ledger_usage = [None]
+        ledger_usage, job_error = [None], [None]
         pf = None
         near_limit = False
         res_wt, res_head = None, None       # work copy and latest commit of its branch, as dispatch reports them
@@ -1789,7 +1833,7 @@ def _talk_start(who, provider, mode, prompt, shown, task_id=None, conv=None, fil
             try:
                 j = json.loads(r.stdout)
                 nonlocal_tokens[0] = j.get('tokens') if isinstance(j.get('tokens'), int) else None
-                ledger_usage[0] = _ledger_usage(j)
+                ledger_usage[0], job_error[0] = _ledger_usage(j), j.get('error') if isinstance(j.get('error'), str) else None
                 job_id[0] = j.get('job_id') if isinstance(j.get('job_id'), str) else None
                 ok, reply, new_conv = bool(j.get('ok')), (j.get('reply') or '(no reply)'), (j.get('conversation') or conv)
                 near_limit = bool(j.get('near_limit'))
@@ -2004,14 +2048,30 @@ def _talk_start(who, provider, mode, prompt, shown, task_id=None, conv=None, fil
         try:        # a caller other than the console (frm) is recorded by dispatch itself; recording here too would count it twice
             frm or brain.record(to=provider, kind=kind, model=model, env=env, mode=mode, frm=frm_,
                          seconds=elapsed, tokens=nonlocal_tokens[0], ok=ok, q0=q0, q1=_quota_now(provider), task=task_id, stopped=was_stopped,
-                         prompt_chars=len(prompt or ''), **({'usage': ledger_usage[0]} if ledger_usage[0] else {}), **judged)     # only the length
+                         prompt_chars=len(prompt or ''), **({'error': job_error[0]} if job_error[0] else {}), **({'usage': ledger_usage[0]} if ledger_usage[0] else {}), **judged)     # only the length
         except Exception:
             traceback.print_exc()
         _cache['t'] = 0
 
     _started[tid] = t0
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=_job_thread, args=(tid, run), daemon=True).start()
     return tid
+
+
+def _job_thread(tid, run):
+    """Run one job. A job that dies on the way (a full disk while saving the reply, an unreadable task list) still gives its slot
+    back: otherwise the vendor counts as busy, every deploy waits for it and a goal talk hangs until the site restarts."""
+    try:
+        run()
+    except Exception as e:
+        _job_died[tid] = f'(The result could not be saved: {getattr(e, "strerror", None) or type(e).__name__})'
+        traceback.print_exc()
+    with _lock:
+        if _running.pop(tid, None):         # run() did not get to its own cleanup
+            for d in (_procs, _task_of, _started, _progress_file):
+                d.pop(tid, None)
+            _stopped.discard(tid)
+            _drain_queue()
 
 
 GOAL_TALK_CLIP = 200000      # a finish answers with the whole rewritten background as JSON: cut it and the tidy-up fails
@@ -2024,13 +2084,13 @@ def _goal_talk_model(prompt, gid, who):
     frm = None if who == 'api:owner' else re.sub(r'[^A-Za-z0-9_-]', '-', who)[:40]
     d = brain.pick('chat', 'hub', busy=_full(), goal=gid)
     if not d.get('agent'):
-        raise RuntimeError('no agent is free for talks right now')
+        raise goals_talk.NotStarted('no agent is free for talks right now')
     try:
         with _lock:
             tid = _talk_start(f'goal talk {gid}', d['agent'], 'read', prompt, f'Goal talk ({gid})', model=d.get('model'), kind='chat', frm=frm,
                               clip=GOAL_TALK_CLIP)
     except Bad as e:            # e.g. the picked agent filled up between the pick and the start
-        raise RuntimeError(str(e)) from e
+        raise goals_talk.NotStarted(str(e)) from e
     while tid in _running:
         time.sleep(1)
     row = next((r for r in reversed(talk_tail(None)) if r.get('id') == tid), {})
@@ -2441,18 +2501,24 @@ def _note_queued(agent, kind, busy):
 
 
 def _drain_queue():
-    """Called after a job: start queued tasks whose vendor is free now."""
+    """Start queued tasks whose vendor is free now. Called with _lock after a job, and every minute for those that met a full disk."""
     for job in list(_queue):
-        busy = _full()
-        if job['agent'] not in busy:
-            _queue.remove(job)
-            if job.get('ts') and not TEST_MODE:
-                perf.record('@queue_wait', (time.time() - job['ts']) * 1000)     # how long it waited (perf.py)
+        if job['agent'] in _full():
+            continue
+        try:
+            _start_job(job)
+        except Exception as e:      # do not hide it: Activity must show it
+            if getattr(e, 'errno', None) in (errno.ENOSPC, errno.EDQUOT):
+                print(f'[hub-web] queued task {job["task"]} waits: {e.strerror}', file=sys.stderr, flush=True)
+                continue            # still queued: the housekeeper tries again
             try:
-                _start_job(job)
-            except Exception as e:      # do not hide it: Activity must show it
                 audit('avalon', 'backlog.run', {'task': job['task'], 'agent': job['agent']}, False,
                       f'A queued task could not start: {e if isinstance(e, Bad) else type(e).__name__}')
+            except Exception:       # it must not keep the tasks behind it waiting
+                traceback.print_exc()
+        _queue.remove(job)
+        if job.get('ts') and not TEST_MODE:
+            perf.record('@queue_wait', (time.time() - job['ts']) * 1000)     # how long it waited (perf.py)
 
 
 def act_backlog_unqueue(who, b):
@@ -2501,18 +2567,7 @@ READINESS_CMD = f'{CORE}/skills/dispatch/readiness.py'
 _signin = {}
 
 
-def _roster():
-    """The names are used to run commands as another account (sudo runuser): accept only well-formed normal users with uid >= 1000, never root."""
-    import pwd
-    out = {}
-    for a in edition.roster((read_json(f'{CORE}/reference/agents.json') or {}).get('agents', [])):
-        acct = a.get('account') if isinstance(a, dict) else None
-        try:
-            if isinstance(acct, str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', acct) and acct != 'root' and pwd.getpwnam(acct).pw_uid >= 1000:
-                out[acct] = a
-        except KeyError:
-            pass
-    return out
+from avalon.roster_accounts import _roster      # noqa: E402
 
 
 def _tmux(*args):
@@ -2954,6 +3009,8 @@ def housekeeper():
         time.sleep(60)
         hk_t0 = time.monotonic()
         try:
+            with _lock:
+                _drain_queue()      # first: on a full disk the steps below may fail
             cfg, now = settings(), time.time()
             cur_hr = int(now // 3600)
             today_ = datetime.datetime.now(TZ).strftime('%Y-%m-%d')
@@ -2991,7 +3048,7 @@ def housekeeper():
                 # Preflight and verification of sign-ins (readiness.py), hourly; --after-deploy after a restart: blocked ones are checked at once
                 readiness.spawn('tick', *(['--after-deploy'] if not _maint.get('readiness_ran') else []))
                 _maint['readiness_ran'] = True
-            goal_idle_sweep(now)        # every minute, in its own thread: a slow model reply must not delay the self-repair
+            goal_idle_sweep(time.time())        # every minute, in its own thread: a slow model reply must not delay the self-repair. Not `now`: the steps above can take minutes
             self_heal()
             # 1. The browser on the virtual screen: close it if nobody watches and it is open longer than the set minutes (it stays signed in)
             pids = screen_browser_pids()
@@ -3018,6 +3075,8 @@ NEED_LOCAL_TOKEN = object()     # who(): direct local access without the right t
 def _deny(handler, user):
     """Local without the right token → 401; anything else (not signed in at Cloudflare, wrong Host) → 403. Gives no reason."""
     if user is NEED_LOCAL_TOKEN:
+        if local_session.wants_page(handler):       # a browser at a local install: say how to sign in
+            return local_session.page(handler)
         return handler._send(401, b'unauthorized', 'text/plain')
     if user == access.NOT_SET_UP:
         return handler._send(403, user.encode(), 'text/plain')
@@ -3095,8 +3154,8 @@ def grafana_proxy(handler, user):
     for k, v in handler.headers.items():
         if k.lower() in _GRAFANA_DROP:
             continue
-        if k.lower() == 'cookie':        # Grafana never gets Cloudflare's sign-in cookie
-            v = '; '.join(c for c in v.split(';') if c.strip() and not c.strip().startswith('CF_Authorization='))
+        if k.lower() == 'cookie':        # Grafana never gets a sign-in cookie
+            v = '; '.join(c for c in v.split(';') if c.strip() and not c.strip().startswith(('CF_Authorization=', local_session.COOKIE)))
             if not v:
                 continue
         fwd[k] = v
@@ -3159,13 +3218,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html)
 
-    def _send(self, code, body, ctype):
+    def _send(self, code, body, ctype, headers=()):
         body = edition.demo_body(body) if edition.DEMO else body
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
+        for name, value in headers:
+            self.send_header(name, value)
         try:
             self.end_headers()
             self.wfile.write(body)
@@ -3194,6 +3255,8 @@ class Handler(BaseHTTPRequestHandler):
             return ('test-owner@local', True)
         if edition.DEMO and PORT != 8790:      # demo mode (docs/demo-mode.md): local visitors see made-up data, read-only (do_POST / _other)
             return ('demo@local', True)
+        if local_session.signed_in(self):      # a local install: the browser that `avalon open` signed in is the owner
+            return (local_session.USER, True)
         # Local access needs a token that only this account can read: other accounts reach the port, but must not read handovers and memory
         got = self.headers.get(host_paths.LOCAL_TOKEN_HEADER) or ''
         try:
@@ -3470,13 +3533,16 @@ class Handler(BaseHTTPRequestHandler):
             if not TEST_MODE:     # a test site does not write to the real audit log
                 audit(user, 'quest.matrix', body if isinstance(body, dict) else {}, True, self.path.rsplit('/', 1)[1])
             return j(200, out)
-        if self.path != '/api/action':
+        new = self.path.startswith('/api/ui/')
+        if self.path != '/api/action' and not (new and edition.served(self.path)):     # hidden in this edition: 404 before any other answer
             return self._send(404, b'not found', 'text/plain')
         # Only the signed-in owner may write, never `local` (direct from this machine); requests from other sites are refused too
         if user == 'local':
             return j(403, {'ok': False, 'msg': f'Sign in through {SITE_HOST} to make changes.'})
         if self.headers.get('Origin') not in _origins() or self.headers.get('X-Avalon') != '1':
             return j(403, {'ok': False, 'msg': 'Blocked: unexpected origin.'})
+        if new:
+            return ui_routes.post(self, user, self.path, _ui_site())
         try:
             n = int(self.headers.get('Content-Length') or 0)
             if not 0 < n <= 65536:
@@ -3497,7 +3563,7 @@ class Handler(BaseHTTPRequestHandler):
                     msg, detail = ACTIONS[action](user, body)
             audit(user, action, detail, True, msg)
             _cache['t'] = 0
-            return j(200, {'ok': True, 'msg': msg, 'detail': detail if action.startswith('talk.') else None})
+            return j(200, {'ok': True, 'msg': msg, 'detail': detail if action.startswith('talk.') or action == 'memory.save' else None})
         except Bad as e:
             audit(user, action, {}, False, str(e))
             return j(400, {'ok': False, 'msg': str(e)})
@@ -3532,6 +3598,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/api/v1/'):
             return self._api_v1('GET')
         path, _, query = self.path.partition('?')
+        if path == '/open' and local_session.enabled():
+            return local_session.open_link(self, query)
         user, ok = self.who()
         if not ok:
             return _deny(self, user)
@@ -3653,16 +3721,8 @@ class Handler(BaseHTTPRequestHandler):
             body = readout.build(STATE_DIR, cfg if isinstance(cfg, dict) else {}, time.time())
             body['changes'] = settings_changes()
             return self._send(200, json.dumps(body, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
-        if path == '/api/quest-sky':       # the sky on the home page needs only a summary; age_s uses the host's clock, not the browser's
-            if user == 'local':                 # not signed in: no data and no error (204), so that the console stays clean
-                return self._send(204, b'', 'application/json')
-            board = read_json(f'{STATE_DIR}/quest-board.json')
-            sky = board.get('sky') if isinstance(board, dict) else None
-            at = board.get('updated_at') if isinstance(board, dict) else None
-            if not isinstance(sky, dict) or isinstance(at, bool) or not isinstance(at, (int, float)):
-                return self._send(503, b'{"error":"scheduler snapshot unavailable"}', 'application/json')
-            body = {'updated_at': at, 'age_s': max(0, int(time.time() - at)), 'sky': sky}
-            return self._send(200, json.dumps(body, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+        if path == '/api/quest-sky' or path.startswith(('/next/', '/api/ui/')):     # the new pages and their data (docs/new-pages.md)
+            return ui_routes.get(self, user, path, _ui_site())
         if path.startswith('/api/quest-request/'):
             if user == 'local':
                 return self._send(403, b'{"error":"sign in"}', 'application/json')
@@ -3765,7 +3825,7 @@ class Handler(BaseHTTPRequestHandler):
             if text is None:
                 self._send(404, b'not found', 'text/plain')
             else:
-                self._send(200, text.encode(), 'text/plain; charset=utf-8')
+                self._send(200, text.encode(), 'text/plain; charset=utf-8', [('X-Doc-Version', doc_version(text))])
         else:
             self._send(404, b'not found', 'text/plain')
 
@@ -3787,7 +3847,7 @@ if __name__ == '__main__':
     except PermissionError:
         if not TEST_MODE:                        # the rehearsal may not write in the state folder and signs in with its own test token
             raise
-    if not TEST_MODE and PORT == 8790 and not edition.DEMO:
+    if edition.runs_background(PORT, TEST_MODE):
         try:
             conductor_ledgers.prepare(STATE_DIR)
         except OSError:

@@ -48,6 +48,24 @@ class ParkReason(unittest.TestCase):
         _, st = self.park_via_climb('build output was empty')
         self.assertEqual(rescue.classify(st)[0], 'quota')
 
+    def test_a_tool_that_is_not_installed_is_not_out_of_quota(self):
+        gone = {'codex': 'not installed'}
+        with mock.patch('model_matrix.connections', return_value=({'claude': {}}, gone)):
+            act, st = self.park_via_climb('build output was empty')
+        self.assertNotIn('codex', act['reason'])
+        self.assertNotEqual(rescue.classify(st)[0], 'quota')   # nothing would ever give it quota: do not wait for it
+
+    def test_a_tool_with_a_damaged_sign_in_is_not_out_of_quota(self):
+        for why_not, named in (('not signed in', False), ('沒有登入或還沒檢查到', False), ('codex 額度已用 95%', True)):
+            with self.subTest(why_not):
+                row = {'agent': 'codex', 'modes': ['read', 'work'], 'installed': True, 'logged_in': None, 'ready': False, 'why_not': why_not}
+                path = os.path.join(rescue.paths.STATE, 'roster.json')
+                self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+                rescue.nightly.wjson(path, {'agents': [row]})
+                act, st = self.park_via_climb('build output was empty')
+                self.assertEqual('codex' in act['reason'], named)
+                self.assertEqual(rescue.classify(st)[0] == 'quota', named)
+
     def test_guard_and_crash_with_quota_note_not_rescued_as_quota(self):
         for why, cause in (('scope still failing after 2 round(s): tests removed without contract permission (removes_tests): test_foo', 'guard'),
                            ('build still failing after 2 round(s): build exited 1\nTraceback (most recent call last):', 'crash')):

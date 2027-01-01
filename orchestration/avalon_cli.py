@@ -6,7 +6,11 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 HERE in sys.path or sys.path.insert(0, HERE)
-import paths, quest_detail, requests, scheduler
+sys.dont_write_bytecode |= __name__ == '__main__'     # a stop on the next lines writes nothing
+import paths
+if __name__ == '__main__':
+    paths.stop_if_broken('avalon')       # before the other imports: they may read the paths too
+import quest_detail, requests, scheduler  # noqa: E402
 
 BACKLOG = None                       # None = scheduler.BACKLOG (tests point it at a fixture)
 # A new card's fields come from requests.CARD_FIELDS / CONTRACT_FIELDS (the one list submit and POST /api/v1/quests read), read at call
@@ -14,7 +18,7 @@ BACKLOG = None                       # None = scheduler.BACKLOG (tests point it 
 CLI_CARD_KEYS = ('origin', 'region', 'crew', 'crew_by', 'after')
 TOP_CREW = ('crew', 'crew_by')
 card_keys = lambda: tuple(k for k in requests.CARD_FIELDS if k != 'request_id') + CLI_CARD_KEYS  # noqa: E731
-new_contract_keys = lambda: tuple(k for k in requests.CONTRACT_FIELDS if k not in TOP_CREW)  # noqa: E731
+new_contract_keys = lambda: tuple(k for k in (*requests.CONTRACT_FIELDS, 'private_tests') if k not in TOP_CREW)  # noqa: E731
 EDIT_KEYS = ('title', 'note', 'priority', 'grade', 'brief', 'contract', 'goal', 'milestone', 'after')
 # A change to these fields is refused while the card is in one of these steps (the step reads that field).
 AFFECTS = {'contract.allowed_paths': ('build', 'scope', 'review'), 'contract.max_diff_lines': ('scope',), 'contract.verify': ('build', 'test', 'review'),
@@ -77,8 +81,17 @@ def _parse(f, *a):
     except (ValueError, TypeError):
         return None
 
+def _yaml():
+    try:
+        import yaml
+        return yaml
+    except ImportError:
+        raise Refused('YAML needs the PyYAML package, which this python3 does not have; write the card as JSON instead (docs/cli.md)') from None
+
 def events(quest=None, since=None, action=None):
     m, acts = re.fullmatch(r'(\d+)([smhd])', since or ''), set((action or '').split(',')) - {''}
+    if since and not m:
+        raise Refused(f'--since {since}: use a number and s, m, h or d, for example 30m or 2h')
     cut = time.time() - int(m.group(1)) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[m.group(2)] if m else None
     try:
         with open(_state('scheduler-actions.jsonl')) as f:
@@ -90,7 +103,7 @@ def events(quest=None, since=None, action=None):
 
 def quota():
     roster = quest_detail._read_json(_state('roster.json')) or {}
-    return [{'vendor': a.get('name') or a.get('id'), 'window': w.get('name'), 'used_pct': w.get('used_pct'),
+    return [{'vendor': a.get('agent') or a.get('name') or a.get('id'), 'window': w.get('name'), 'used_pct': w.get('used_pct'),
              'resets_at': w.get('resets_at'), 'checked_at': w.get('checked_at') or (a.get('quota') or {}).get('checked_at')}
             for a in roster.get('agents', []) for w in ((a.get('quota') or {}).get('windows') or [])]
 
@@ -128,7 +141,14 @@ def describe(qid):
 
 def _load(path):
     text = Path(path).read_text()
-    card = json.loads(text) if text.lstrip().startswith('{') else __import__('yaml').safe_load(text)
+    if text.lstrip().startswith('{'):
+        card = json.loads(text)
+    else:
+        yaml = _yaml()
+        try:
+            card = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise Refused(f'{path}: not valid YAML: {" ".join(str(e).split())}') from None
     if not isinstance(card, dict):
         raise Refused(f'{path}: not a card (expected a mapping)')
     return card
@@ -140,6 +160,8 @@ def _fields(card):
 def plan(card, qid=None):
     """→ {'problems': [...], 'changes': [{field, old, new}], 'target': id or None}. Writes nothing."""
     bad_pri = [{'path': 'priority', 'message': 'must be P0-P3', 'hint': 'e.g. P1'}] if card.get('priority') not in (None, *PRIORITIES) else []
+    if isinstance(c := card.get('contract'), dict) and not isinstance(c.get('private_tests'), (bool, type(None))):
+        bad_pri.append({'path': 'contract.private_tests', 'message': 'must be a bool', 'hint': 'fix the type or leave it out'})
     if qid is None:
         keys, ckeys = card_keys(), new_contract_keys()
         c = card.get('contract') if isinstance(card.get('contract'), dict) else {}
@@ -147,7 +169,7 @@ def plan(card, qid=None):
         probs += [{'path': f'contract.{k}', 'message': 'not a contract field for a new card', 'hint': f'use {", ".join(ckeys)}'}
                   for k in sorted(set(c) - set(ckeys))]
         probs += [{'path': f'contract.{k}', 'message': f'must be a {requests.CONTRACT_FIELDS[k][0]}', 'hint': 'fix the type or leave it out'}
-                  for k, v in c.items() if k in ckeys and v is not None and not requests.type_ok(requests.CONTRACT_FIELDS[k][0], v)]
+                  for k, v in c.items() if k in requests.CONTRACT_FIELDS and k in ckeys and v is not None and not requests.type_ok(requests.CONTRACT_FIELDS[k][0], v)]
         probs += [{'path': k, 'message': 'required', 'hint': 'add it'} for k in ('title', 'note', 'origin') if not card.get(k)]
         if 'allowed_paths' not in c:    # requests.submit would guess the scope from the text and may find none; the CLI never guesses
             probs.append({'path': 'contract.allowed_paths', 'message': 'required', 'hint': 'list the files or directories the card may change'})
@@ -332,6 +354,43 @@ def uninstall(purge=False, yes=False, ask=None):
         os.rmdir(root)
     return {'removed': removed, 'kept': kept}
 
+def _site_can_open(port):
+    """Whether the running site answers /open without a code with its sign-in page (local_session.page)."""
+    import http.client
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    try:
+        c.request('GET', '/open')
+        return b'<code>avalon open' in c.getresponse().read(8192)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        c.close()
+
+def open_board(port=None, revoke=False):
+    """Print a link that signs a browser in to the site of this install, and open it on a desktop (hub-web/avalon/local_session.py)."""
+    sys.path.append(os.path.join(os.path.dirname(HERE), 'hub-web'))
+    from avalon import local_session
+    if not local_session.enabled():
+        raise Refused('avalon open is only for a local install without a sign-in service (docs/security-model.md)')
+    if revoke:
+        local_session.revoke()
+        return print('All browser sessions of this install have ended.')
+    port = port or __import__('doctor').probe_site_port()
+    try:
+        paths.local_token(port=port)            # only asks who listens: a link must not go to the program of another account
+    except paths.SiteDown:
+        raise Refused(f'nothing listens on 127.0.0.1:{port}; avalon doctor says how to start the site')
+    if not _site_can_open(port):                # e.g. a site that still runs the code from before an update: its answer to the link is a bare 401
+        raise Refused(f'the site on 127.0.0.1:{port} does not know avalon open; it probably still runs an older version. Restart it, then try again: '
+                      'run install.sh again, or stop the site and start it by hand (docs/install.md)')
+    link = f'http://127.0.0.1:{port}/open?code={local_session.new_code()}'
+    print(f'{link}\nThis link works once, for two minutes. Do not share it: it gives full use of the board.', flush=True)
+    mac = os.uname().sysname == 'Darwin'
+    tool = shutil.which('open' if mac else 'xdg-open')
+    if tool and not os.environ.get('SSH_CONNECTION') and (mac or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        with contextlib.suppress(OSError):
+            subprocess.Popen([tool, link], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
 def _short(v, n=60):
     s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
     return s if len(s) <= n else s[:n - 1] + '…'
@@ -340,7 +399,7 @@ def emit(obj, fmt, cols=(), wide=()):
     if fmt == 'json':
         return print(json.dumps(obj, ensure_ascii=False, indent=1, default=str))
     if fmt == 'yaml':
-        return print(__import__('yaml').safe_dump(obj, allow_unicode=True, sort_keys=False, default_flow_style=False).rstrip())
+        return print(_yaml().safe_dump(obj, allow_unicode=True, sort_keys=False, default_flow_style=False).rstrip())
     if not isinstance(obj, list):
         return print('\n'.join(f'{k}: {_short(v, 200)}' for k, v in obj.items() if v not in (None, [], {}, '')))
     cols = list(cols) + (list(wide) if fmt == 'wide' else [])
@@ -375,6 +434,9 @@ def _main(argv=None):
     u = sub.add_parser('uninstall')
     u.add_argument('--yes', '-y', action='store_true', help='do not ask before uninstalling')
     u.add_argument('--purge', '--all', action='store_true', help='also remove settings and state')
+    o = sub.add_parser('open', help='open the board of a local install in the browser')
+    o.add_argument('--port', type=int, help='port of the site (default: the installed one)')
+    o.add_argument('--revoke', action='store_true', help='end all browser sessions')
     a = ap.parse_args(argv)
     fmt, quest_res = a.output, a.resource in ('quests', 'q', 'quest') if a.verb == 'get' else False
     try:
@@ -384,6 +446,8 @@ def _main(argv=None):
                 return emit(res, fmt) if fmt in ('json', 'yaml') else print('nothing changed')
             kept = [f'kept settings and state ({len(res["kept"])}; pass --purge to remove):', *(f'  {p}' for p in res['kept'])] if res['kept'] else ['kept: none']
             return print('\n'.join([f'removed ({len(res["removed"])}):', *(f'  {p}' for p in res['removed']), *kept]))
+        if a.verb == 'open':
+            return open_board(a.port, a.revoke)
         if quest_res and not a.id:
             return emit(quests(a.state, a.priority, a.l), fmt, ('id', 'priority', 'state', 'step', 'title'), ('grade', 'chain', 'run'))
         if quest_res:

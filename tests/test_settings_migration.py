@@ -53,14 +53,15 @@ class MatrixMigrationTest(unittest.TestCase):
         mm.clear_cell('dev', 'claude')
         mm.set_auto(auto=True, goal='quality')
         mm.write_tuned({'simple': {'claude': {'role': 'fast', 'effort': None}}}, 'quality')
-        mm.main(['set', 'simple', 'claude', 'none'])
+        with patch.dict(os.environ, {'AVALON_ACTOR': 'sam'}):
+            mm.main(['set', 'simple', 'claude', 'none'])
         self.assertEqual(mm.reset_mine(), 1)
         self.assertEqual(log(self.root)[::-1], [
             'owner: set dev/claude to strong/low',
             'owner: clear dev/claude (was strong/low)',
             'owner: set auto on, goal quality',
             'ai: tune: auto tune (quality): simple/claude=fast',
-            'owner via cli: set simple/claude to none',
+            'sam via cli: set simple/claude to none',
             'owner: reset mine, cleared 1 cell(s): simple/claude'])
         self.assertEqual(mm.cell('simple', 'claude')['layer'], 'tuned')
         self.assertEqual(sorted(p.name for p in self.state.iterdir() if p.suffix == '.json'), [])

@@ -4,7 +4,7 @@ import json, os, shutil, subprocess, sys, tempfile, unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import cpu_queue, deploy_guard, paths, quest_runner as qr, scheduler, site_restart, test_loops
+import cpu_queue, deploy_guard, paths, quest_runner as qr, scheduler, site_restart, test_loops, test_sandbox
 
 NOW = 1_000_000
 
@@ -24,6 +24,7 @@ class SiteRestart(unittest.TestCase):
             self.assertIsNotNone(slot)
             st.update(log=os.path.join(state, f'{len(self.launched)}.log'), pid=_util.NO_PID + 4242, step_started=now)
             self.launched.append(cmd)
+            self.cwd = cwd
         for p in (mock.patch.dict(os.environ, {'AVALON_STATE': state}), mock.patch.object(qr, 'MAIN', self.repo),
                   mock.patch.object(qr, '_proj', lambda st: self.proj), mock.patch.object(qr, 'launch', launch),
                   mock.patch.object(qr, '_alive', return_value=True), mock.patch.object(qr, '_sweep'),
@@ -85,6 +86,27 @@ class SiteRestart(unittest.TestCase):
         for sha in shas:
             self.assertIn(sha, row['reason'])
         self.assertEqual((self.tick(), len(self.launched)), ([], 1))
+
+    def test_a_refused_suite_restarts_nothing_and_says_why(self):
+        self.commit('orchestration/a.py', 'a = 2\n')                          # no full pass for this tree: the suite runs first
+        with mock.patch.object(qr, 'main_copy', return_value=(self.repo, None)):
+            self.tick()
+        self.assertEqual(self.launched, [['tests/run.sh']])
+        path = site_restart._path(site_restart.KEY)
+        with open(path) as f:
+            st = json.load(f)
+        with open(path, 'w') as f:
+            json.dump(dict(st, sandbox='refused: made-up reason'), f)
+        row, = self.end(test_sandbox.REFUSED, '[sandbox] NOT RUN: made-up reason\n')
+        self.assertIn('failed (not run, refused by the sandbox: made-up reason)', row['reason'])
+        self.assertEqual((row['also_rolled_back'], len(self.launched)), ([], 1))
+
+    def test_the_suite_that_the_deploy_script_ran_is_noted(self):
+        self.merge()
+        self.tick()
+        self.end(0, 'phase: tests running\n[sandbox] partial: made-up reason\n[sandbox] isolated: by a test\n')
+        with open(site_restart._path(site_restart.KEY)) as f:
+            self.assertEqual(json.load(f)['sandbox'], 'partial: made-up reason')
 
     def test_once_even_when_the_site_did_not_write_its_record(self):
         self.merge()
@@ -155,11 +177,50 @@ class SiteRestart(unittest.TestCase):
         self.assertEqual(self.launched, [])
         os.close(slot)
         self.tick()
-        self.assertEqual(self.launched, [['tests/run.sh']])
+        self.assertEqual((self.launched, self.cwd), ([['tests/run.sh']], os.path.join(paths.WORKTREES, 'main-site-restart')))
+        self.assertTrue(os.path.exists(self.cwd + '/orchestration/a.py'))
         with open(json.load(open(site_restart._path(site_restart.KEY)))['log'] + '.tree', 'w') as f:
             f.write(test_loops.tree(self.repo))
         self.assertEqual(self.end(0), [])
+        self.assertFalse(os.path.exists(os.path.join(paths.WORKTREES, 'main-site-restart')))
+        self.assertEqual(self.cwd, self.repo + '/hub-web')                     # the deploy script itself stays in the main folder
         self.assertEqual((len(self.launched), self.launched[1][1][:len(test_loops.TREE_ENV)]), (2, test_loops.TREE_ENV))
+
+    def edit(self, text='#!/bin/bash\n# edited\n'):       # a tracked file that the site has not loaded
+        with open(self.repo + '/hub-web/deploy.sh', 'w') as f:
+            f.write(text)
+
+    def waiting(self):
+        with open(site_restart._path(site_restart.KEY)) as f:
+            return json.load(f).get('waiting')
+
+    def test_uncommitted_change_waits_and_holds_no_merges(self):
+        self.merge()
+        self.edit()
+        self.assertEqual((self.tick(), self.tick(), self.launched), ([], [], []))
+        self.assertIn('the main checkout has uncommitted changes: hub-web/deploy.sh;', self.waiting())
+        self.assertFalse(site_restart.running())
+        self.addCleanup(cpu_queue.drop, 'q1')
+        cpu_queue.claim(None, 'q1', 0, 'P0', None, self.t)
+        self.assertTrue(cpu_queue.may_take('q1', now=self.t))
+        cpu_queue.drop('q1')
+        self.edit('#!/bin/bash\n')
+        self.tick()
+        self.assertEqual((len(self.launched), self.waiting()), (1, None))
+
+    def test_change_made_while_the_suite_runs_waits_and_the_suite_is_not_repeated(self):
+        self.commit('orchestration/a.py', 'a = 2\n')
+        self.tick()
+        self.assertEqual(self.launched, [['tests/run.sh']])
+        with open(json.load(open(site_restart._path(site_restart.KEY)))['log'] + '.tree', 'w') as f:
+            f.write(test_loops.tree(self.repo))
+        self.edit()
+        self.assertEqual((self.end(0), self.tick(), len(self.launched)), ([], [], 1))
+        self.assertIn('hub-web/deploy.sh', self.waiting())
+        self.edit('#!/bin/bash\n')
+        self.tick()
+        self.assertEqual((len(self.launched), self.launched[1][-1]), (2, self.repo + '/hub-web/deploy.sh'))
+        self.assertIn(test_loops.TREE_ENV, self.launched[1][1])                # deploy.sh gets the pass, so it runs no suite itself
 
     def test_failed_suite_restarts_nothing_until_the_code_changes(self):
         self.commit('orchestration/a.py', 'a = 2\n')
@@ -172,6 +233,50 @@ class SiteRestart(unittest.TestCase):
         self.commit('tests/test_a.py', 'fixed = 1\n')
         self.tick()
         self.assertEqual(self.launched, [['tests/run.sh']] * 2)
+
+    def test_a_suite_cut_off_by_the_limit_is_tried_once_more(self):
+        cut = '....Timeout (0:14:40)!\nThread 0x1 (most recent call first):\n'
+        for n, (rc, text) in enumerate(((1, cut), (124, ''), ('timeout', ''))):
+            self.commit('orchestration/a.py', f'a = {n + 2}\n')              # new code: one more try again
+            before = len(self.launched)
+            self.tick()
+            with mock.patch.object(qr, 'poll', return_value=rc):
+                first, = self.end(1, text)
+                self.tick()
+                second, = self.end(1, text)
+            self.assertEqual((first['action'], second['action']), ('wait', 'site-restart-failed'))
+            for row in (first, second):
+                self.assertIn(f'the full suite on main did not finish in {qr.TEST_S} s', row['reason'])
+                self.assertNotIn('failed', row['reason'])
+            self.assertEqual((self.tick(), len(self.launched) - before), ([], 2))
+
+    def test_a_cut_off_run_with_a_failed_test_is_not_tried_again(self):
+        self.commit('orchestration/a.py', 'a = 2\n')
+        self.tick()
+        row, = self.end(1, 'FAIL: test_a (x.Y)\nTimeout (0:14:40)!\n')
+        self.assertEqual((row['action'], self.tick(), len(self.launched)), ('site-restart-failed', [], 1))
+        self.assertIn('the full suite on main failed (1)', row['reason'])
+
+    def test_a_failure_mark_before_the_cut_is_a_failed_test(self):
+        tail = 'Timeout (0:14:40)!\nThread 0x1 (most recent call first):\n'
+        marks = ('F', 'E', '..F', '..E..s', 'F..', '..F.a line from a test\n....', '..F\nnote\n', 'some outputE')
+        for n, mark in enumerate(marks):
+            self.commit('orchestration/a.py', f'a = {n + 2}\n')
+            before = len(self.launched)
+            self.tick()
+            row, = self.end(1, mark + tail)
+            self.assertEqual((row['action'], self.tick(), len(self.launched) - before), ('site-restart-failed', [], 1), mark)
+            self.assertIn('the full suite on main failed (1)', row['reason'])
+
+    def test_no_copy_for_the_suite_is_tried_once_more_and_is_no_failed_suite(self):
+        self.commit('orchestration/a.py', 'a = 2\n')
+        with mock.patch.object(qr, '_detached_wt', return_value=('/x', 'disk full')):
+            self.assertEqual(self.tick(), [])
+            row, = self.tick()
+            self.assertEqual(self.tick(), [])
+        self.assertEqual((row['action'], self.launched), ('site-restart-failed', []))
+        self.assertIn('environment problem, no temporary work copy', row['reason'])
+        self.assertNotIn('suite', row['reason'])
 
     def test_site_that_does_not_come_back_takes_the_merges_back(self):
         deploy_guard.write_last(self.git('rev-parse', self.first), [], now=NOW)

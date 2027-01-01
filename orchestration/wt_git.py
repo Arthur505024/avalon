@@ -113,8 +113,14 @@ def run(d, *args, conf=(), repo=None, runner=None, **kw):
 
 
 def commit(d, repo, folder, message):
-    """Commit what changed below folder in the work copy d; nothing changed is fine. Returns the exit code."""
-    r = run(d, 'add', '-A', '--', folder, repo=repo)
+    """Commit what changed below folder in the work copy d, without new files that only a tool left behind. Nothing changed is fine. Returns the
+    exit code."""
+    from test_sandbox import but_leftovers          # it imports this module
+    r = run(d, 'ls-files', '--', folder, repo=repo)
+    if r.returncode == 0 and r.stdout:              # without a tracked file there, add -u is an error
+        r = run(d, 'add', '-u', '--', folder, repo=repo)
+    if r.returncode == 0:
+        r = run(d, 'add', '-A', '--', *but_leftovers(folder), repo=repo)
     if r.returncode == 0:
         r = run(d, 'diff', '--cached', '--quiet', repo=repo)
         if r.returncode == 1:

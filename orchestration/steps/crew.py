@@ -10,7 +10,8 @@ USAGE_BLOCK = re.compile(r'^\S+ 額度已用 \S+%$')
 
 def _not_dispatchable(vendor, now=None):
     """Paused, not installed or not signed in -> the reason. No field ready, or no roster = not known, does not block.
-    Too much usage also sets ready to false, but that is a normal floor and does not count here (it neither stops nor moves a fix round)."""
+    Too much usage also sets ready to false, but that is a normal floor and does not count here (it neither stops nor moves a fix round).
+    A pause counts only while exhausted.json has it: the roster can still name one that is over. That text hides a check after sign-in, so ask it."""
     try:
         if until := R._exhausted_until(vendor, now):
             return f'{vendor} is not dispatchable now: paused by dispatch until {R._taipei(until)} after a quota-exhausted error'
@@ -25,6 +26,9 @@ def _not_dispatchable(vendor, now=None):
             return f'{vendor} is {why}'
         x = next((a for a in roster.get('agents') or [] if isinstance(a, dict) and a.get('agent') == vendor), None)
         if isinstance(x, dict) and x.get('ready') is False and not USAGE_BLOCK.match(x.get('why_not') or ''):
+            import decide
+            if decide.PAUSE_BLOCK.match(x.get('why_not') or ''):
+                return None if decide.verified_ok(vendor) else f'{vendor} is not dispatchable now: {decide.verified_why(vendor)}'
             return f'{vendor} is not dispatchable now: {x.get("why_not") or "not ready"}'
     except Exception:
         return None

@@ -74,7 +74,15 @@ Read this before you rely on it.
   event says `escalate … files outside allowed_paths`.
 - A card that already used its grade step, or already has the highest live grade (`heavy`), is parked instead.
 - Outside the contract, some paths are refused whatever the grade: `.env` files, key and credential files, `policies/`, `.claude/`, `AGENTS.md`,
-  `CLAUDE.md` and a few more (`FORBIDDEN_PATHS` in `orchestration/heal.py`).
+  `CLAUDE.md` and a few more (`FORBIDDEN_PATHS` in `orchestration/heal.py`). Upper and lower case count as the same here, because many disks open
+  `.Claude/` when asked for `.claude/`.
+- Git hooks that you keep in the repository are refused in the same way, because a merge starts them [outside the sandbox](security-model.md#git-hooks-of-your-project):
+  every file below `core.hooksPath` of the registered folder and, without that setting too, `.husky/`, `.githooks/`, `.lefthook/`, and the settings files
+  of lefthook and pre-commit at the top. Such a card is parked, also when a pattern or a folder in `allowed_paths` covers the file. To change a hook,
+  write the exact name of the file in `allowed_paths`. A card from the API can never change one.
+  Avalon asks this again right before the merge, because `core.hooksPath` can change while a card is under way.
+- File names are compared as they are, also with accents, spaces or line breaks. A file outside the contract whose name is not valid UTF-8 parks
+  the card, because a contract cannot name it. Such a byte is written with its number, for example `�[FF]`, also in the text for the review.
 - Cards opened through the [API](api/README.md) do not get the raise. They park.
 
 So the contract limits a small card, and it tells you when a card went outside. It is not a permission system. If a file must never change,
@@ -102,7 +110,10 @@ from the same vendor are more likely to miss the same thing.
 - The reviewer gets the title, `done_when` and the change, and can read the work copy. It does not see the builder's
   conversation.
 - A rejection has to name a concrete input, a file with a line, and the wrong result. The second review only checks the first list.
-- A diff over 60,000 characters is shortened by leaving out whole files. The card records which.
+- A diff over 60,000 characters is shortened by leaving out whole files. The prompt names them, and the card records which.
+- Programs and text are always shown as text, and their lines count for `max_diff_lines`, even when Git takes the file for binary because of a zero
+  byte or a line in `.gitattributes`. Avalon knows them by their name, a first line that starts with `#!`, or the executable bit. Any other file
+  that Git takes for binary, such as an image or a font, is named with its size and counts no lines.
 - A review without a verdict counts as a reviewer failure, not as an approval. Another reviewer is tried.
 
 Details: [Review](review.md).
@@ -125,10 +136,10 @@ Each retry is a real model call. See [Costs and quota](costs-and-quota.md).
 
 ## Where the work lands
 
-- Projects use `integration: local` unless you say otherwise. Avalon merges into the repository folder you registered, in **whatever branch
-  is checked out there**. Keep that folder on the default branch and without uncommitted changes, or register a separate clone.
+- Projects use `integration: local` unless you say otherwise. Avalon merges into the repository folder you registered, into the project's
+  **`default_branch`**. While another branch is checked out there, or a tracked file has uncommitted changes, the card waits and the folder is left alone. So register a separate clone.
 - With `integration: remote_branch`, Avalon pushes `avalon/wt-…` to your remote and waits. You open and merge the pull request. Avalon never
-  merges in this mode. See [Projects](settings/projects.md#integration-modes).
+  merges in this mode, but a card waits for the folder in the same way. See [Projects](settings/projects.md#integration-modes).
 - Commits are made as `avalon <avalon@localhost>`. Set `AVALON_GIT_NAME` and `AVALON_GIT_EMAIL` for the scheduler to change that. The message names only the files, for example `Edit cart.py (+1 -0)`.
 
 ## What is recorded

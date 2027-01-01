@@ -239,7 +239,7 @@ const fin = page => page.evaluate(() => { const f = document.querySelector('#pop
       tags: nodes.slice(0, 2).map(n => n.querySelector('.tag').textContent), kinds: nodes.map(n => n.querySelector('.card').className), lines: nodes.map(n => n.querySelector('.m').textContent),
       bars: map.querySelectorAll('.mbar').length, nodeH: Math.round(r(nodes[0].querySelector('.i')).height) + 'px', wait: getComputedStyle(nodes[3].querySelector('.card')).opacity,
       svg: map.querySelectorAll('svg, path').length, modes: p.querySelectorAll('.mapmode, [data-mode]').length, inside: r(nodes[nodes.length - 1]).right <= r(map).right + 1 && map.scrollWidth <= map.clientWidth + 1,
-      order: ['Shared brief checker', 'What this is', 'Why', 'What will be done', 'You will see', 'Scope', '全部子卡回來後', 'Technical record'].map(x => t.indexOf(x)), acts: p.querySelectorAll('.acts .btn').length,
+      order: ['Shared brief checker', 'What this is', 'Why', 'What will be done', 'You will see', 'Scope', 'When all child cards are back', 'Technical record'].map(x => t.indexOf(x)), acts: p.querySelectorAll('.acts .btn').length,
       escaped: !map.querySelector('.t b'), sideways: box.scrollWidth - box.clientWidth}; });
   out.mapLights = await lights(page, {node: '#pop .map .node[data-n="k3aaaaaa"] .card', mother: '.card.mother[data-id="m1aaaaaa"]'});
   // pointing at a node: the cards before and after it stay lit, the rest go dim
@@ -436,18 +436,18 @@ class MothershipInBrowser(unittest.TestCase):
 
     def test_final_check_node_shows_its_four_states(self):
         f = self.out['final']
-        self.assertEqual((f['waiting']['text'], f['waiting']['node'], f['waiting']['opacity'], f['waiting']['words']), ('waits for 3 cards', 'card fin silver', '0.7', '全部子卡回來後,系統會照'))
+        self.assertEqual((f['waiting']['text'], f['waiting']['node'], f['waiting']['opacity'], f['waiting']['words']), ('waits for 3 cards', 'card fin silver', '0.7', 'When all chi'))
         self.assertEqual((f['checking']['text'], f['checking']['node'], f['checking']['opacity']), ('checking what you will see', 'card fin silver flt p-pulse c-violet', '1'))
         self.assertIn('checking', f['checking']['mother'].split())
         self.assertEqual((f['checking']['scan'], f['checking']['line'], f['checking']['lane']), ('scan', 'Final check · checking what you will see', 'build'))
         self.assertEqual(f['checking']['look'], f['waiting']['look'])        # same card in SLOT: plates, size and frame unchanged
-        self.assertTrue(f['checking']['words'].startswith('正在檢查'))
+        self.assertTrue(f['checking']['words'].startswith('Checking now'))
         self.assertEqual((f['failed']['text'], f['failed']['line'], f['failed']['lane']), ('failed · a fix card was added', 'Final check failed · a fix card was added', 'queue'))
         self.assertEqual((f['failed']['segs'], f['failed']['stripe']), (['done'] * 5 + ['fix'], True))
-        self.assertTrue(f['failed']['words'].startswith('沒過'))
+        self.assertTrue(f['failed']['words'].startswith('Not passed'))
         self.assertEqual((f['passed']['text'], f['passed']['node'], f['passed']['opacity']), ('passed · everything is live', 'card fin silver passed', '1'))
         self.assertEqual((f['passed']['lane'], f['passed']['line']), ('live', 'all 5 cards are live · final check passed'))
-        self.assertTrue(f['passed']['words'].startswith('已通過'))
+        self.assertTrue(f['passed']['words'].startswith('Passed.'))
         words = ' | '.join(self.out['finalWords'])
         for said in ('M1AA has all its cards back. Final check:', 'M1AA final check failed.', 'M1AA passed its final check and is live.'):
             self.assertIn(said, words)

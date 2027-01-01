@@ -91,7 +91,7 @@ class Quests(Base):
 
     def test_each_validation_error_has_path_message_hint(self):
         cases = {'request_id': body(request_id='bad id'), 'title': body(title=''), 'priority': body(priority='P9'),
-                 'grade': body(grade='huge'), 'project': body(project='nope'), 'brief': body(brief=None),
+                 'grade': body(grade='huge'), 'brief': body(brief=None),
                  'brief.what': body(brief=dict(BRIEF, what='edit health.py')), 'contract': body(contract=None),
                  'contract.done_when': body(contract={'allowed_paths': ['hub-web/a.py'], 'verify': 'tests/run.sh'}),
                  'contract.allowed_paths': body(contract={'done_when': 'x', 'allowed_paths': ['../x'], 'verify': 'tests/run.sh'}),
@@ -187,6 +187,48 @@ class Quests(Base):
         with patch.object(api_v1.projects, 'get', return_value={'test': 'tests/run.sh'}):
             self.assertEqual(self.call(b=body(project='other'))[1]['message'], 'this token may not open quests for project other')
         self.assertFalse(os.path.exists(self.ctx['backlog']))
+
+    def test_answers_before_a_create_name_the_tokens_projects_and_no_other(self):
+        dry = '/api/v1/quests?dry_run=1'
+        outside = body(contract=dict(body()['contract'], allowed_paths=['docs/x.md']))
+        self.assertEqual(self.call(b=outside)[1]['projects'], ['core'])
+        self.assertEqual(self.call(b=body(extra=1))[1]['projects'], ['core'])                  # no project named: the caller may need one
+        self.assertNotIn('projects', self.call(b=body(extra=1, project='core'))[1])
+        self.assertNotIn('projects', self.call(path=dry)[1])                                   # one project, and it fits: nothing to choose
+        known = {'core': api_v1.projects.get('core'), 'shop': api_v1.projects.get('core'), 'private-client': api_v1.projects.get('core')}
+        shop = tk.create('s', ['quests:create'], {'shop': ['hub-web/']}, path=self.ctx['tokens'])[1]
+        both = tk.create('b', ['quests:create'], {'shop': ['hub-web/'], 'core': ['hub-web/']}, path=self.ctx['tokens'])[1]
+        with patch.object(api_v1.projects, 'load', lambda *a: known):
+            code, out = self.call(secret=shop)
+            self.assertEqual((code, out), (403, {'error': 'not_allowed', 'message': 'this token may not open quests for project core', 'projects': ['shop']}))
+            self.assertEqual(self.call(path=dry, secret=both)[1]['projects'], ['core', 'shop'])
+            self.assertNotIn('projects', self.call(path=dry, b=body(project='shop'), secret=both)[1])
+            self.assertNotIn('private-client', json.dumps(self.call(b=body(project='private-client'), secret=both)[1]['projects']))
+        owner = api_v1.create(self.ctx, outside, None, dry=True)[1]
+        self.assertNotIn('projects', owner)
+
+    def test_project_outside_the_token_is_refused_before_any_rule_names_its_settings(self):
+        known = {'core': dict(api_v1.projects.get('core'), test='core check'), 'shop': dict(api_v1.projects.get('core'), test='make check'),
+                 'private-client': dict(api_v1.projects.get('core'), test='sh private.sh')}
+        shop = tk.create('s', ['quests:create'], {'shop': ['hub-web/']}, path=self.ctx['tokens'])[1]
+        wrong = dict(body()['contract'], verify='guess')
+        with patch.object(api_v1.projects, 'load', lambda *a: known):
+            for named in ({'project': 'private-client'}, {'project': 'no-such-one'}, {'project': None}, {'project': ['shop']}, {}):     # known or not: the same answer
+                code, out = self.call(b=body(contract=wrong, extra=1, **named), secret=shop)
+                self.assertEqual((code, out['error'], out['projects']), (403, 'not_allowed', ['shop']), named)
+                self.assertNotIn('private.sh', json.dumps(out))
+                self.assertNotIn('core check', json.dumps(out))
+            code, out = self.call(b=body(contract=wrong, project='shop'), secret=shop)
+            self.assertEqual((code, [e.get('values') for e in out['errors']]), (422, [['make check']]))
+            code, out = api_v1.create(self.ctx, body(project='no-such-one'), None)
+            self.assertEqual((code, out['errors'][0]['path']), (422, 'project'))
+
+    def test_conflict_of_an_unnamed_project_names_the_tokens_projects(self):
+        self.call()
+        both = tk.create('b', ['quests:create'], {'shop': ['hub-web/'], 'core': ['hub-web/']}, path=self.ctx['tokens'])[1]
+        code, out = self.call(secret=both)
+        self.assertEqual((code, out['error'], out['projects']), (409, 'request_id_conflict', ['core', 'shop']))
+        self.assertNotIn('projects', self.call(b=body(project='core'), secret=both)[1])
 
     def test_credentials(self):
         self.assertEqual(self.call(secret='avk_nope_x')[0], 401)

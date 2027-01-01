@@ -203,7 +203,7 @@ class Rescue(unittest.TestCase):
         with mock.patch.object(scheduler, 'BACKLOG', self.backlog):
             out = rescue.status(NOW)
         self.assertIn('0/6', out)
-        self.assertIn('s | transient | 會救:是', out)
+        self.assertIn('s | transient | will resume: yes', out)
         err = io.StringIO()
         with mock.patch.object(scheduler, 'BACKLOG', self.backlog), mock.patch.object(scheduler, 'load_config', return_value=CFG), \
              mock.patch.object(scheduler, 'build_snapshot', return_value={'now': NOW, 'quests': [], 'running': [], 'quota_ok': {}}), \

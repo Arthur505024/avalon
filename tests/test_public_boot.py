@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 
 import demo
@@ -105,7 +107,7 @@ if 'BOOT_READY_FD' in os.environ:
 
     server.ThreadingHTTPServer = PipeServer if 'BOOT_HTTP_PIPES' in os.environ else ListeningServer
 '''
-# The background sweep starts only on the default port, which may be in use here: load the site as on 8790 and run two rounds, no waiting
+# The background sweep also starts on other ports of an installed copy; 8790 may be in use here: load the site as on 8790 and run two rounds, no waiting
 SWEEP = '''import importlib.util, sys
 sys.path.insert(0, 'hub-web')
 spec = importlib.util.spec_from_file_location('server', 'hub-web/server.py')
@@ -196,6 +198,7 @@ class PublicBoot(unittest.TestCase):
                 self.fail(f'{path}: {exc}\n{self.output()}')
             finally:
                 conn.close()
+        request.port, request.pipes = port, pipes
         return request
 
     def check_pages(self, get):
@@ -228,6 +231,34 @@ class PublicBoot(unittest.TestCase):
         for rel in ('hub-web/index.html', 'hub-web/avalon/vault_glue.py', 'orchestration/reboot.py', 'orchestration/improve.py', 'orchestration/paths_host.py',
                     'orchestration/schedules_host.json'):
             self.assertNotIn(rel, self.files)
+
+    def test_a_file_that_was_left_out_has_no_class_page_or_link(self):
+        """The list of classes in the copy has only the public groups, so the path of a file that was left out can match a default one."""
+        known = ['hub-web/index.html', 'hub-web/vault.html', 'hub-web/screen.html', 'hub-web/avalon/vault_glue.py', 'orchestration/reboot.py', 'orchestration/improve.py',
+                 'hub-web/reviews/x.md', 'docs/x.md']
+        listed = subprocess.run(['git', '-C', _util.CORE, 'ls-files', '-z'], capture_output=True, text=True, check=True).stdout.split('\0')[:-1]
+        gone = sorted({*known, *(p for p in listed if not os.path.exists(os.path.join(self.tree, p)))} - {'backlog/tasks.json', 'reference/agents.json'})     # an install has its own
+        by_rule = public_export.classes(json.loads(self.files[public_export.OWNERS_FILE][1]), known)
+        self.assertNotIn('private', by_rule.values())           # so the rules alone would show them
+        ask = ("import json, sys; sys.path[:0] = ['hub-web', 'orchestration']; from avalon import edition as e\n"
+               "print(json.dumps([[p for p in json.load(sys.stdin) if e.public_file(p) or e.doc_ok(p) or e.served_source(p)], e.public_file('hub-web/quest.html'), e.ROUTES]))")
+        r = subprocess.run([sys.executable, '-c', ask], cwd=self.tree, env=dict(self.env, AVALON_EDITION='public'), input=json.dumps(gone), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        shown, page, routes = json.loads(r.stdout)
+        self.assertEqual((shown, page), ([], True))
+        self.install()
+        owner = 'p' * 32
+        get = self.run_site('installed-site-left-out', lambda: {'X-Avalon-Test': owner}, AVALON_TEST_OWNER=owner)      # signed in: the token may not read documents
+        closed = [route.rstrip('*') for route, rel in routes if rel in gone and '#' not in route]
+        self.assertTrue({'/vault', '/api/vault', '/screen'} <= set(closed))
+        for path in closed + ['/api/doc?id=' + urllib.parse.quote(p) for p in gone if p.endswith('.md')]:
+            self.assertEqual(get(path)[0], 404, path)
+        self.assertEqual([d['id'] for d in json.loads(get('/api/state')[2])['docs'] if d['id'] not in self.files], [])
+        for path in ('/quests/', '/talk', '/grail', '/next/kit'):
+            code, _, body = get(path)
+            links = set(re.findall(r'<a\b[^>]*\bhref="(/[\w/-]*)["#?]', body))
+            self.assertEqual((code, bool(links), [x for x in links if get(x)[0] == 404]), (200, True, []), path)
+            self.assertNotIn('href="/#', body)
 
     def test_demo_commands(self):
         readme = Path(self.tree, 'docs', 'demo-mode.md').read_text(encoding='utf-8')
@@ -322,6 +353,35 @@ elif 'show' in sys.argv:
             self.assertEqual((code, body), (404, 'not available in this edition'), action)
         self.assertNotIn('Traceback', self.output())
         self.assertEqual(Path(self.log).read_text(encoding='utf-8'), '', 'opened files outside the exported tree')
+
+    def test_avalon_open_signs_a_browser_in(self):
+        folder, token = self.install()
+        request = self.run_site('installed-site-browser')
+
+        def avalon_open(*args):
+            run = ['orchestration/avalon_cli.py']
+            if request.pipes:                           # no TCP here: the command cannot ask the running site
+                run = ['-c', 'import sys; sys.path.insert(0, "orchestration"); import avalon_cli as a; a._site_can_open = lambda p: True; sys.exit(a.main())']
+            r = subprocess.run([sys.executable, *run, 'open', *args], cwd=self.tree, env=self.env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+        code, _, page = request('/quests', extra_headers={'Accept': 'text/html'})
+        self.assertEqual((code, 'avalon open' in page), (401, True))
+        self.assertIn(f'avalon open --port {request.port}<', page)
+        shown = avalon_open('--port', str(request.port))
+        self.assertTrue(shown.startswith(f'http://127.0.0.1:{request.port}/open?code='), shown)
+        code, head, _ = request(shown.split()[0].partition(f':{request.port}')[2])
+        self.assertEqual((code, head['Location']), (303, '/quests'))
+        cookie = {'Cookie': head['Set-Cookie'].partition(';')[0]}
+        self.assertIn('AVALON', request('/quests', extra_headers=cookie)[2])
+        self.assertTrue(json.loads(request('/api/me', extra_headers=cookie)[2])['can_write'])
+        press = json.dumps({'auto': True})
+        self.assertEqual(request('/api/quest-matrix/auto', body=press, extra_headers=cookie)[0], 200)
+        self.assertEqual(request('/api/quest-matrix/auto', body=press, extra_headers={**cookie, 'Origin': 'http://evil.example'})[0], 403)
+        avalon_open('--revoke')
+        self.assertEqual(request('/api/me', extra_headers=cookie)[0], 401)
+        self.assertNotIn(token()[paths.LOCAL_TOKEN_HEADER], shown + page + self.output() + Path(folder, 'browser-sessions.json').read_text())
+        self.assertNotIn('Traceback', self.output())
 
     def test_background_sweep_on_the_default_port(self):
         self.install()

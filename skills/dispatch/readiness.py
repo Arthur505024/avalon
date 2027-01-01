@@ -164,6 +164,34 @@ def bwrap_fix(detail, copy=None, profile=None):
     return _fix(True, BWRAP_WHY, BWRAP_ROOT_SETUP)
 
 
+def own_setup():
+    """Is this a host with Avalon's own copy of bwrap (BWRAP_ROOT_SETUP), or one being rebuilt? Other installs use the bwrap of the system."""
+    return os.path.exists(BWRAP_COPY) or os.path.exists(APPARMOR_SRC)
+
+
+PACKAGE_MANAGERS = {'apt-get': 'install -y', 'dnf': 'install -y', 'yum': 'install -y', 'zypper': 'install -y', 'pacman': '-S --noconfirm', 'apk': 'add'}
+
+
+def system_bwrap_fix(found):
+    """The fix for the bwrap of the system. The screens print only `commands` when root is true, so advice in words has root=False."""
+    if not found:
+        why = 'Codex needs bubblewrap (bwrap) for its sandbox.'
+        tool = next((t for t in PACKAGE_MANAGERS if shutil.which(t)), None)
+        return _fix(True, why, [f'sudo {tool} {PACKAGE_MANAGERS[tool]} bubblewrap']) if tool else \
+            _fix(False, why, action='install bubblewrap with the package manager of this system')
+    return _fix(False, 'This system does not let bwrap create a user namespace (Ubuntu 24.04 blocks it by default).',
+                action=f'let an administrator allow user namespaces for {found} (on Ubuntu 24.04: an AppArmor profile for it with the line "userns,"), then check again')
+
+
+def _system_bwrap(run):
+    bw = shutil.which('bwrap')
+    if not bw:
+        return None, [{'name': 'bwrap on PATH', 'ok': False, 'detail': 'bwrap (bubblewrap) is not installed', 'fix': system_bwrap_fix(None)}]
+    ok, detail = bwrap_smoke(bw, run)
+    return (bw if ok else None), [{'name': 'bwrap on PATH', 'ok': True, 'detail': bw},
+                                  {'name': 'Sandbox can start', 'ok': ok, 'detail': detail, **({} if ok else {'fix': system_bwrap_fix(bw)})}]
+
+
 def ensure_bwrap_link(copy=None, link=None):
     """The one step that needs no root: link ~/.local/bin/bwrap to the bwrap copy. Returns whether anything changed."""
     copy = copy or BWRAP_COPY
@@ -186,6 +214,11 @@ def ensure_bwrap_link(copy=None, link=None):
 
 def preflight_codex(run=_run, base=None):
     out = check_cli('codex', run)
+    if platform.system() != 'Linux':          # macOS has no bwrap; Codex uses the sandbox of the system: only its own check counts
+        return out + ([_codex_sandbox_probe(run, base)] if out[0]['ok'] else [])
+    if not own_setup():
+        bw, checks = _system_bwrap(run)
+        return out + checks + ([_codex_sandbox_probe(run, base)] if bw and out[0]['ok'] else [])
     bw = shutil.which('bwrap')
     want = os.path.realpath(BWRAP_COPY)
     if not bw or os.path.realpath(bw) != want:
@@ -228,13 +261,21 @@ def _codex_sandbox_probe(run, base=None):
             r2 = run(['codex', 'sandbox', '--', 'sh', '-c', 'echo x > write-probe.txt'], 60, cwd=d)
         except Exception as e:
             return {'name': 'Read-only sandbox', 'ok': False, 'detail': f'codex sandbox did not run ({type(e).__name__})',
-                    'fix': _fix(False, 'codex sandbox could not be started', action='check `codex sandbox -- true` as hub')}
+                    'fix': _fix(False, 'codex sandbox could not be started', action='check `codex sandbox -- true` in a terminal')}
         read_ok = r1.returncode == 0 and tok in (r1.stdout or '')
         wrote = os.path.exists(f'{d}/write-probe.txt') or r2.returncode == 0
         if read_ok and not wrote:
             return {'name': 'Read-only sandbox', 'ok': True, 'detail': 'codex sandbox reads files and cannot write'}
         why = ('it could write a file' if wrote else 'it could not read a file: ' + ((r1.stderr or r1.stdout or '').strip().splitlines() or ['no output'])[-1][:140])
-        return {'name': 'Read-only sandbox', 'ok': False, 'detail': f'codex sandbox: {why}', 'fix': bwrap_fix((r1.stderr or '') if not read_ok else 'unknown')}
+        if wrote:
+            fix = _fix(False, 'the Codex sandbox let a write through, so Codex could change files in a read-only job',
+                       action='the sandbox allowed a write: check the sandbox settings in the config.toml of Codex, or go back to the Codex version that worked')
+        elif re.search(r'bwrap|uid map|user namespace', r1.stderr or '', re.I) and platform.system() == 'Linux':
+            fix = bwrap_fix(r1.stderr) if own_setup() else system_bwrap_fix('bwrap')
+        else:
+            fix = _fix(False, 'the `codex sandbox` command or its settings changed', action='compare `codex sandbox --help` with what Avalon runs '
+                       '(`codex sandbox -- cat FILE`); a Codex update may have changed it: go back to the version that worked')
+        return {'name': 'Read-only sandbox', 'ok': False, 'detail': f'codex sandbox: {why}', 'fix': fix}
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -245,8 +286,8 @@ LL_SYS = {'x86_64': (444, 445, 446), 'aarch64': (444, 445, 446)}
 
 
 def landlock_abi():
-    """Landlock version of the kernel; 0 = none."""
-    nums = LL_SYS.get(platform.machine())
+    """Landlock version of the kernel; 0 = none. On another system these numbers are other system calls: never try them there."""
+    nums = LL_SYS.get(platform.machine()) if platform.system() == 'Linux' else None
     if not nums:
         return 0
     libc = ctypes.CDLL(None, use_errno=True)
@@ -300,6 +341,8 @@ def preflight_grok(run=_run, base=None):
     kfix = _fix(True, 'Grok\'s read-only mode needs Landlock, and this kernel does not have it switched on.',
                 ['sudo sed -i \'s/^GRUB_CMDLINE_LINUX="/GRUB_CMDLINE_LINUX="lsm=landlock,lockdown,capability,yama,apparmor /\' /etc/default/grub',
                  'sudo update-grub', 'sudo reboot   # at a quiet time' + _quiet_note()])
+    if platform.system() != 'Linux':
+        kfix = _fix(False, 'Avalon can check Grok jobs only on Linux (Landlock) so far', action='nothing to do here: use another AI tool on this system')
     if abi <= 0:
         out.append({'name': 'Landlock in the kernel', 'ok': False, 'detail': 'not available' + (f' (active security modules: {lsm})' if lsm else ''), 'fix': kfix})
         return out
@@ -343,7 +386,17 @@ def preflight(agent, run=_run, now=None, d=None, base=None, persist=True):
 
 
 def host_sandbox(run=_run):
-    """The "Sandbox" check of checks.py: the cheap bwrap smoke test. Returns (ok, detail); on failure the detail contains "Root fix: <commands>"."""
+    """The "Sandbox" check of checks.py: the cheap bwrap smoke test. Returns (ok, detail); on failure the detail contains "Root fix: <commands>",
+    or "Fix: <words>" when there is no command to give."""
+    if platform.system() != 'Linux':
+        return True, 'no bwrap needed: this system has its own sandbox'
+    if not own_setup():
+        bw, checks = _system_bwrap(run)
+        bad = next((c for c in checks if not c['ok']), None)
+        if not bad:
+            return True, f'this account can create a sandbox ({bw})'
+        f = bad['fix']
+        return False, f'{bad["detail"]}. ' + (f'Root fix: {"; ".join(f["commands"])}' if f['root'] else f'Fix: {f["action"]}')
     bw = shutil.which('bwrap')
     if not bw or os.path.realpath(bw) != os.path.realpath(BWRAP_COPY):
         if ensure_bwrap_link():
@@ -364,7 +417,7 @@ def _ask_dispatch(agent, mode, workdir, prompt, worktree=False, timeout=JOB_TIME
             '--json', '--timeout', str(timeout)] + (['--worktree'] if worktree else []) + ['--', '-']
     try:
         r = _run(args, timeout + 120, input=prompt, cwd=workdir)
-        return json.loads(r.stdout.strip().splitlines()[-1])
+        return json.loads(r.stdout.strip().split('\n')[-1])       # not splitlines: the reply may contain U+2028
     except Exception as e:
         return {'ok': False, 'reply': f'dispatch did not answer ({type(e).__name__})'}
 

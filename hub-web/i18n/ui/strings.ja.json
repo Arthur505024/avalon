@@ -1,0 +1,11 @@
+{
+ "doc.kit": "新しいページの部品 · Avalon",
+ "menu.label": "メインメニュー", "menu.skip": "本文へ移動",
+ "time.sec": "{n} 秒", "time.min": "{n} 分", "time.hour": "{n} 時間", "time.day": ["{n} 日", "{n} 日"],
+ "none.cost": "費用の記録なし", "none.time": "時刻の記録なし",
+ "read.signin": "先に Avalon からサインインしてください。", "read.demo": "デモのため、何も送信していません。", "read.refused": "Avalon はこの操作を受け付けませんでした。", "read.unavailable": "Avalon は今応答できません。自動で再試行します。", "read.offline": "Avalon に接続できません。これは前回の内容です。自動で再試行します。",
+ "stage.build": "ビルド", "stage.test": "テスト", "stage.review": "レビュー", "stage.deploy": "デプロイ", "stage.confirm": "確認", "stage.at": "{of} 段階中 {n} 段階目：{step}",
+ "kit.title": "新しいページの部品", "kit.lede": "すべて架空のデータです。新しいページはこれらの部品で作ります。", "kit.cards": "優先度ごとのカード", "kit.p0": "P0：最優先", "kit.p1": "P1：その次", "kit.p2": "P2：ふだんの作業", "kit.p3": "P3：空いたとき", "kit.meta": "A1B2 · 架空", "kit.states": "同じカード：作業中、待ち、あなた待ち、停止", "kit.run": "作業中です", "kit.wait": "順番を待っています", "kit.you": "あなたを待っています", "kit.stop": "止まりました",
+ "kit.mother": "母艦とそのクエスト", "kit.fleet": "クエスト 5 件中 3 件完了", "kit.text": "文字とボタン", "kit.body": "本文です。一文に一つの内容を、数字も入れて書きます。", "kit.note": "目を通してほしい注意です。", "kit.main": "おすすめの選択", "kit.other": "別の選択", "kit.quiet": "控えめなリンク", "kit.numbers": "数字と時刻", "kit.count": "経過", "kit.today": "今日", "kit.earlier": "3 日前", "kit.cost": "費用", "kit.nocost": "不明な費用",
+ "kit.redraw": "入力中も更新される部分", "kit.label": "ここに入力", "kit.stays": "入力した文字、カーソル、フォーカスはそのままです。", "kit.times": ["{n} 回書き直しました", "{n} 回書き直しました"], "kit.clear": "消去"
+}

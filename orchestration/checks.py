@@ -3,6 +3,7 @@
 The result goes to checks.json in the state folder, for the site.
 avalon-checks.timer runs them every hour, with the unit tests (tests/run.sh); deploy.sh runs them after a deploy. improve.py uses failures as
 hints.
+A check answers True, False or None. None = no result: it says nothing about what is checked, so it is unknown and not a failure.
 
   checks.py            run all, write the file, print a summary; exit 1 when something failed
   checks.py --json     print the full result
@@ -333,6 +334,8 @@ def c_backup():
         return False, message, phase
     if age > 48:
         return False, f'last ran {int(age)} h ago'
+    if 'snapshot skipped' in detail:            # backup.sh keeps ok = 1 when only the push worked: host/, state/ and the Backlog are not in it
+        return False, f'{detail}, {int(age)} h ago'
     return bool(d.get('ok')), f'{detail}, {int(age)} h ago'
 
 
@@ -450,10 +453,14 @@ def c_public_export():
     return True, '0 problems in the public files, names and every line', 'ok', now
 
 
+NOT_RUN = 'no result this hour'       # end of the detail when the test check let another suite go first. Not a failure, but no result either
+
+
 def c_tests():
-    """The unit tests (tests/run.sh): no network, no models, no real state. Not run again when this tree has passed (in the scheduler or an
+    """The unit tests (tests/run.sh), in the test sandbox: no network, no models, no real state. Not run again when this tree has passed (in the scheduler or an
     earlier check).
-    The limit is that of run.sh. A card that waits for the test slot goes first. Not run or cut off = "no result", never a failed test."""
+    The limit is that of run.sh. A card that waits for the test slot goes first. Not run or cut off before a test failed = "no result",
+    never a failed test."""
     if os.environ.get('AVALON_TESTS_RUNNING'):
         return True, 'skipped inside a test run'      # tests load this file; do not recurse
     import projects
@@ -470,46 +477,54 @@ def c_tests():
         sha = f'{str(last[1])[:12]} ' if ok_at and last[1] else ''
         return True, f'full suite already passed on this tree ({sha}at {when})'
     if waiting := test_loops.quest_waiters():
-        return True, f'quest waiting for the test slot ({", ".join(waiting[:3])}); no result this hour'
+        return None, f'quest waiting for the test slot ({", ".join(waiting[:3])}); {NOT_RUN}'
     sh = f'{CORE}/tests/run.sh'
     limit = test_duration.limit(sh if os.path.isfile(sh) else None)
     slot = test_select.take(test_select.limit())      # the same test slots as cards: busy = skip this hour
     if slot is None:
         test_loops.drop()
         if waiting := test_loops.quest_waiters():
-            return True, f'quest waiting for the test slot ({", ".join(waiting[:3])}); no result this hour'
-        return True, 'test slot busy (another test suite is running); no result this hour'
+            return None, f'quest waiting for the test slot ({", ".join(waiting[:3])}); {NOT_RUN}'
+        return None, f'test slot busy (another test suite is running); {NOT_RUN}'
     try:
         if waiting := test_loops.quest_waiters():
-            return True, f'quest waiting for the test slot ({", ".join(waiting[:3])}); no result this hour'
+            return None, f'quest waiting for the test slot ({", ".join(waiting[:3])}); {NOT_RUN}'
         env = dict(os.environ, **{test_select.ENV: 'held', test_duration.ENV: str(limit)})
-        r = run([sh], timeout=limit + 60, pass_fds=(slot,), env=env)
-    except subprocess.TimeoutExpired:
-        return False, f'the suite did not finish in {limit} s: no result for this code'
+        box = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'test_sandbox.py')
+        r = run([sys.executable, box, 'suite', CORE], timeout=limit + 60, pass_fds=(slot,), env=env)
+    except subprocess.TimeoutExpired as e:
+        r = subprocess.CompletedProcess(e.cmd, 124, e.stdout or b'', e.stderr or b'')
     except OSError as e:
-        return False, f'unit tests could not start ({e}): no result'
+        return None, f'unit tests could not start ({e}): no result'
     finally:
         os.close(slot)
-    out = r.stdout + r.stderr
-    if r.returncode in (124, 137) or r.returncode < 0 or r.returncode > 128 \
-            or 'Timeout: test limit ' in out or re.search(r'^Timeout \([0-9:]+\)!', out, re.M):
-        return False, f'the suite did not finish in {limit} s: no result for this code'
-    runs = re.findall(r'Ran (\d+) tests? in ([\d.]+)s', out)
-    fails = re.findall(r'FAILED \(([^)]*)\)', out)
+    stdout, stderr = (s.decode('utf-8', 'replace') if isinstance(s, bytes) else s for s in (r.stdout, r.stderr))
+    out = stdout + '\n' + stderr
+    runs = re.findall(r'^Ran (\d+) tests? in ([\d.]+)s', out, re.M)
+    fails = re.findall(r'^FAILED \(([^)]*)\)', out, re.M)
+    first = re.search(r'^(?:FAIL|ERROR): (\S+)', out, re.M)
+    timeout_line = r'(?:Timeout \(\d+:\d+:\d+(?:\.\d+)?\)!|Timeout: test limit )'
+    cut = r.returncode in (124, 137) or r.returncode < 0 or r.returncode > 128 \
+        or re.search(rf'^[.suxFE]*{timeout_line}', out, re.M)
+    if cut and not (runs and fails):
+        # unittest writes progress to stderr as tests finish, before it can print the summary.
+        progress = re.search(rf'^[.suxFE]*[FEu][.suxFE]*(?={timeout_line}|\s*\Z)', stderr, re.M)
+        if first or fails or progress:
+            return False, 'the suite was cut off after a test failed' + (f'; first failure: {first.group(1)}' if first else '')
+        return None, f'the suite did not finish in {limit} s: no result for this code'
     if not runs or (r.returncode and not fails):
         last_line = re.sub(r'(?i)\bfail(?:ed|ure|s)?\b', 'stopped', (out.strip().splitlines() or ['no output'])[-1][:140])
-        return False, f'the suite did not produce a result ({last_line}): no result'
+        return None, f'the suite did not produce a result ({last_line}): no result'
     total, secs = sum(int(n) for n, _ in runs), sum(float(s) for _, s in runs)
     bad = sum(int(x) for grp in fails for x in re.findall(r'(?:failures|errors|unexpected successes)=(\d+)', grp))
     sk = sum(int(x) for x in re.findall(r'\bskipped=(\d+)', out))
-    detail = f'{total - bad - sk} / {total} passed in {secs:.0f} s' + (f', {sk} skipped (known bugs)' if sk else '')
-    if r.returncode and fails:
-        first = re.search(r'^(?:FAIL|ERROR): (\S+)', out, re.M)
-        detail += f'; first failure: {first.group(1)}' if first else ''
-    if r.returncode == 0 and tree and tree == test_loops.checkout_tree(CORE):
+    detail = f'{total - bad - sk} / {total} passed in {secs:.0f} s' + (f', {sk} skipped (known bugs)' if sk else '') + (', then cut off' if cut else '')
+    if first and fails:
+        detail += f'; first failure: {first.group(1)}'
+    if r.returncode == 0 and not cut and tree and tree == test_loops.checkout_tree(CORE):
         # the next check or deploy need not run this tree again
         test_loops._save_pass(tree, test_loops.rev(CORE) or '?', skipped=test_loops.skips(out))
-    return r.returncode == 0, detail
+    return r.returncode == 0 and not cut, detail
 
 
 def c_test_duration():
@@ -648,6 +663,19 @@ def c_dispatch_runaway():
     return not bad, '; '.join(parts)
 
 
+def c_drive():
+    """Does the background pack really reach Google Drive? drive_context.py belongs to a plugin; the engine release does not have it."""
+    missing = True, 'the Drive plugin is not installed here'
+    if not os.path.isfile(os.path.join(paths.PLUGINS, 'drive', 'plugin.json')):
+        return missing
+    try:
+        return importlib.import_module('drive_context').health()
+    except ModuleNotFoundError as e:
+        if e.name not in ('drive_context', 'drive'):
+            raise
+        return missing
+
+
 CHECKS = [
     ('site', 'Console answers', c_site),
     ('pages', 'Pages load', c_pages),
@@ -670,6 +698,7 @@ CHECKS = [
     ('owner', 'Website owner list', c_owner),
     ('disk', 'Disk', c_disk),
     ('capacity', 'Capacity forecast', c_capacity),
+    ('drive', 'Background pack in Drive is current', c_drive),
     ('context_budget', 'Context stays within budget', c_context_budget),
     ('xagent', 'Nobody is stuck waiting on avalon', c_xagent),
     ('parked_avalon', 'Parked cards avalon must pick up', c_parked_avalon),
@@ -684,9 +713,12 @@ CHECKS = [
 ]
 
 
-def _write_out(rows):
+def _write_out(rows, silent):
+    """silent = {key: runs in a row without a result}, kept outside the rows: a run that is stopped half way has no row for the later checks."""
     os.makedirs(os.path.dirname(OUT) or '.', exist_ok=True)
-    res = {'ts': int(time.time()), 'passed': sum(r['ok'] for r in rows), 'total': len(rows), 'checks': rows}
+    res = {'ts': int(time.time()), 'passed': sum(bool(r['ok']) and not r.get('no_result') for r in rows), 'total': len(rows), 'checks': rows}
+    if silent:
+        res['no_result'] = silent
     tmp = f'{OUT}.{os.getpid()}.tmp'
     with open(tmp, 'w') as f:
         json.dump(res, f, indent=1)
@@ -695,11 +727,13 @@ def _write_out(rows):
 
 
 def main():
-    rows, res = [], None
+    rows, res, silent = [], None, {}
     try:
         with open(OUT) as f:
-            PREVIOUS.update((r['key'], r) for r in json.load(f)['checks'])
-    except (OSError, ValueError, KeyError, TypeError):
+            last = json.load(f)
+        PREVIOUS.update((r['key'], r) for r in last['checks'])
+        silent = {k: n for k, n in (last.get('no_result') or {}).items() if isinstance(n, int)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     for key, name, fn in CHECKS:
         t0 = time.time()
@@ -716,21 +750,30 @@ def main():
                 metadata = {'owner': 'avalon', 'info': True, 'items': extra[0]}
         except Exception as e:
             ok, detail = False, f'{type(e).__name__}: {e}'[:240]
-        rows.append({'key': key, 'name': name, 'ok': bool(ok), 'detail': detail, 'ms': int((time.time() - t0) * 1000), **metadata})
+            if key == 'tests':                  # the check itself broke, no test failed
+                ok, detail = None, f'{detail}: no result'
+        if ok is None:
+            metadata['no_result'] = silent[key] = silent.get(key, 0) + 1
+            if key == 'tests' and detail.endswith(NOT_RUN):
+                metadata['slot_busy'] = True
+        else:
+            silent.pop(key, None)
+        rows.append({'key': key, 'name': name, 'ok': None if ok is None else bool(ok), 'detail': detail, 'ms': int((time.time() - t0) * 1000), **metadata})
         if key in ('context_budget', 'quota_sane'):
             rows[-1]['owner'] = 'system'
-        res = _write_out(rows)
+        res = _write_out(rows, silent)
     if res is None:
-        res = _write_out(rows)
+        res = _write_out(rows, silent)
     if '--json' in sys.argv:
         print(json.dumps(res, ensure_ascii=False, indent=1))
     else:
         for r in rows:
-            print(('ok  ' if r['ok'] else 'FAIL') + f'  {r["name"]:<26} {r["detail"]}')
+            print(('?   ' if r.get('no_result') else 'ok  ' if r['ok'] else 'FAIL') + f'  {r["name"]:<26} {r["detail"]}')
             for item in r.get('items') or []:
                 print(f'      - {item}')
-        print(f'{res["passed"]} / {res["total"]} passed')
-    sys.exit(0 if res['passed'] == res['total'] else 1)
+        unknown = sum(1 for r in rows if r.get('no_result'))
+        print(f'{res["passed"]} / {res["total"]} passed' + (f', {unknown} without a result' if unknown else ''))
+    sys.exit(1 if any(r['ok'] is False for r in rows) else 0)
 
 
 if __name__ == '__main__':

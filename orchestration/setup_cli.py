@@ -4,17 +4,20 @@ Steps: (1) which vendor CLIs are installed and signed in, (2) interface and work
 the machine from workers today (permission modes are not built yet, so none is offered or saved),
 (4) write the first roster, then `avalon doctor` (it reads that roster), (5) offer a demo card. Every question has a flag; --yes takes the default for the rest.
 Probes, writers and the doctor are replaceable (the `probes` argument of main), so tests never touch the network."""
-import argparse, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, functools, json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), 'skills', 'dispatch'))   # readiness.py
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True       # a stop on the next line writes nothing
+    __import__('paths').stop_if_broken('avalon setup')      # before the next import: it may read the paths too
+import claude_sandbox  # noqa: E402
 
 LANGS = ('en', 'zh-TW', 'zh-CN', 'ja')
 NOT_YET = ('code-only', 'bundles', 'strict')      # designed, but nothing enforces them: never offered, never saved
 # Where credentials usually live, relative to HOME; reported as hidden or readable after looking from inside the sandbox.
-CREDENTIALS = ('.ssh', '.config', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.netrc', '.git-credentials', '.npmrc',
-               '.codex', '.gemini', '.grok', '.claude')
+CREDENTIALS = claude_sandbox.SIGN_INS
 VISIBLE = '''import json, os, sys
 def seen(p):
     try:
@@ -120,35 +123,57 @@ def probe_signed_in(vendor, provider):
 
 def save_languages(interface, work):
     import config_store, projects
-    data = dict(config_store.read('projects.json', projects.FILE, {}) or {})
-    data.update(interface_language=interface, work_language=work)
-    config_store.write('projects.json', data, 'avalon setup', f'languages: interface {interface}, work {work}')
+    config_store.update('projects.json', projects.FILE, lambda data: dict(data, interface_language=interface, work_language=work),
+                        'avalon setup', f'languages: interface {interface}, work {work}')
 
 
 def probe_protection():
     """What the worker sandbox does on this machine: {'state': on / off / broken, 'why', 'hidden', 'readable'}.
     Looks from inside the sandbox whether each credential folder still shows content; never reads the content."""
     import doctor, paths
-    if os.path.exists(os.path.join(paths.STATE, 'claude-sandbox.off')):
+    mac = {'mac': True} if doctor.MAC else {}
+    if not mac and os.path.exists(os.path.join(paths.STATE, 'claude-sandbox.off')):       # on macOS dispatch ignores that file
         return {'state': 'off'}
     ok, why = doctor.probe_sandbox()
     if not ok:
-        return {'state': 'broken', 'why': why}
+        return {'state': 'broken', 'why': why, **mac}
     look = [sys.executable, '-c', VISIBLE]
     home = os.path.expanduser('~')
     try:
         here = json.loads(doctor._run(look + [os.path.join(home, c) for c in CREDENTIALS]).stdout)
         inside = json.loads(doctor._in_worker_sandbox(look + here, 20).stdout)
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-        return {'state': 'on', 'hidden': None, 'readable': None}
+        return {'state': 'on', 'hidden': None, 'readable': None, **mac}
     names = [(p, '~' + p[len(home):]) for p in here]
-    return {'state': 'on', 'hidden': [n for p, n in names if p not in inside], 'readable': [n for p, n in names if p in inside]}
+    return {'state': 'on', 'hidden': [n for p, n in names if p not in inside], 'readable': [n for p, n in names if p in inside], **mac}
+
+
+def mac_protection_lines(got):
+    """protection_lines on macOS (skills/dispatch/mac_sandbox.py): read-only Claude jobs are in the sandbox too, other tools get no write jobs."""
+    if got['state'] == 'on':
+        lines = ['Claude jobs, read-only ones too, run in a macOS sandbox. They see the programs of the system, the folder they are started in and '
+                 'a private home folder made for it. They can change only these two and the test-slot folder; a read-only job cannot change the folder.',
+                 'That folder is a separate work copy only for jobs started with --worktree or --use-worktree; '
+                 'otherwise it is the project folder itself, and the job changes your files directly.',
+                 'The rest of your home folder, other disks and the keychain are closed.']
+        if got['hidden'] is None:
+            lines.append('Could not check the credential folders from inside; assume they are readable.')
+        else:
+            lines.append(f'Credential folders checked just now: hidden {", ".join(got["hidden"]) or "none found to hide"}; '
+                         f'still readable {", ".join(got["readable"]) or "none of the usual ones"}.')
+        lines.append('The network is open: a job can reach the internet, programs on this Mac and any company network it is connected to.')
+    else:
+        lines = [f'The macOS sandbox for Claude jobs does not work here ({got["why"]}): Avalon refuses to start those jobs.']
+    return lines + ['No other tool gets write jobs on macOS. Codex and Grok read-only jobs use only the sandbox built into those tools; '
+                    'Avalon does not hide credential folders from them.',
+                    'Gemini read-only jobs run without a sandbox: they can read what this account can read.']
 
 
 def protection_lines(got):
     """probe_protection() in plain words. Says only what is true today (skills/dispatch/providers.json, sandboxes.py)."""
+    if got.get('mac'):
+        return mac_protection_lines(got)
     if got['state'] == 'on':
-        import claude_sandbox
         lines = [f'Claude write jobs run in a sandbox: they can change only {", ".join(claude_sandbox.WRITABLE_WORDS)} '
                  f'and {claude_sandbox.CREDENTIALS_WORDS}.',
                  'That folder is a separate work copy only for jobs started with --worktree or --use-worktree; '
@@ -185,7 +210,7 @@ def read_roster():
     start = int(time.time())
     try:
         r = subprocess.run([sys.executable, DISPATCH, 'who', '--due'], capture_output=True, text=True, timeout=ROSTER_TIMEOUT_S,
-                           stdin=subprocess.DEVNULL, env=dict(os.environ, AVALON_AUTOMATION='usage'))
+                           stdin=subprocess.DEVNULL, env=dict(os.environ, AVALON_AUTOMATION='usage', AVALON_NO_MODEL_FETCH='1'))
         if r.returncode:
             return f'dispatch who exited {r.returncode}'
         with open(os.path.join(paths.STATE, 'roster.json')) as f:      # dispatch exits 0 even when it cannot write the file
@@ -202,6 +227,16 @@ def read_roster():
         return f'the roster is missing or unreadable ({type(e).__name__})'
 
 
+def read_models():
+    """Fetch the public list of models and prices (models.dev): roles such as `strongest` in the model matrix need it. None, or why it failed."""
+    import model_catalogue
+    try:
+        ok, why = model_catalogue.refresh()
+    except OSError as e:                        # fetched, but the state folder cannot be written
+        ok, why = False, f'cannot save it: {e.strerror or e}'
+    return None if ok else why
+
+
 def demo_card(lang):
     return dict(DEMO_CARD, brief=DEMO_BRIEF[lang])
 
@@ -210,6 +245,7 @@ def make_sample_project():
     """Create <STATE>/sample-project (a git repository with one commit) and register it as a project. Returns its path.
     Running it again changes nothing: a repository that already has a commit is kept as it is."""
     import config_store, paths, projects
+    config_store.check_file('projects.json')
     repo = os.path.join(paths.STATE, 'sample-project')
     os.makedirs(repo, exist_ok=True)
     try:
@@ -226,9 +262,10 @@ def make_sample_project():
         config_store._git(repo, 'add', '--', *SAMPLE_FILES)
         config_store._git(repo, '-c', f'user.name={config_store.IDENTITY[0]}', '-c', f'user.email={config_store.IDENTITY[1]}',
                           'commit', '-q', '-m', 'Sample project for the first demo card')
-    data = dict(config_store.read('projects.json', projects.FILE, {}) or {})
-    data[SAMPLE] = dict({'test': 'python3 -m unittest'}, **dict(data.get(SAMPLE) or {}, repo=repo))
-    config_store.write('projects.json', data, 'avalon setup', 'sample project for the demo card')
+    repo = paths.true_folder(repo)
+    entry = lambda data: dict({'test': 'python3 -m unittest'}, **dict(data.get(SAMPLE) or {}, repo=repo))
+    config_store.update('projects.json', projects.FILE, lambda data: dict(data, **{SAMPLE: entry(data)}),
+                        'avalon setup', 'sample project for the demo card')
     return repo
 
 
@@ -248,7 +285,7 @@ def open_demo(lang):
 
 
 PROBES = {'installed': probe_installed, 'signed_in': probe_signed_in, 'save_languages': save_languages,
-          'protection': probe_protection, 'doctor': run_doctor, 'read_roster': read_roster,
+          'protection': probe_protection, 'doctor': run_doctor, 'read_roster': read_roster, 'read_models': read_models,
           'open_demo': open_demo, 'ask': input}
 
 
@@ -277,7 +314,7 @@ def _choose(p, out, question, choices, default, given, yes):
         out(f'  please answer one of: {", ".join(choices)}')
 
 
-def main(argv=None, probes=None, out=print):
+def main(argv=None, probes=None, out=functools.partial(print, flush=True)):      # flush: a pipe shows each line before the step it announces
     ap = argparse.ArgumentParser(prog='avalon setup', description='First-run guide (docs/setup.md).')
     ap.add_argument('--yes', '-y', action='store_true', help='take the default for every question not given by a flag')
     ap.add_argument('--interface-language', choices=LANGS, help='language of pages and reports for people')
@@ -316,6 +353,9 @@ def main(argv=None, probes=None, out=print):
         out(f'Setup stopped: cannot write {e.filename or "the settings"} ({e.strerror or e}). '
             'Make your home folder writable for this account, then run `avalon setup` again.')
         return 1
+    except ValueError as e:                     # a settings file that was edited by hand and is not valid now
+        out(f'Setup stopped and left your settings file as it is: {e}. Correct it, then run `avalon setup` again.')
+        return 1
     out(f'  saved: interface {iface}, work {work}')
 
     out('Step 3/5  What protects this machine from workers today')
@@ -329,6 +369,11 @@ def main(argv=None, probes=None, out=print):
     out('  roster saved; the scheduler can use it for 15 minutes.' if why is None else
         f'  could not read the AI tools ({why}); a card starts only on a tool with a fresh reading. '
         f'Next: run `AVALON_AUTOMATION=usage "{DISPATCH}" who --due`; if it still fails, open that tool once and sign in.')
+    out('  reading the public list of models and prices from models.dev (one request; it says nothing about you)')
+    why = p['read_models']()
+    out('  list of models saved; it is read again once a day.' if why is None else
+        f'  could not read it ({why}). Cards still run on the models of orchestration/scheduler.json; roles in the model settings work after '
+        f'`python3 "{os.path.join(HERE, "model_catalogue.py")}" refresh`.')
     text, res = p['doctor']()
     out('\n'.join('  ' + line for line in text.splitlines()))
     if any(r.get('level') == 'fail' for r in res):
@@ -339,8 +384,8 @@ def main(argv=None, probes=None, out=print):
         _choose(p, out, '  Open a demo card now?', ['y', 'n'], 'n', None, False) == 'y'
     out('  ' + p['open_demo'](iface) if want else '  skipped; run `avalon setup --demo` later to open one.')
 
-    out('Next: open the site, watch the board, or add your own card with `avalon plan -f card.yaml` (docs/cli.md). '
-        'Name your `project` in it: a card without one changes Avalon itself.')
+    out('Next: docs/your-project.md takes you to a first card for your own project. Register the project before you open the card, and name '
+        'it in the card: a card without a `project` changes Avalon itself. `avalon open` shows the board in your browser.')
     return 0
 
 

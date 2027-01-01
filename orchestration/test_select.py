@@ -39,6 +39,9 @@ TEST_DIRS = ('tests', 'orchestration/tests')
 DEFAULT_ROOTS = ('orchestration', 'hub-web', 'tests', 'orchestration/tests')
 # the runner itself: changing it runs everything
 RUN_ALL = ('tests/run.sh',)
+# tests that read every public program file (no import shows it): they come along with any changed program or page table
+WHOLE_TREE = ('tests/test_english_install.py',)
+WHOLE_TREE_FOR = ('.py', '/strings.json', '/strings.en.json')
 # data and page files tests read without importing: select the files that mention them (and what reaches those)
 BY_REFERENCE = ('orchestration/*.json', 'orchestration/*.jsonschema', 'orchestration/schemas/*', 'hub-web/*.html',
                 'hub-web/*.js', 'hub-web/quality/*')
@@ -392,6 +395,8 @@ def select(changes, graph, root=REPO):
         picked.update(tests)
         if is_test(path):
             picked.add(path)   # a changed test always runs
+        if path.endswith(WHOLE_TREE_FOR) and not path.startswith('tests/'):      # orchestration/tests is public too
+            picked.update(t for t in WHOLE_TREE if t in graph)
     reason = ('map + references' if by_ref else 'map') if picked else \
         'no code changed (docs, design or other non-code files only)'
     return {'selected': sorted(picked), 'total': total, 'share': round(len(picked) / total, 3) if total else 0.0,
@@ -578,13 +583,12 @@ QUICK = 'tests/test_test_select.py'   # same quick test the scheduler runs when 
 BROWSER_RE = re.compile(r'chrom|headless|RENDER_JS|playwright|puppeteer', re.I)   # starts a browser: only with the slot
 LAUNCH_RE = re.compile(r'\.launch\(|PLAYWRIGHT_BROWSERS_PATH|--headless|RENDER_JS')   # in a script a test runs
 REF_RE = re.compile(r'[\w.-]+(?:/[\w.-]+)+')     # paths a script names (hub-web/quality/record_demo.js)
+RUN_RE = re.compile(r'\.?.+-[0-9]+-[0-9]+\.json', re.S)     # runs/<work copy>-<pid>-<ns>.json, with a dot in front until it is locked
 
 
 def slot_dir():
     d = os.path.expanduser('~/.cache/avalon-cpu-slots')     # not under STATE: bound writable into the builder sandbox
-    try:
-        os.makedirs(os.path.join(d, 'runs'), exist_ok=True)
-    except OSError:
+    with contextlib.suppress(OSError), test_loops.opened(os.path.join(d, 'runs')):
         pass                    # read-only: existing slot files can still be locked read-only
     return d
 
@@ -609,13 +613,19 @@ def limit(cfg=None, cores=None):
 
 
 def _open(i):
-    p = os.path.join(slot_dir(), f'slot-{i}.lock')
-    for flags in (os.O_RDWR | os.O_CREAT, os.O_RDONLY):
-        try:
-            return os.open(p, flags, 0o600)
-        except OSError:
-            pass
+    p = _lock_path(i)
+    for again in (True, False):
+        for flags in (os.O_RDWR | os.O_CREAT, os.O_RDONLY):
+            with contextlib.suppress(OSError):
+                return test_loops.open_file(p, flags)
+        if again:
+            with contextlib.suppress(OSError), test_loops.opened(os.path.dirname(p)) as at:
+                test_loops._clear(at, os.path.basename(p))
     return None
+
+
+def _lock_path(i):
+    return os.path.join(slot_dir(), f'slot-{i}.lock')
 
 
 def take(n, ticket=None, who=None):
@@ -650,11 +660,8 @@ def take_free(n, purpose=None):
     pid = os.getpid()
     row = {'pid': pid, 'start': _start(pid), 'purpose': purpose or PURPOSE or
            f'{os.path.basename(sys.argv[0] or "python")} pid {pid}', 'since': int(time.time())}
-    p = _marker(i)
     with contextlib.suppress(OSError):          # read-only folder (sandbox): the slot works, only unnamed
-        with open(p + '.tmp', 'w') as f:
-            json.dump(row, f)
-        os.replace(p + '.tmp', p)
+        test_loops.write_file(_marker(i), json.dumps(row))
     return fd
 
 
@@ -713,11 +720,8 @@ def _busy(n):
     if locked is None:
         return None
     for i in range(n):
-        try:
-            if os.stat(os.path.join(slot_dir(), f'slot-{i}.lock')).st_ino in locked:
-                out.append(i)
-        except OSError:
-            pass
+        if (st := test_loops.look(_lock_path(i))) and st.st_ino in locked:
+            out.append(i)
     return out
 
 
@@ -731,20 +735,8 @@ def _last_take_path():
 def _note_take(ok):
     """Outcome of the latest real take attempt (got a slot / every slot refused with EAGAIN): what the board falls
     back to when /proc/locks cannot be read."""
-    p = _last_take_path()
     with contextlib.suppress(OSError):
-        with open(p + f'.{os.getpid()}.tmp', 'w') as f:
-            json.dump({'ok': bool(ok), 'at': time.time()}, f)
-        os.replace(p + f'.{os.getpid()}.tmp', p)
-
-
-def _last_take():
-    try:
-        with open(_last_take_path()) as f:
-            r = json.load(f)
-        return r if isinstance(r, dict) else None
-    except (OSError, ValueError):
-        return None
+        test_loops.write_file(_last_take_path(), json.dumps({'ok': bool(ok), 'at': time.time()}))
 
 
 def _alive(m):
@@ -756,12 +748,11 @@ def _held_slots(n):
     /proc/locks unreadable -> the markers whose taker is still alive (same pid and start time)."""
     busy, out = _busy(n), {}
     for i in range(n) if busy is None else busy:
-        try:
-            with open(_marker(i)) as f:
-                out[i] = json.load(f)
-        except (OSError, ValueError):
-            out[i] = {}
-        if busy is None and not (isinstance(out[i], dict) and _alive(out[i])):
+        out[i] = m = test_loops.read_json(_marker(i)) or {}
+        if type(m.get('pid')) is not int or not isinstance(m.get('start'), (str, type(None))) or \
+                type(m.get('since')) is not int or not 0 <= m['since'] < 1e11:
+            out[i] = {}                 # not written by take_free
+        if busy is None and not _alive(out[i]):
             del out[i]
     return out
 
@@ -797,7 +788,7 @@ def used(n, now=None):
     busy = _busy(n)
     if busy is not None:
         return len(busy)
-    last = _last_take() or {}
+    last = test_loops.read_json(_last_take_path()) or {}
     at = last.get('at')
     recent = isinstance(at, (int, float)) and abs((time.time() if now is None else now) - at) <= LAST_TAKE_S
     return 'busy' if recent and last.get('ok') is False else 'unknown'
@@ -808,38 +799,31 @@ def record(mode, root, args):
     lives as long as the run and its children (works across the builder sandbox's pid namespace). Written and locked
     under a hidden name first, then renamed: a reader never sees an unlocked record of a live run. Returns the fd."""
     row = {'wt': os.path.basename(os.path.realpath(root)), 'mode': mode, 'args': list(args)[:20], 'started': int(time.time())}
-    d = os.path.join(slot_dir(), 'runs')
-    name = f'{row["wt"]}-{os.getpid()}-{time.time_ns()}.json'
     try:
-        fd = os.open(os.path.join(d, '.' + name), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        os.write(fd, json.dumps(row).encode())
-        os.rename(os.path.join(d, '.' + name), os.path.join(d, name))
+        return test_loops.write_locked(os.path.join(slot_dir(), 'runs', f'{row["wt"]}-{os.getpid()}-{time.time_ns()}.json'), json.dumps(row))
     except OSError:
         return None
-    return fd
 
 
 def runs():
     """Records of runs still alive (their lock is held); finished ones are removed."""
     d, out = os.path.join(slot_dir(), 'runs'), []
-    for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
-        p = os.path.join(d, name)
-        try:
-            fd = os.open(p, os.O_RDONLY)
-        except OSError:
-            continue
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            with contextlib.suppress(ValueError):
-                name.startswith('.') or out.append(json.loads(os.read(fd, 65536)))
-        else:
-            with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError), test_loops.opened(d) as at:
+        for name in test_loops.listing(d, RUN_RE, at):
+            try:
+                fd = test_loops.open_file(name, at=at)
+            except OSError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                r = None if name.startswith('.') else test_loops.read_json(fd)
+                r and isinstance(r.get('wt'), str) and isinstance(r.get('mode'), str) and out.append(r)
+            else:
                 if not name.startswith('.') or time.time() - os.fstat(fd).st_mtime > 60:
-                    os.remove(p)
-        finally:
-            os.close(fd)
+                    test_loops.remove(name, RUN_RE, at)
+            finally:
+                os.close(fd)
     return out
 
 
@@ -869,7 +853,8 @@ def selected(root):
         pass
     if isinstance(sel, list):
         return (list(sel) or [QUICK]), None
-    return sorted(set(changed + [QUICK])), f'selection needs the full suite ({why})'
+    whole = [t for t in WHOLE_TREE if os.path.isfile(os.path.join(root, t))]     # also for files the map does not know
+    return sorted(set(changed + [QUICK] + whole)), f'selection needs the full suite ({why})'
 
 
 def _refs(text):
@@ -1069,7 +1054,6 @@ def _run(argv):
     sh = argv[1]
     root = os.path.dirname(os.path.dirname(os.path.abspath(sh)))
     mode, args, fd = acquire(argv[2:], root)
-    test_loops.record_tree(root, mode, args)
     env = dict(os.environ, **{ENV: 'held' if mode == 'slot' else mode, PID_ENV: str(os.getpid())})
     for x in (fd, record(mode, root, args)):     # both stay open (and locked) through exec, in run.sh and its children
         x is None or os.set_inheritable(x, True)

@@ -7,7 +7,8 @@ under 'Waiting for you', each with its reason in one line. Skipped only when the
 Set QUEST_SHOTS=<dir> to also save the 390x844 and 1280x800 screenshots."""
 import _util
 import paths    # defaults for host paths are written only in paths.py
-import json, os, shutil, sys, tempfile, time, unittest
+import i18n
+import json, os, re, shutil, sys, tempfile, time, unittest
 
 NODE = next((p for p in (os.path.join(os.path.expanduser(paths.DEFAULTS['OWNER_HOME']), '.local/node/bin/node'),) if os.path.exists(p)), None) or shutil.which('node')
 TOOLS = os.path.join(paths.DEFAULTS['ROOT'], 'tools', 'browser')
@@ -15,6 +16,14 @@ PAGE = f'{_util.CORE}/hub-web/quest.html'
 SKIP = ('sandbox', 'operation not permitted', 'eperm', 'eacces', 'namespace', 'permission denied', "executable doesn't exist",
         'cannot find module', 'requires node.js')
 NOW = int(time.time())
+STEPS = ('build', 'scope', 'test', 'review')     # the four steps that can send a card back to build
+LANGS = ('en', 'zh-TW', 'zh-CN', 'ja')
+
+
+def sent_back():
+    """Four rounds, each sent back by the next one of STEPS."""
+    return [{'step': s, 'round': i + 1, 'actor': 'claude', 'started': NOW - 900 + 9 * i, 'ended': NOW - 891 + 9 * i, 'seconds': 9,
+             'outcome': 'reject' if s == 'review' else 'fail'} for i, s in enumerate(STEPS)]
 
 
 def opt(code, consequence, default=False, cost=None, **params):
@@ -25,6 +34,14 @@ def opt(code, consequence, default=False, cost=None, **params):
 def card(id, title, state='parked', **more):
     return dict({'id': id, 'title': title, 'priority': 'P2', 'grade': 'dev', 'state': state, 'step': None, 'chain': None, 'after': [], 'excl': [],
                  'needs_owner': state == 'parked', 'failed': False, 'sealed': False, 'run': {}, 'options': []}, **more)
+
+
+def owner_card():
+    """The second review said no: the card waits outside the slots for the owner's choice. As the scheduler records it: no row for that review."""
+    rows = [{'step': 'review', 'round': 1, 'actor': 'claude', 'started': NOW - 90, 'ended': NOW - 80, 'seconds': 10, 'outcome': 'reject'},
+            {'step': 'test', 'round': 2, 'actor': 'scheduler', 'started': NOW - 80, 'ended': NOW - 70, 'seconds': 10, 'outcome': 'ok'}]
+    return card('o1aaaaaa', 'Second review said no', 'review', step='owner', needs_owner=True, run={'started': NOW - 300, 'round': 2}, stages=rows,
+                waiting_for={'kind': 'owner', 'step': 'owner'}, owner_question={'why': 'two rejections', 'blockers': ['The button is hidden'], 'since': NOW - 60})
 
 
 def board():
@@ -62,7 +79,8 @@ def board():
             card('l4aaaaaa', 'Deployed on an older board', 'live', step='confirm'),
             card('l1aaaaaa', 'Shipped, waiting for confirmation', 'awaiting_confirmation', step='done', options=live_options),
             card('l5aaaaaa', 'Ready for acceptance', 'awaiting_confirmation', step='done', waiting_for={'kind': 'confirm', 'step': 'owner'}),
-            card('l6aaaaaa', 'Confirmation answered', 'awaiting_confirmation', step='done', waiting_for=None)]
+            card('l6aaaaaa', 'Confirmation answered', 'awaiting_confirmation', step='done', waiting_for=None),
+            card('l7aaaaaa', 'Every kind of new round', 'live', step='done', run={'round': 5}, stages=sent_back())]
     lanes = {'queued': [card('q1aaaaaa', 'Queued', 'queued', needs_owner=False), queued_child], 'running': [r1, r2], 'review': [], 'deploy': [], 'live': live, 'parked': parked, 'dropped': dropped}
     return {'updated_at': NOW - 3, 'lanes': lanes, 'slots': {'capacity': 2, 'used': 2, 'occupants': [{'chain': None, 'quests': [{'id': c['id'], 'title': c['title']}]} for c in (r1, r2)]},
             'drain': {'active': False, 'unmerged': 0, 'threshold': 3, 'reason': None}, 'sky': {}}
@@ -74,35 +92,48 @@ const fs = require('fs');
 const [pagePath, dataPath, shots] = process.argv.slice(2);
 const DATA = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
 const OFF = DATA.now * 1000 - Date.now();   // the page clock follows the test's clock (pinned, or shifted by the nightly clock-shift)
-async function open(browser, size) {
-  const page = await (await browser.newContext({viewport: size})).newPage(), st = {errors: [], posts: [], dialogs: 0, reads: 0, answer: {pending: true}};
+async function open(browser, size, lang) {
+  const page = await (await browser.newContext({viewport: size})).newPage(), st = {errors: [], posts: [], dialogs: 0, reads: 0, down: false, answer: {pending: true}};
   page.on('pageerror', e => st.errors.push(e.message)); page.on('dialog', d => { st.dialogs++; d.dismiss(); });
   await page.route('**/*', route => {
-    const req = route.request(), path = new URL(req.url()).pathname, json = o => route.fulfill({contentType: 'application/json', body: JSON.stringify(o)});
+    const req = route.request(), url = new URL(req.url()), path = url.pathname, json = o => route.fulfill({contentType: 'application/json', body: JSON.stringify(o)});
     if (path === '/talk') return route.fulfill({contentType: 'text/html', body: '<title>Talk</title>'});
-    if (path === '/quests') return route.fulfill({contentType: 'text/html', body: fs.readFileSync(pagePath, 'utf8')});
+    if (path === '/quests') return route.fulfill({contentType: 'text/html', body: DATA.pages[url.searchParams.get('lang')] || fs.readFileSync(pagePath, 'utf8')});
+    if (st.down && path.startsWith('/api/')) return route.abort();
     if (path === '/api/quest-board') return json(DATA.board);
     if (path === '/api/quest-request') { st.posts.push(JSON.parse(req.postData())); return json({ok: true, id: 'r1'}); }
     if (path.startsWith('/api/quest-request/')) { st.reads++; return json(st.answer); }
     if (path.startsWith('/api/quest/')) { const id = path.split('/').pop(), c = Object.values(DATA.board.lanes).flat().find(x => x.id === id) || {};
       const more = {}; for (const k of ['waiting_for', 'cancellation']) if (k in c) more[k] = c[k];
       return json(Object.assign({id, contract: {}, rounds: [], options: c.options || [], cancel_children: c.cancel_children || []}, more)); }
+    if (path === '/api/quest-owner') { st.posts.push(JSON.parse(req.postData()));
+      if (st.hold) return st.hold.then(() => route.fulfill({status: 202, contentType: 'application/json', body: '{"ok": true}'}));
+      return route.fulfill({status: 409, contentType: 'application/json', body: JSON.stringify({ok: false, msg: 'This card is not waiting for your answer.'})}); }
     if (path === '/api/me') return json({user: 'owner', can_write: true});
     if (path.startsWith('/api/')) return json({});
     return route.fulfill({status: 404, body: ''});
   });
   await page.clock.install({time: Date.now() + OFF});
-  await page.goto('http://quest.test/quests'); await page.waitForSelector('#board .card[data-id]');
+  await page.goto('http://quest.test/quests' + (lang ? '?lang=' + lang : '')); await page.waitForSelector('#board .card[data-id]');
+  // only the request's polling waits are shortened: answers come at once, and a test can read more than 50 times
+  await page.evaluate(() => { const later = window.setTimeout; window.setTimeout = (fn, ms, ...args) => later(fn, ms === 3000 || ms === 10000 ? 20 : ms, ...args); });
   return {page, st};
 }
-const until = async (read, ok) => { const end = Date.now() + 9000; for (;;) { const v = await read(); if (ok(v) || Date.now() > end) return v; await new Promise(r => setTimeout(r, 100)); } };
+// a wait that runs out fails the run and says what it waited for
+const until = async (read, ok, what = '') => { const end = Date.now() + 9000; for (;;) { const v = await read(); if (ok(v)) return v;
+  if (Date.now() > end) throw new Error(`wait ran out ${what}: ${read} until ${ok}; last value ${JSON.stringify(v)}`); await new Promise(r => setTimeout(r, 50)); } };
+// a click returns before its request has gone out: wait for the post of this action and card, then return the newest one
+const posted = async (st, quest, action) => { const last = () => st.posts[st.posts.length - 1]; await until(last, p => p && p.quest === quest && p.action === action); return last(); };
 const pop = page => page.evaluate(() => { const p = document.getElementById('pop'), a = p.querySelector('.cact');
   return {hidden: p.hidden, underStatus: !!p.querySelector('.st + .cact'), main: [...p.querySelectorAll('.cact .opt .btn.main')].map(b => b.textContent),
     opts: [...p.querySelectorAll('.cact .opt')].map(o => o.querySelector('.btn').textContent + ' | ' + o.querySelector('p').textContent),
     apart: [...p.querySelectorAll('.cact .cx .btn, .cact .cx .lnk')].map(b => b.textContent), ask: a && a.querySelector('.ask') ? a.querySelector('.ask').textContent : '',
     said: a && a.querySelector('.said') ? a.querySelector('.said').textContent : '', old: [...p.querySelectorAll('.acts .btn')].map(b => b.textContent),
     st: (p.querySelector('.st') || {}).textContent}; });
-const openCard = async (page, id) => { await page.evaluate(i => window.__tower.openPop(i), id); await until(() => pop(page), v => !v.hidden && v.underStatus); };
+const openCard = async (page, id, ready = v => v.underStatus) => { await page.evaluate(i => window.__tower.openPop(i), id); await until(() => pop(page), v => !v.hidden && ready(v), 'for card ' + id); };
+// a card that offers nothing: wait until the page has the full record, which could still have brought options
+const openBare = async (page, id) => { const read = page.waitForResponse('**/api/quest/' + id), opened = openCard(page, id, v => v.st);
+  await (await read).finished(); await page.evaluate(() => fetch('/api/me').then(r => r.json())); await opened; };
 const shut = async page => { await page.evaluate(() => window.__tower.closePop(true)); };
 const markCancelled = (id, at) => {
   const {parked, dropped} = DATA.board.lanes, i = parked.findIndex(c => c.id === id), card = parked.splice(i, 1)[0];
@@ -122,25 +153,23 @@ const markCancelled = (id, at) => {
   await shut(page);
   await openCard(page, 'p1aaaaaa'); out.p1 = await pop(page);
   if (shots) { await new Promise(r => setTimeout(r, 800)); await page.screenshot({path: shots + '/card-1280.png'}); }
-  await page.locator('#pop .cact .btn.main').click(); out.sent = [st.posts.slice(-1)[0], (await pop(page)).said];
+  await page.locator('#pop .cact .btn.main').click(); out.sent = [await posted(st, 'p1aaaaaa', 'choose'), (await pop(page)).said];
   st.answer = {ok: true, msg: 'Resumed at scope'}; out.answer = (await until(() => pop(page), v => v.said.includes('Resumed'))).said;
   await shut(page); await openCard(page, 'p2aaaaaa');
   const sentAt = await page.evaluate(() => Date.now() / 1000);
   await page.locator('#pop [data-act="cancel"]').click(); out.ask = await pop(page);
   st.answer = {pending: true}; await page.locator('#pop .cact .why').fill('not needed');
-  await page.locator('#pop [data-act="cancelgo"]').click();
+  await page.locator('#pop [data-act="cancelgo"]').click(); const cancelPost = await posted(st, 'p2aaaaaa', 'cancel');
   const appliedAt = sentAt + 60;
   await page.clock.setSystemTime(appliedAt * 1000);
   const restore = markCancelled('p2aaaaaa', appliedAt);
   st.answer = {ok: true, msg: 'Cancelled', at: Math.floor(appliedAt), undo_s: 600};
-  out.cancel = [st.posts.slice(-1)[0], (await until(() => pop(page), v => v.said.includes('Cancelled') && v.apart.includes('Undo'))).apart];
+  out.cancel = [cancelPost, (await until(() => pop(page), v => v.said.includes('Cancelled') && v.apart.includes('Undo'))).apart];
   await page.clock.setSystemTime((appliedAt + 541) * 1000);
   await shut(page); await openCard(page, 'p2aaaaaa'); out.lateUndo = (await pop(page)).apart;
   st.answer = {ok: true, msg: 'Restored'}; await page.locator('#pop [data-act="undo"]').click();
-  restore(); out.undo = [st.posts.slice(-1)[0], (await until(() => pop(page), v => v.said.includes('Restored') && v.apart.includes('Cancel this card'))).apart];
+  const undoPost = await posted(st, 'p2aaaaaa', 'undo_cancel'); restore(); out.undo = [undoPost, (await until(() => pop(page), v => v.said.includes('Restored') && v.apart.includes('Cancel this card'))).apart];
 
-  // Speed up only the request's polling waits so this test can cross the previous 50-read cutoff.
-  await page.evaluate(() => { const later = window.setTimeout; window.setTimeout = (fn, ms, ...args) => later(fn, ms === 3000 || ms === 10000 ? 20 : ms, ...args); });
   st.answer = {pending: true}; st.reads = 0;
   const sentAgain = await page.evaluate(() => Date.now() / 1000);
   await page.locator('#pop [data-act="cancel"]').click(); await page.locator('#pop [data-act="cancelgo"]').click();
@@ -156,14 +185,31 @@ const markCancelled = (id, at) => {
   await shut(page); await openCard(page, 'k1aaaaaa');
   out.queuedChild = await page.locator('#pop .cact .cx').textContent(); out.childActions = await pop(page);
   await shut(page); await openCard(page, 'm1aaaaaa'); await page.locator('#pop [data-act="cancel"]').click(); out.mom = await pop(page);
-  st.answer = {pending: true}; await page.locator('#pop [data-act="cancelgo"][data-kids="detach"]').click(); out.momPost = st.posts.slice(-1)[0];
+  st.answer = {pending: true}; await page.locator('#pop [data-act="cancelgo"][data-kids="detach"]').click(); out.momPost = await posted(st, 'm1aaaaaa', 'cancel');
   await shut(page); await openCard(page, 'r1aaaaaa'); out.r1 = await pop(page);
   await page.locator('#pop .cact .opt .btn', {hasText: 'Send back'}).click(); out.sendBack = await pop(page);
-  await shut(page); await openCard(page, 'r2aaaaaa'); await new Promise(r => setTimeout(r, 300)); out.r2 = await pop(page);
-  await shut(page); await openCard(page, 'd1aaaaaa'); out.d1 = await pop(page);
+  // two refreshes, each with a changed board, while the owner writes: the text and the place of the cursor stay
+  const words = page.locator('#pop .cact .why'), queued = DATA.board.lanes.queued[0];
+  const tenSeconds = async title => { queued.title = title; const read = page.waitForResponse('**/api/quest/r1aaaaaa');
+    await page.clock.runFor(10500); await (await read).finished(); await page.evaluate(() => fetch('/api/me').then(r => r.json()));
+    return until(() => page.evaluate(t => document.getElementById('board').textContent.includes(t), title), v => v); };
+  await words.click(); await page.keyboard.type('The buton'); await page.keyboard.press('ArrowLeft'); await page.keyboard.press('ArrowLeft');
+  out.typed = [await tenSeconds('Refreshed once')]; await page.keyboard.type('t'); await page.keyboard.press('End');
+  out.typed.push(await tenSeconds('Refreshed twice')); await page.keyboard.type(' is too small'); out.typed.push(await words.inputValue());
+  // an answer that was refused, then one that was not sent: the words stay in the box
+  const answered = async text => [(await until(() => pop(page), v => v.said.includes(text))).said, await words.count() ? await words.inputValue() : null];
+  st.answer = {ok: false, msg: 'Not taken'}; await page.locator('#pop [data-act="sendback"]').click(); out.refused = await answered('Not taken');
+  st.down = true; await page.locator('#pop [data-act="sendback"]').click(); out.notSent = await answered('could not be sent');
+  // the notice about a failed refresh goes away with the next good read
+  const status = () => page.evaluate(() => { const s = document.getElementById('status'); return [s.textContent, s.className]; });
+  await page.evaluate(() => window.__tower.refresh()); out.status = [await until(status, v => v[1] === 'bad')];
+  st.down = false; await page.evaluate(() => window.__tower.refresh()); out.status.push(await until(status, v => !v[0]));
+  await shut(page); await openBare(page, 'r2aaaaaa'); out.r2 = await pop(page);
+  await shut(page); await openBare(page, 'd1aaaaaa'); out.d1 = await pop(page);
   // the Undo goes away at the deadline on its own, with the card still open
   DATA.board.lanes.dropped[1].cancellation.undo_until = await page.evaluate(() => Date.now() / 1000 + 2);
-  await shut(page); await openCard(page, 'd2aaaaaa'); out.d2 = [(await pop(page)).apart, (await until(() => pop(page), v => !v.apart.includes('Undo'))).apart];
+  await shut(page); await openCard(page, 'd2aaaaaa'); out.d2 = [(await pop(page)).apart]; await page.clock.fastForward(2000);
+  out.d2.push((await until(() => pop(page), v => !v.apart.includes('Undo'))).apart);
   out.errors = st.errors; out.dialogs = st.dialogs;
   const phone = await open(browser, {width: 390, height: 844});
   out.phone = await phone.page.evaluate(() => [document.documentElement.scrollWidth - innerWidth, !!document.querySelector('.lane.build > .card.held.warm')]);
@@ -171,8 +217,57 @@ const markCancelled = (id, at) => {
   await openCard(phone.page, 'p1aaaaaa'); out.phonePop = await phone.page.evaluate(() => [...document.querySelectorAll('#pop .cact .btn')].map(b => Math.round(b.getBoundingClientRect().right) <= innerWidth));
   if (shots) { await new Promise(r => setTimeout(r, 800)); await phone.page.screenshot({path: shots + '/card-390.png'}); }
   phone.st.answer = {ok: true, msg: 'Open Talk to edit the contract'}; await phone.page.locator('#pop .cact .opt .btn', {hasText: 'Edit the contract'}).click();
-  await phone.page.waitForURL('**/talk', {timeout: 9000}).catch(() => {}); out.talk = [new URL(phone.page.url()).pathname, phone.st.posts.slice(-1)[0]];
+  await phone.page.waitForURL('**/talk', {timeout: 9000}); out.talk = [new URL(phone.page.url()).pathname, await posted(phone.st, 'p1aaaaaa', 'choose')];
   out.errors = out.errors.concat(phone.st.errors);
+  // every new round names what sent the card back, in each language
+  const slot = DATA.board.lanes.running[1], rows = DATA.board.lanes.live.find(c => c.id === 'l7aaaaaa').stages; out.rounds = {}; slot.step = 'build';
+  for (const lang of Object.keys(DATA.pages)) {
+    slot.run.round = 1; slot.stages = []; const {page, st} = await open(browser, {width: 1280, height: 800}, lang), said = [];
+    for (let n = 2; n <= 5; n++) { slot.run.round = n; slot.stages = rows.slice(0, n - 1); await page.evaluate(() => window.__tower.refresh());
+      said.push(await page.evaluate(() => document.getElementById('status').textContent)); }
+    await page.evaluate(() => window.__tower.openPop('l7aaaaaa'));
+    const line = () => page.evaluate(() => { const d = [...document.querySelectorAll('#pop dt')].find(x => x.textContent === tr('fact.rounds')); return d ? d.nextElementSibling.textContent : ''; });
+    out.rounds[lang] = [said, await until(line, v => v)]; out.errors = out.errors.concat(st.errors); await page.close(); }
+  // the owner's question runs out of time while he writes: the next round names its cause, and the words stay in the open card
+  const lanes = DATA.board.lanes, nextRound = {...DATA.owner, state: 'running', step: 'build', needs_owner: false, waiting_for: null, run: {...DATA.owner.run, round: 3},
+    stages: [...DATA.owner.stages, {step: 'owner', round: 2, actor: 'scheduler', started: DATA.now - 60, ended: DATA.now - 5, seconds: 55, outcome: 'fail', summary: 'round 3: owner (default) chose one more round'}]};
+  delete nextRound.owner_question; out.timeout = {};
+  for (const lang of Object.keys(DATA.pages)) {
+    lanes.review = [DATA.owner]; const {page, st} = await open(browser, {width: 1280, height: 800}, lang), box = page.locator('#pop .cact .why');
+    const text = async () => await box.count() ? await box.inputValue() : null, status = () => page.evaluate(() => document.getElementById('status').textContent);
+    await openCard(page, 'o1aaaaaa'); await box.click(); await page.keyboard.type('Keep the button');
+    lanes.review = []; lanes.running.push(nextRound); await page.evaluate(() => window.__tower.refresh()); const said = await status();
+    await page.locator('#pop [data-act="owner"][data-choice="round"]').click();
+    const refused = await until(() => pop(page), v => v.said.includes('not waiting')), left = [await text()];
+    await page.evaluate(() => window.__tower.refresh()); await shut(page); await openCard(page, 'o1aaaaaa'); left.push(await text());
+    out.timeout[lang] = {said, refused: refused.said, left, post: st.posts.slice(-1)[0]};
+    out.errors = out.errors.concat(st.errors); lanes.running.pop(); await page.close(); }
+  // the same, but the new build waits for quota first: the scheduler then closes the owner step as skipped, and the card goes through the queue
+  const held = {...nextRound, stages: [...DATA.owner.stages, {...nextRound.stages.slice(-1)[0], outcome: 'skipped', summary: 'stopped: vendor out of quota'}]}; out.quota = {};
+  for (const lang of Object.keys(DATA.pages)) {
+    lanes.review = [DATA.owner]; const {page, st} = await open(browser, {width: 1280, height: 800}, lang), refresh = () => page.evaluate(() => window.__tower.refresh());
+    lanes.review = []; lanes.queued.push({...held, state: 'queued', blocked_by: {code: 'quota', params: {vendor: 'claude'}, since: DATA.now - 5}}); await refresh();
+    lanes.queued.pop(); lanes.running.push(held); await refresh();
+    out.quota[lang] = await page.evaluate(() => document.getElementById('status').textContent);
+    out.errors = out.errors.concat(st.errors); lanes.running.pop(); await page.close(); }
+  // the same as the first, but the cursor has left the box before the refresh
+  lanes.review = [DATA.owner]; const left = await open(browser, {width: 1280, height: 800}); await openCard(left.page, 'o1aaaaaa');
+  await left.page.locator('#pop .cact .why').fill('Not sent yet'); await left.page.evaluate(() => document.activeElement.blur());
+  lanes.review = []; lanes.running.push(nextRound); await left.page.evaluate(() => window.__tower.refresh());
+  await until(() => left.page.locator('#pop [data-act="owner"]').count(), n => !n);
+  out.unsent = await left.page.locator('#pop .cact .why').count() ? await left.page.locator('#pop .cact .why').inputValue() : null; out.errors = out.errors.concat(left.st.errors);
+  // the answer is taken while he writes on: what was sent leaves the box, what came after it stays, also when the question is gone
+  out.taken = {};
+  for (const more of ['', ' and its label']) {
+    lanes.running.pop(); lanes.review = [DATA.owner]; const {page, st} = await open(browser, {width: 1280, height: 800}), box = page.locator('#pop .cact .why');
+    let release; st.hold = new Promise(r => { release = r; });
+    await openCard(page, 'o1aaaaaa'); await box.fill('Keep the button'); await page.locator('#pop [data-act="owner"][data-choice="round"]').click();
+    await until(() => st.posts.length, n => n); await box.click(); await page.keyboard.press('End'); if (more) await page.keyboard.type(more);
+    const answer = page.waitForResponse('**/api/quest-owner'), board = page.waitForResponse('**/api/quest-board'); release(); await (await answer).finished(); await (await board).finished();
+    const seen = [await until(() => box.inputValue(), v => v === (more ? 'Keep the button' + more : ''))]; if (more) { await page.keyboard.type(' too'); seen.push(await box.inputValue()); }
+    await page.evaluate(() => document.activeElement.blur()); lanes.review = []; lanes.running.push(nextRound); await page.evaluate(() => window.__tower.refresh());
+    await until(() => page.locator('#pop [data-act="owner"]').count(), n => !n);
+    seen.push(await box.count() ? await box.inputValue() : null); out.taken[more] = [st.posts.map(p => p.reason), seen]; out.errors = out.errors.concat(st.errors); await page.close(); }
   await browser.close(); console.log(JSON.stringify(out));
 })().catch(error => { console.log(JSON.stringify({fail: String(error.stack || error.message || error)})); process.exit(0); });
 '''
@@ -180,9 +275,12 @@ const markCancelled = (id, at) => {
 
 def run_driver(page=PAGE, shots=''):
     temp = tempfile.mkdtemp(prefix='quest-actions-')
+    with open(page, 'rb') as f:
+        source = f.read()
+    pages = {lang: i18n.serve_page('quest.html', source, f'/quests?lang={lang}').decode() for lang in LANGS}
     try:
         paths = [os.path.join(temp, n) for n in ('driver.js', 'data.json')]
-        for path, text in zip(paths, (DRIVER, json.dumps({'board': board(), 'now': time.time()}))):
+        for path, text in zip(paths, (DRIVER, json.dumps({'board': board(), 'owner': owner_card(), 'now': time.time(), 'pages': pages}))):
             with open(path, 'w') as f:
                 f.write(text)
         env = dict(os.environ, NODE_PATH=os.environ.get('NODE_PATH', f'{TOOLS}/node_modules'),
@@ -266,6 +364,50 @@ class CardActionsInBrowser(unittest.TestCase):
         self.assertIn('Send', self.out['sendBack']['ask'])
         self.assertEqual(self.out['sendBack']['opts'], [])
 
+    def test_the_owners_words_and_cursor_survive_two_refreshes(self):
+        self.assertEqual(self.out['typed'], [True, True, 'The button is too small'])
+
+    def test_an_answer_that_was_refused_or_not_sent_stays_in_the_box(self):
+        self.assertEqual(self.out['refused'], ['Scheduler: Not taken', 'The button is too small'])
+        self.assertEqual(self.out['notSent'], ['Scheduler: The change could not be sent.', 'The button is too small'])
+
+    def test_the_notice_about_a_failed_refresh_ends_with_the_next_good_read(self):
+        self.assertEqual(self.out['status'], [['Unable to refresh. Showing the last snapshot.', 'bad'], ['', '']])
+
+    def test_a_new_round_names_what_sent_the_card_back_in_every_language(self):
+        causes = {'en': ('Build failed', 'Scope check failed', 'Tests failed', 'Review asked for changes'),
+                  'zh-TW': ('建置失敗', '範圍檢查沒過', '測試沒過', '審查要求修改'),
+                  'zh-CN': ('构建失败', '范围检查没过', '测试没过', '审查要求修改'),
+                  'ja': ('ビルド失敗', '範囲チェック不合格', 'テスト不合格', 'レビューで修正依頼')}
+        for lang, words in causes.items():
+            said, line = self.out['rounds'][lang]
+            self.assertEqual(line, ' · '.join(('5',) + words), lang)
+            for i, text in enumerate(said):
+                self.assertEqual([w for w in words if w.lower() in text.lower()], [words[i]], (lang, text))
+                self.assertIn(str(i + 2), text)
+        self.assertEqual(self.out['rounds']['en'][0][2], 'R2AA: tests failed. Back to build, round 4. It keeps its slot.')
+
+    REVIEW_ROUND = {'en': 'O1AA: review asked for changes. Back to build, round 3.', 'zh-TW': 'O1AA：審查要求修改，回到建置，第 3 輪。',
+                    'zh-CN': 'O1AA：审查要求修改，回到构建，第 3 轮。', 'ja': 'O1AA: レビューで修正依頼。ビルドに戻り、ラウンド 3 です。'}
+
+    def test_a_round_that_starts_after_the_owners_time_ran_out_names_the_review(self):
+        self.assertEqual({lang: v['said'] for lang, v in self.out['timeout'].items()}, self.REVIEW_ROUND)
+
+    def test_a_round_that_waited_for_quota_after_the_owners_time_ran_out_still_names_the_review(self):
+        self.assertEqual(self.out['quota'], self.REVIEW_ROUND)
+
+    def test_an_answer_sent_after_the_question_ended_stays_in_the_box(self):
+        for lang, v in self.out['timeout'].items():
+            self.assertEqual(v['post'], {'quest': 'o1aaaaaa', 'choice': 'round', 'reason': 'Keep the button'}, lang)
+            self.assertIn('not waiting for your answer', v['refused'], lang)
+            self.assertEqual(v['left'], ['Keep the button'] * 2, lang)
+        self.assertEqual(self.out['unsent'], 'Not sent yet')
+
+    def test_words_written_while_the_answer_is_on_its_way_stay_in_the_box(self):
+        self.assertEqual(self.out['taken'], {
+            '': [['Keep the button'], ['', None]],
+            ' and its label': [['Keep the button'], ['Keep the button and its label', 'Keep the button and its label too', 'Keep the button and its label too']]})
+
     def test_answered_confirmation_offers_nothing_and_is_not_waiting(self):
         self.assertEqual((self.out['r2']['opts'], self.out['r2']['apart'], self.out['r2']['old']), ([], [], []))
         self.assertIn('Answer recorded', self.out['r2']['st'])
@@ -280,6 +422,13 @@ class CardActionsInBrowser(unittest.TestCase):
     def test_phone_fits(self):
         self.assertEqual(self.out['phone'], [0, True])
         self.assertTrue(self.out['phonePop'] and all(self.out['phonePop']))
+
+
+class Words(unittest.TestCase):
+    def test_the_english_page_is_in_english_and_no_language_speaks_of_the_striped_cell(self):
+        tables = {lang: i18n.load_strings(f'{_util.CORE}/hub-web/i18n/quest', lang) for lang in LANGS}
+        self.assertEqual([k for k, v in tables['en'].items() if re.search('[\u3040-\u30ff\u4e00-\u9fff]', str(v))], [])
+        self.assertEqual([lang for lang, t in tables.items() if re.search('斜紋|斜纹|斜線|stripe', t['zh.final.failed'])], [])
 
 
 if __name__ == '__main__':

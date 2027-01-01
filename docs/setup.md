@@ -46,18 +46,24 @@ There is nothing to choose. Setup looks from inside the sandbox and tells you wh
 |---|---|
 | Claude, writing code | The `bwrap` sandbox. It can change only the folder it was started in (not its `.git`), the conversation folder that Claude keeps for it in `~/.claude/projects` (its `memory` folder is read-only), the test-slot folder `~/.cache/avalon-cpu-slots`, temporary files, and Claude's sign-in file `~/.claude/.credentials.json`. The rest of your home folder is hidden, except Claude's program and settings. Files outside your home folder stay readable, and **the network is open** |
 | Gemini, and Claude through Antigravity, writing code | The same kind of sandbox. They see their own program and `~/.gemini`. They can change that folder, except the settings, instructions and hooks that Avalon knows there. Sign-ins of other tools are hidden, also those in environment variables |
+| Claude on macOS, writing code or only reading | The [macOS sandbox](macos.md). It sees the programs of the system, the folder it was started in and a private home folder. The rest of your home folder, other disks and the keychain are closed. **The network is open** |
 | Codex and Grok, writing code | The sandbox of the tool itself, inside the same kind of sandbox: they see only `~/.codex` or `~/.grok`, with the same rule |
+| Your project's `test` and `build` commands | The `bwrap` [test sandbox](security-model.md#the-test-sandbox-linux). By default, with a fully working `bwrap`, sign-ins and Avalon's state in your home folder are hidden. With `test_sandbox.mode` `off`, or only the basic part of `bwrap`, they stay readable |
 | Codex and Grok, when they only read | The sandbox of the tool itself. Avalon hides no credential folders from it |
-| Gemini and Claude, when they only read | No sandbox. They can read what you can read |
+| Gemini, and Claude on Linux, when they only read | No sandbox. They can read what you can read |
 | A local model | Answers questions only. Jobs that write are refused |
+| On macOS, every tool but Claude, writing code | Refused |
 
 For a card, "the folder it was started in" is a separate work copy. If you start a job yourself with `dispatch`, that is so only with `--worktree` or `--use-worktree`. Otherwise it is **the project folder itself**.
 
-If the sandbox does not work, jobs that write code are refused, for every tool, and that tool gets no such job for 24 hours. More: [Security model](security-model.md).
+If the sandbox does not work, jobs that write code are refused, for every tool, and that tool gets no such job for 24 hours (on macOS without this pause). Your tests still run, without a sandbox. More: [Security model](security-model.md).
 
 ### 4. Check
 
-Setup reads the state and the quota of your tools, which can take a few minutes, and runs [`avalon doctor`](doctor.md). When a check fails, it prints what to do next and goes on.
+Setup reads the state and the quota of your tools, which can take a few minutes. Then it says so and fetches the public list of models and prices from models.dev: one request that says nothing about
+you. Roles in the [model matrix](settings/model-matrix.md) need that list. Without a network setup says that it could not read it, and goes on. After that the usage service fetches the list once a day.
+
+Last, it runs [`avalon doctor`](doctor.md). When a check fails, it prints what to do next and goes on.
 
 ### 5. First card
 

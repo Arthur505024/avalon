@@ -179,5 +179,14 @@ class TestRules(TuneCase):
         self.assertEqual(set(s[0]), {'agent', 'kind', 'rule', 'from', 'to', 'reason', 'since', 'basis'})
         self.assertEqual(s[0]['basis'], 'reviews')
 
+    def test_no_quota_or_sign_in_does_not_count_against_the_model(self):
+        def row(ok, error=None):
+            return {'to': 'claude', 'kind': 'write', 'model': 'haiku', 'ok': ok, 'ts': self.now, 'error': error}
+        good = [row(True)] * 4
+        for err, want in (('quota_exhausted', (4, 1)), ('rate_limited', (4, 1)), ('unauthorized', (4, 1)), ('not_found', (8, 0.5)), (None, (8, 0.5))):
+            s = tune.model_stats(good + [row(False, err)] * 4, revs=[], weight=0.5, reviewed=set())[('claude', 'write', 'haiku')]
+            self.assertEqual((s['runs'], s['success']), want, err)
+
+
 if __name__ == '__main__':
     unittest.main()

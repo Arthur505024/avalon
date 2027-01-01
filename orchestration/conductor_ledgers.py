@@ -133,7 +133,8 @@ def locked_parent(path, *, create=False):
 def read(path, *, binary=False):
     with locked_parent(path) as dir_fd:
         fd = open_regular(dir_fd, os.path.basename(path), os.O_RDONLY)
-        return os.fdopen(fd, 'rb') if binary else os.fdopen(fd, encoding='utf-8')
+        # a row can be cut off inside a character: only that row is lost, not the whole ledger
+        return os.fdopen(fd, 'rb') if binary else os.fdopen(fd, encoding='utf-8', errors='replace')
 
 
 def prepare(state):
@@ -151,9 +152,12 @@ def prepare(state):
 def append(path, row):
     data = json.dumps(row, ensure_ascii=False) + '\n'
     with locked_parent(path, create=True) as dir_fd:
-        fd = open_regular(dir_fd, os.path.basename(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        fd = open_regular(dir_fd, os.path.basename(path), os.O_RDWR | os.O_CREAT | os.O_APPEND)
         with os.fdopen(fd, 'a', encoding='utf-8') as stream:
             os.fchmod(fd, 0o600)
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b'\n':      # the last writer was cut off: do not join this row to its rest
+                data = '\n' + data
             stream.write(data)
 
 
@@ -172,7 +176,7 @@ def read_lines(state, name=DISPATCH_FILE, tail=None):
                 lines = f.read().splitlines()
             return lines[-tail:] if tail else lines
         try:
-            with open(old, encoding='utf-8') as f:
+            with open(old, encoding='utf-8', errors='replace') as f:
                 lines = f.read().splitlines()
             return lines[-tail:] if tail else lines
         except FileNotFoundError:
@@ -180,3 +184,32 @@ def read_lines(state, name=DISPATCH_FILE, tail=None):
                 raise
     raise OSError(errno.EAGAIN, 'ledger is moving', name)
 
+
+def peek_lines(state, name=DISPATCH_FILE):
+    """All lines of a ledger for a reader that must change nothing: unlike read_lines(), rows left in the old place, or in a move that was
+    interrupted, are read where they are. OSError when there is no ledger at all."""
+    parent = os.path.join(state, LEDGER_DIR)
+    for _ in range(2):
+        with directory(state) as state_fd:
+            try:
+                with directory(parent) as dir_fd:
+                    fcntl.flock(dir_fd, fcntl.LOCK_SH)          # nobody moves rows while they are read
+                    prefix = f'.{name}.migrating-'
+                    staged = sorted(entry for entry in os.listdir(dir_fd) if entry.startswith(prefix))
+                    size = int(staged[0].removeprefix(prefix)) if staged and staged[0].removeprefix(prefix).isdecimal() else None
+                    parts = [_peek(dir_fd, name, size), *(_peek(dir_fd, entry) for entry in staged), _peek(state_fd, name)]
+            except FileNotFoundError:                           # no new folder yet
+                parts = [_peek(state_fd, name)]
+        if any(part is not None for part in parts):
+            return [line for part in parts for line in part or ()]
+    raise FileNotFoundError(errno.ENOENT, 'no ledger', name)
+
+
+def _peek(dir_fd, name, size=None):
+    """The lines of one file, None when it is missing. size: only its first bytes; what an interrupted move added after them is still in the staged file."""
+    try:
+        fd = open_regular(dir_fd, name, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as f:
+        return f.read(-1 if size is None else size).decode('utf-8', 'replace').splitlines()

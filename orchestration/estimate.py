@@ -63,6 +63,8 @@ def model_counts(wname, model):
 # Claude models have a price basis, and Fable = Opus is a guess.
 # REREAD_AFTER_RESET_S: how long after a reset we ask for a reading at once. If none has come by then, go back to the normal interval
 REREAD_AFTER_RESET_S = 7200
+PREDS_DAYS = 15             # calibration looks at jobs of the last 14 days; 30 days of forecasts were 6 MB
+COVER_MIN = 0.8             # a job is scored only when the usable intervals hold at least this share of its units
 UNIT_WEIGHTS = {
     'kind': {'input': 1.0, 'output': 5.0, 'thinking': 5.0, 'cache_write': 1.25, 'cache_read': 0.1},
     'model': {'haiku': 1 / 3, 'sonnet': 1.0, 'opus': 5 / 3, 'fable': 5 / 3},
@@ -200,6 +202,8 @@ def rotate(path, max_bytes, keep_days, now=None):
                 pass
     if len(keep) > 20000:
         old, keep = old + keep[:-20000], keep[-20000:]
+    if not old:                     # nothing to drop: no rewrite, and no empty section in the archive
+        return
     os.makedirs(f'{STATE}/archive', mode=0o700, exist_ok=True)
     with gzip.open(f'{STATE}/archive/{os.path.basename(path)}.gz', 'at') as g:
         g.writelines(old)
@@ -334,7 +338,7 @@ def overlap(a0, a1, b0, b1):
 def intervals(readings, pool_jobs, c):
     """Neighbouring readings of one reset period -> observations. Not used: a reset between, falling values, bad distance, a job without tokens."""
     rs = sorted(readings, key=lambda r: r['ts'])
-    out, prev = [], None
+    out, pairs, prev = [], [], None
     for r in rs:
         if prev is None:
             prev = r
@@ -348,10 +352,20 @@ def intervals(readings, pool_jobs, c):
         prev = r
         if broken or dt > c['max_gap_h'].get(r['window'], 24) * 3600 or r['used'] >= 99:     # at the limit we cannot see how much was really used
             continue
+        pairs.append((t0, t1, float(r['used'] - p_used), []))
+    # The pairs are in order and do not overlap: each job is read once and finds its own pairs by bisection. A job outside every pair is
+    # never compared. Jobs stay in the given order, so that the sums are the same to the last digit
+    t0s, t1s = [p[0] for p in pairs], [p[1] for p in pairs]
+    for j in pool_jobs:
+        start, end = j['start'], j['end']
+        first = bisect.bisect_right(t1s, start) if end > start else bisect.bisect_left(t1s, end)
+        for k in range(first, bisect.bisect_left(t0s, end)):
+            pairs[k][3].append((j, start, end))
+    for t0, t1, y, near in pairs:
         share, share_l, tok, tok_l, raw, unknown, split = {}, {}, 0.0, 0.0, 0.0, False, True
-        for j in pool_jobs:
-            span = j['end'] - j['start']
-            ov = overlap(t0, t1, j['start'], j['end']) if span > 0 else (1.0 if t0 < j['end'] <= t1 else 0.0)
+        for j, start, end in near:
+            span = end - start
+            ov = overlap(t0, t1, start, end) if span > 0 else 1.0
             if ov <= 0:
                 continue
             if j['units_legacy'] is None:
@@ -365,8 +379,8 @@ def intervals(readings, pool_jobs, c):
             raw += (j['tokens'] or 0) * f_
             split = split and j['split']
         if not unknown:      # /100,000: x = weighted (0 unless all jobs are split), xl = old basis, xr = plain tokens (weights_check)
-            out.append({'t0': t0, 't1': t1, 'h': dt / 3600, 'x': tok / 1e5 if split else 0.0, 'xl': tok_l / 1e5, 'xr': raw / 1e5,
-                        'split': split and tok > 0, 'y': float(r['used'] - p_used), 'jobs': share, 'jobs_l': share_l})
+            out.append({'t0': t0, 't1': t1, 'h': (t1 - t0) / 3600, 'x': tok / 1e5 if split else 0.0, 'xl': tok_l / 1e5, 'xr': raw / 1e5,
+                        'split': split and tok > 0, 'y': y, 'jobs': share, 'jobs_l': share_l})
     return out
 
 
@@ -638,9 +652,9 @@ def weights_check(obs, hl, prior, c):
 
 
 # -- 7. Calibration --
-def implied_cost(job_id, obs, prof, job_secs):
+def implied_cost(job_id, obs, prof, whole):
     """What a job really used, from the readings: of each interval, (growth of used% - expected other use), shared by tokens.
-    None when the intervals cover less than 80% of the job."""
+    whole = all units of the job in this basis. None when the intervals hold less than COVER_MIN of them: the cost would come out too low."""
     tot, cov = 0.0, 0.0
     for o in obs:
         part = o['jobs'].get(job_id)
@@ -648,8 +662,8 @@ def implied_cost(job_id, obs, prof, job_secs):
             continue
         allt = sum(o['jobs'].values())
         tot += max(0.0, o['y'] - expected_use(prof, o['t0'], o['t1'])) * part / allt
-        cov += 1
-    return tot if cov else None
+        cov += part
+    return tot if cov and whole and cov >= COVER_MIN * whole else None
 
 
 def calibrate(evals, c):
@@ -695,6 +709,7 @@ def estimate(now=None, pol=None, write=True):
     tstats = token_stats(all_jobs, now)
     prev = rjson(OUT, {}) or {}
     snaps = sorted(read_jsonl(PREDS), key=lambda s: s.get('ts', 0))      # sorted: rows written late must not end the search early
+    snap_ts = [s.get('ts', 0) for s in snaps]
     pools = {}
     for (agent, env), info in pm.items():
         p = pools.setdefault(info['pool'], {'vendor': info['vendor'], 'account': info['account'], 'quota': info['quota'], 'agents': set(), 'envs': set()})
@@ -770,20 +785,17 @@ def estimate(now=None, pol=None, write=True):
             # Calibration: the last forecast before the start against what the readings show
             evals = []
             for j in pjw:
-                if (j['units_legacy'] if basis == 'legacy' else (j['units'] if j['split'] else None)) is None or j['end'] > row['last_reading'] or now - j['end'] > 14 * 86400 or 'arthur' not in row:
+                whole = j['units_legacy'] if basis == 'legacy' else (j['units'] if j['split'] else None)
+                if whole is None or j['end'] > row['last_reading'] or now - j['end'] > 14 * 86400 or 'arthur' not in row:
                     continue
-                snap = None
-                for s in snaps:
-                    if s.get('ts', 0) <= j['start']:
-                        snap = s
-                    else:
-                        break
+                i = bisect.bisect_right(snap_ts, j['start'])
+                snap = snaps[i - 1] if i else None
                 if snap_basis(snap, pid, wname) != basis:
                     continue                                            # the forecast used another basis: no comparison
                 pr = ((snap or {}).get('preds') or {})
                 pred = next((pr[k][wname] for k in (f'{j["agent"]}|{j["kind"]}|{j["model"]}', f'{j["agent"]}|{j["kind"]}|*', f'{j["agent"]}|*|*')
                              if k in pr and pr[k].get(wname)), None)
-                act = implied_cost(j['id'], obs, row['arthur'], j['seconds']) if pred else None
+                act = implied_cost(j['id'], obs, row['arthur'], whole) if pred else None
                 if pred and act is not None:
                     evals.append({'t': j['end'], 'lo': pred[0], 'mid': pred[1], 'hi': pred[2], 'actual': round(act, 3)})
             evals.sort(key=lambda e: e['t'])
@@ -837,7 +849,7 @@ def estimate(now=None, pol=None, write=True):
                         pb.setdefault(v['pool'], {})[wn] = b
             append(PREDS, [{'ts': int(now), 'preds': snap, 'pool_basis': pb}])
         rotate(HISTORY, c['history_max_bytes'], c['history_days'], now)
-        rotate(PREDS, c['preds_max_bytes'], 30, now)
+        rotate(PREDS, c['preds_max_bytes'], PREDS_DAYS, now)
     return res
 
 

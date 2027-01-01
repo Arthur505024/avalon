@@ -20,6 +20,16 @@ RUNS = {'parked/deploy': WAIT, 'parked/answered': WAIT, 'second': {'step': 'revi
         'parked/failed': {'step': 'test', 'history': [{'event': 'park', 'cause': 'test_fail'}]}, 'done/finished': {'step': 'done'},
         'confirm/answered': {'answer': 'confirm'}}
 
+GOLDEN = [   # the answer before the list moved to orchestration/owner_questions.py: id, title, question, options (id, consequence), recommended
+    ('deploy', 'New look', 'This change is merged and tested. Should it go live?', [('confirm:deploy', 'deploys'), ('reject:deploy', 'reverts_merge'), ('send_back:deploy', 'reverts_merge')], 'confirm:deploy'),
+    ('accept', 'accept', 'This work waits for your confirmation. Is it done?', [('confirm:owner', 'marks_confirmed'), ('reject:owner', 'parks_card'), ('send_back:owner', 'requeued_with_words'), ('cancel', 'card_cancelled')], 'confirm:owner'),
+    ('held', 'held', 'This card is parked and waits for you. What should happen next?', [('resume', 'back_to_queue'), ('edit_contract', 'opens_talk'), ('cancel', 'card_cancelled')], 'resume'),
+    ('words', 'words', 'This card is paused. Should it continue?', [('resume', 'back_to_queue'), ('cancel', 'card_cancelled')], 'resume'),
+    ('money', 'money', 'This card is parked and waits for you. What should happen next? Reason: It costs 5 USD a month', [('resume', 'back_to_queue'), ('edit_contract', 'opens_talk'), ('cancel', 'card_cancelled')], 'resume'),
+    ('cost', 'cost', 'This card needs your approval. What should happen next? Reason: It needs a paid plan', [('hand_to_system', 'finds_alternative'), ('snooze', 'asks_again_tomorrow'), ('dismiss', 'card_closed')], 'snooze'),
+    ('second', 'second', 'The second review still asks for changes. Merge now, do one more round, or park it?', [('merge', 'merges_with_followups'), ('round', 'one_more_round'), ('park', 'parks_card')], 'round'),
+]
+
 
 class OwnerDecisions(Base):
     def setUp(self):
@@ -50,6 +60,11 @@ class OwnerDecisions(Base):
         self.assertIn('It costs 5 USD a month', cards['money']['question'])
         self.assertEqual(([o['code'] for o in cards['second']['options']], cards['second']['recommended']), (['merge', 'round', 'park'], 'round'))
 
+    def test_the_answer_is_the_one_from_before_the_list_had_a_home_of_its_own(self):
+        want = [{'id': i, 'title': title, 'question': question, 'options': [{'id': o, 'code': o.split(':')[0], 'consequence': c} for o, c in options],
+                 'recommended': best, 'links': {'self': f'/api/v1/quests/{i}'}} for i, title, question, options, best in GOLDEN]
+        self.assertEqual(self.call('GET', PATH, secret=self.board), (200, {'decisions': want, 'total': len(want)}))
+
     def ids(self):
         return [d['id'] for d in self.call('GET', PATH, secret=self.board)[1]['decisions']]
 
@@ -73,8 +88,8 @@ class OwnerDecisions(Base):
 
     def test_review_choices_match_the_runner(self):
         import quest_runner
-        from avalon import api_v1
-        self.assertEqual(tuple(c for c, _ in api_v1.REVIEW_CHOICES), quest_runner.OWNER_CHOICES)
+        import owner_questions
+        self.assertEqual(tuple(c for c, _ in owner_questions.REVIEW_CHOICES), quest_runner.OWNER_CHOICES)
 
     def test_read_only_scope_and_switch(self):
         for method in ('POST', 'PUT', 'PATCH', 'DELETE'):

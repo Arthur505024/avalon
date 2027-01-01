@@ -158,8 +158,11 @@ def child_id(mom_id, kind, n):
 
 
 def inherited(mom):
-    """What every card that grows out of `mom` keeps: its goal (budget, switch, vendor limits), milestone and project (which repo)."""
-    return {k: mom[k] for k in ('project', 'goal', 'milestone') if mom.get(k) is not None}
+    """What every card that grows out of `mom` keeps: its project (which repo), its goal (budget, switch, vendor limits) and milestone, also when
+    only the milestone lists `mom`."""
+    import goals
+    goal, milestone = goals.place_of(mom)
+    return {k: v for k, v in (('project', mom.get('project')), ('goal', goal), ('milestone', milestone)) if v is not None}
 
 
 def child_card(mom, cid, title, note, now, added_by, grade='dev', chain=None, after=(), **extra):
@@ -321,7 +324,12 @@ def _edit(backlog, edits):
                 task.update({k: v for k, v in fields.items() if v is not DROP})
                 for k in [k for k, v in fields.items() if v is DROP]:
                     task.pop(k, None)
+        by = {t.get('id'): t for t in data['tasks']} if pending else {}
         for i in [i for i in pending if isinstance(edits[i], _New)]:
+            if mom := by.get(edits[i].get('parent')):   # read again under the lock: the milestones may have a new order since the card was made
+                for k in ('project', 'goal', 'milestone'):
+                    edits[i].pop(k, None)
+                edits[i].update(inherited(mom))
             data['tasks'].append(dict(edits[i]))
             pending.discard(i)
         if pending:
@@ -348,7 +356,11 @@ class _Move:
                 import scheduler
                 self.by_id[qid] = scheduler._quests([task])[0]
                 self.snap['quests'].append(self.by_id[qid])
-            self.by_id.get(qid, {}).update({k: v for k, v in fields.items() if k in ('order', 'order_pinned', 'after', 'chain')})
+            self.by_id.get(qid, {}).update({k: v for k, v in fields.items() if k in ('order', 'order_pinned', 'chain')})
+        from rules.start import waits_on
+        for qid, quest in self.by_id.items():           # as in scheduler._quests: an edit can also change whom other cards wait for
+            if qid in self.tasks:
+                quest['after'] = waits_on(self.tasks[qid], self.tasks)
 
     def queued(self):
         return [q for q in self.snap['quests'] if q.get('state') == 'queued']
@@ -360,6 +372,7 @@ class _Move:
     def start(self, req):
         import quest_runner
         import scheduler
+        from steps.chain import remember
         qid, quest = req['quest'], self.by_id.get(req['quest'])
         if quest['state'] != 'queued':
             return False, f'Cannot start: it is {quest["state"]}, not waiting in the queue', None
@@ -378,6 +391,7 @@ class _Move:
             return False, f'Cannot start: {why}', None
         fb = scheduler.FALLBACK.pop(qid, None)
         act = quest_runner.start(quest_runner.card_for_start(self.tasks[qid], fb), self.cfg, self.now)
+        remember(qid, self.tasks)
         if fb and isinstance(act, dict):
             act['reason'] = f'{act.get("reason") or "started"}; built by {fb[0]} because {fb[2]}'
         if act.get('action') == 'park':                # nothing was launched (e.g. unknown project): no slot taken, nothing to undo
@@ -417,6 +431,18 @@ class _Move:
         self.apply(edits)
         return True, f'Moved to position {position} in the queue', {'id': qid, 'action': 'reorder', 'step': None, 'reason': f'order {position}'}
 
+    def _ahead(self, qid, written=False):
+        """The cards that qid waits for, directly or not. written: also along the ids on the cards, where a closed card still has its place."""
+        import scheduler
+        seen, stack = set(), [qid]
+        while stack:
+            node = stack.pop()
+            more = [*((self.by_id.get(node) or {}).get('after') or []),
+                    *(scheduler._list((self.tasks.get(node) or {}).get('after')) if written else [])]
+            stack += [a for a in more if a not in seen]
+            seen.update(more)
+        return seen
+
     def link(self, req):
         qid, target = req['quest'], req['target']
         quest, goal = self.by_id.get(qid), self.by_id.get(target)
@@ -433,18 +459,17 @@ class _Move:
             return False, 'Already in this chain', None
         if quest.get('chain'):
             return False, f'Already in chain {quest["chain"]}; a chain moves as a whole', None
+        import scheduler
         members = [q for q in self.snap['quests'] if chain and q.get('chain') == chain] or [goal]
-        tail = next((m for m in reversed(members) if not any(m['id'] in (o.get('after') or []) for o in members if o is not m)), members[-1])
-        seen, stack = set(), [tail['id']]
-        while stack:                                    # would the new wait close a loop?
-            node = stack.pop()
-            if node == qid:
-                return False, 'That would make the two wait on each other', None
-            if node not in seen:
-                seen.add(node)
-                stack.extend(self.by_id.get(node, {}).get('after') or [])
+        # the end of the chain: a card that is not finished or closed, and that no other such card comes after
+        live = [m for m in members if m['state'] not in (*scheduler.MERGED, *scheduler.DROPPED_STATES)]
+        inner = set().union(*(self._ahead(m['id'], written=True) for m in live))
+        tail = next((m for m in reversed(live) if m['id'] not in inner), goal)
+        if qid in self._ahead(tail['id']):              # the new wait would close a loop
+            return False, 'That would make the two wait on each other', None
         cid = chain or goal['id']
-        edits = {qid: {'after': list(quest.get('after') or []) + [tail['id']], 'chain': cid}}
+        # onto the ids written on the card, not onto quest['after'], where a closed card is already the one that took it over
+        edits = {qid: lambda t: {'after': [*scheduler._list(t.get('after')), tail['id']], 'chain': cid}}
         if not chain:
             edits[goal['id']] = {'chain': cid}
         self.apply(edits)
@@ -471,7 +496,7 @@ class _Move:
                 run = run or self._stoppable_run(qid, cancelling=req.get('action') in ('cancel', 'choose'))
             except _Refused as e:
                 return False, str(e), None
-            if not quest_runner.stop(run.get('pid')):
+            if not quest_runner.stop(quest_runner.run_pid(run)):
                 return False, 'Could not stop the run (the agent is still running); the slot stays taken. Try again', None
             act = quest_runner.park(run, reason, self.now)
             self.apply({qid: {'status': 'paused', 'paused_reason': reason, 'paused_by': who}})

@@ -1,9 +1,9 @@
 import _util  # noqa: F401  replaces HOME first
-import json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest
+import json, os, re, shlex, shutil, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'orchestration'))
-import paths, post_merge, projects, quest_requests, quest_runner, scheduler
+import paths, post_merge, projects, quest_requests, quest_runner, scheduler, wt_git
 from test_quest_runner import Base, task, CFG as task_cfg_base
 
 
@@ -38,6 +38,71 @@ class ProjectsTest(unittest.TestCase):
             self.assertEqual(projects.get('core')['repo'], '/tmp/other-core')
 
 
+class TrueFolder(unittest.TestCase):
+    """macOS opens a folder in any letter case and git writes the letters of the disk. This disk tells the letters apart, so a link stands for the
+    other spelling, realpath leaves it as typed (as on a Mac), and fcntl answers like F_GETPATH there."""
+    def setUp(self):
+        d = os.path.realpath(self.enterContext(tempfile.TemporaryDirectory()))
+        self.true, self.typed, self.wt = f'{d}/x/code/app', f'{d}/x/Code/app', f'{d}/wts/wt-aaaaaaaa'
+        os.makedirs(self.true)
+        os.symlink(f'{d}/x/code', f'{d}/x/Code')
+        git = lambda *a: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@localhost', '-C', self.true, *a], check=True, capture_output=True, timeout=60)  # noqa: E731
+        git('init', '-q', '-b', 'main')
+        git('commit', '-q', '--allow-empty', '-m', 'x')
+        git('worktree', 'add', '-q', '-b', 'avalon/wt-aaaaaaaa', self.wt)
+        self.file = f'{d}/projects.json'
+        self.register(self.typed)
+        self.enterContext(mock.patch.dict(os.environ, {'AVALON_WORKTREES': f'{d}/wts'}))
+        self.enterContext(mock.patch.object(projects, '_raw', side_effect=lambda path=None: json.load(open(self.file))))
+
+    def register(self, repo):
+        with open(self.file, 'w') as f:
+            json.dump({'app': {'repo': repo}}, f)
+
+    def mac(self, answer=None):
+        real, keep = os.path.realpath, lambda p, **kw: p if str(p).startswith(self.typed) else real(p, **kw)
+        answer = answer or (lambda fd, cmd, arg: os.readlink(f'/proc/self/fd/{fd}').encode().ljust(len(arg), b'\0') if cmd == 50 else self.fail(cmd))
+        self.enterContext(mock.patch.object(os, 'uname', return_value=mock.Mock(sysname='Darwin')))
+        self.enterContext(mock.patch.object(os.path, 'realpath', keep))
+        self.enterContext(mock.patch.object(paths.fcntl, 'F_GETPATH', 50, create=True))
+        self.enterContext(mock.patch.object(paths.fcntl, 'fcntl', side_effect=answer))
+
+    def test_a_job_in_the_true_folder_gets_the_language_of_the_project(self):
+        import language
+        with open(self.file, 'w') as f:
+            json.dump({'app': {'repo': self.typed, 'work_language': 'ja'}}, f)
+        self.enterContext(mock.patch.object(projects, '_saved_projects', return_value=None))
+        self.mac()
+        self.assertEqual(language.dir_language(self.true), 'ja')
+
+    def test_other_letters_on_a_mac_are_the_same_project(self):
+        self.mac()
+        self.assertIn('does not point to its project', wt_git.problem(self.wt, self.typed))      # what went wrong
+        repo = projects.get('app')['repo']
+        self.assertEqual(repo, self.true)
+        self.assertIsNone(wt_git.problem(self.wt, repo))
+        self.assertIsNone(wt_git.problem(self.wt))                       # looked up among all projects
+
+    def test_a_card_that_started_with_other_letters_goes_on(self):
+        self.mac()
+        st = {'id': 't1', 'project': 'app', 'repo': self.typed}          # noted before the projects had their true path; Resume keeps it
+        self.assertIsNone(wt_git.problem(self.wt, quest_runner._repo(st)))
+
+    def test_missing_folder_file_and_error_keep_the_path(self):
+        self.mac()
+        for given in ('/nonexistent/Code/app', self.file, 'a\0b'):
+            self.register(given)
+            self.assertEqual(projects.get('app')['repo'], given)
+        self.register(self.typed)
+        with mock.patch.object(paths.fcntl, 'fcntl', side_effect=OSError(22, 'Invalid argument')):
+            self.assertEqual(projects.get('app')['repo'], self.typed)
+
+    def test_linux_keeps_a_link_as_written(self):
+        with mock.patch.object(paths.fcntl, 'fcntl', side_effect=AssertionError('asked')):
+            self.assertEqual(projects.get('app')['repo'], self.typed)
+        self.assertIsNone(wt_git.problem(self.wt, self.typed))
+
+
 # Every Popen / run of build → scope → test → review → merge → verify as it was before cards could name a repository;
 # <MAIN> = quest_runner.MAIN, @ = logs/t1. in the state folder. The only change allowed is one more --dir <MAIN> in the build's dispatch ask.
 OLD_LAUNCHES = [
@@ -48,31 +113,48 @@ OLD_LAUNCHES = [
     ('<MAIN>/skills/dispatch/dispatch ask claude --model sonnet --from scheduler --mode read --kind review --request t1 --dir /tmp/wtpath --timeout 840 --title-stdin -- - <@review.r1.1800000000.in >@review.r1.1800000000.log 2>&1; echo $? >@review.r1.1800000000.log.rc.tmp; mv -f @review.r1.1800000000.log.rc.tmp @review.r1.1800000000.log.rc',
      '<MAIN>'),
     ('tests/run.sh </dev/null >@verify.r1.1800000000.log 2>&1; echo $? >@verify.r1.1800000000.log.rc.tmp; mv -f @verify.r1.1800000000.log.rc.tmp @verify.r1.1800000000.log.rc',
-     '<MAIN>'),
+     '<COPY>'),
 ]
+SHOW = ('-M', '--no-ext-diff', '--no-textconv', '--no-color',
+        '--src-prefix=a/', '--dst-prefix=b/', '--ignore-submodules=none',
+        '--submodule=short', '--diff-algorithm=myers', '--inter-hunk-context=0')
 OLD_RUNS = [
     ['git', '-C', '<MAIN>', 'diff', '--numstat', 'main...avalon/wt-1234abcd'],
-    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', 'main...avalon/wt-1234abcd'],
-    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', 'main', 'avalon/wt-1234abcd'],
-    ['git', '-C', '<MAIN>', 'diff', '--numstat', 'main...avalon/wt-1234abcd'],
+    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', '-z', '--ignore-submodules=none', 'main...avalon/wt-1234abcd'],
+    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', '-z', '--ignore-submodules=none', 'main', 'avalon/wt-1234abcd'],
+    ['git', '-C', '<MAIN>', 'diff', '--numstat', '-z', *SHOW, 'main...avalon/wt-1234abcd'],
     ['git', '-C', '<MAIN>', '-c', 'core.quotePath=off', 'diff', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '-M', '-U0',
      '--src-prefix=a/', '--dst-prefix=b/', 'main...avalon/wt-1234abcd'],        # secret scan of the added lines, before any test
     ['git', '-C', '<MAIN>', 'show', 'avalon/wt-1234abcd:orchestration/foo.py'],
     ['git', '-C', '<MAIN>', 'merge-base', 'main', 'avalon/wt-1234abcd'],
     ['git', '-C', '<MAIN>', 'show', 'main:orchestration/foo.py'],
     ['git', '-C', '<MAIN>', 'merge-base', 'main', 'avalon/wt-1234abcd'],
-    ['git', '-C', '<MAIN>', 'diff', '--diff-filter=D', '--name-only', 'main...avalon/wt-1234abcd', '--', 'tests/'],
-    ['git', '-C', '<MAIN>', 'diff', '--find-renames', '--diff-filter=DR', '--name-status', 'main...avalon/wt-1234abcd', '--', 'hub-web/'],
-    ['git', '-C', '<MAIN>', 'diff', 'main...avalon/wt-1234abcd'],
+    ['git', '-C', '<MAIN>', 'diff', '--diff-filter=D', '--name-only', '-z', 'main...avalon/wt-1234abcd', '--', 'tests/'],
+    ['git', '-C', '<MAIN>', 'diff', '--find-renames', '--diff-filter=DR', '--name-status', '-z', 'main...avalon/wt-1234abcd', '--', 'hub-web/'],
+    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', '-z', '--ignore-submodules=none', 'main...avalon/wt-1234abcd'],
+    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', '-z', '--ignore-submodules=none', 'main', 'avalon/wt-1234abcd'],
+    ['git', '-C', '<MAIN>', 'diff', '--numstat', '-z', *SHOW, 'main...avalon/wt-1234abcd'],
+    ['git', '-C', '<MAIN>', '-c', 'core.quotePath=off', 'diff', '-U3', *SHOW, 'main...avalon/wt-1234abcd'],      # the text for the review
     ['git', '-C', '<MAIN>', 'rev-parse', '-q', '--verify', 'avalon/wt-1234abcd'],   # the commit an accepting review saw
+    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', '-z', '--ignore-submodules=none', 'main...avalon/wt-1234abcd'],     # git hooks, asked again
+    ['git', '-C', '<MAIN>', 'diff', '--name-only', '--no-renames', '-z', '--ignore-submodules=none', 'main', 'avalon/wt-1234abcd'],
     ['git', '-C', '<MAIN>', 'rev-parse', 'HEAD'],
     ['git', '-C', '<MAIN>', 'merge-base', 'abc1234', 'avalon/wt-1234abcd'],     # before the merge: is the branch behind main?
-    ['<MAIN>/skills/dispatch/dispatch', 'wt', 'merge', 'wt-1234abcd', '--dir', '<MAIN>'],
-    ['git', '-C', '<MAIN>', 'log', '--merges', '--first-parent', '--reverse', '--format=%H', '--grep=wt-1234abcd', 'abc1234..HEAD'],
+    ['<MAIN>/skills/dispatch/dispatch', 'wt', 'merge', 'wt-1234abcd', '--dir', '<MAIN>', '--request', 't1'],
+    ['git', '-C', '<MAIN>', 'log', '--merges', '--first-parent', '--reverse', '--format=%H', "--grep=^Merge branch 'avalon/wt-1234abcd'$", 'abc1234..HEAD'],
+    ['git', '-C', '<MAIN>', 'worktree', 'remove', '--force', '--force', '<COPY>'],       # the tests after the merge: in a copy, gone at the end
+    ['git', '-C', '<MAIN>', 'worktree', 'add', '--detach', '--force', '<COPY>', '2226035'],
+    ['git', '-C', '<MAIN>', 'worktree', 'remove', '--force', '--force', '<COPY>'],
 ]
 
 
 class CardRepoTest(Base):
+    def setUp(self):                            # the folders here are made up; what a project's folder must look like: test_own_project.py
+        super().setUp()
+        p = mock.patch.object(quest_runner, 'folder_wait', return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def _flow(self, t):
         self.built_with(t)
         self.finish('t1', 0, 'OK'); self.step(t, quota={'codex': False})
@@ -89,14 +171,16 @@ class CardRepoTest(Base):
 
     def norm(self, x):
         return json.loads(json.dumps(x).replace(os.path.expanduser(paths.DEFAULTS['STATE'] + '/quest-runs/logs/t1.'), '@')
-                          .replace(quest_runner.MAIN, '<MAIN>'))
+                          .replace(os.path.join(paths.WORKTREES, 'main-t1'), '<COPY>').replace(quest_runner.MAIN, '<MAIN>'))
 
     def test_no_project_card_runs_same_commands_as_before(self):
         a = self._flow(task())
         self.assertEqual((a['action'], a['step']), ('advance', 'done'))
         st = quest_runner.load('t1')
         self.assertEqual((st['project'], st['repo']), ('core', quest_runner.MAIN))
-        got = [tuple(l) for l in self.norm([[l['sh'], l['cwd']] for l in self.launches])]
+        record = r"\( \{ \S+ <MAIN>/orchestration/test_loops\.py tree \S+ @(?:test|verify)\.r1\.1800000000\.log\.tree; true; \} && (.*?) \)(?= </dev/null)"
+        got = [(re.sub(record, r'\1', sh), cwd) for sh, cwd in self.norm([[l['sh'], l['cwd']] for l in self.launches])]
+        self.assertEqual([' tree ' in l['sh'] for l in self.launches], [False, True, False, True])    # whole suite: the engine notes the tree first
         self.assertEqual(len(got), len(OLD_LAUNCHES))
         build, *rest = got
         self.assertEqual(build[0].count(' --dir <MAIN> '), 1)
@@ -113,8 +197,9 @@ class CardRepoTest(Base):
         with mock.patch.object(projects, 'load', return_value={'core': projects.get('core'), 'other': other}):
             self._flow(task(project='other'))
         self.assertIn('--dir /tmp/other-repo ', self.launches[0]['sh'])
-        self.assertIn([quest_runner.DISPATCH, 'wt', 'merge', 'wt-1234abcd', '--dir', '/tmp/other-repo'], self.cmds)
-        self.assertEqual(self.launches[-1]['cwd'], '/tmp/other-repo')
+        self.assertIn(' --worktree --branch main -- - ', self.launches[0]['sh'])
+        self.assertIn([quest_runner.DISPATCH, 'wt', 'merge', 'wt-1234abcd', '--dir', '/tmp/other-repo', '--request', 't1', '--branch', 'main'], self.cmds)
+        self.assertEqual(self.launches[-1]['cwd'], os.path.join(paths.WORKTREES, 'main-t1'))
         self.assertEqual([c for c in self.cmds if c[0] == 'git' and c[2] != '/tmp/other-repo'], [])
 
     def test_unknown_project_parks_before_build(self):
@@ -240,9 +325,9 @@ class CardRepoTest(Base):
         self.finish('t1', 0, 'done\n\nworktree:wt-1234abcd(路徑 /tmp/wtpath,分支 avalon/wt-1234abcd)\n')
         self.step(task()); self.step(task())
         sh = self.launches[-1]['sh']
-        inner = shlex.split(sh.split(' </dev/null')[0])[2]
-        self.assertEqual(inner, f"python3 hub-web/build.py && python3 {quest_runner.HERE}/wt_git.py /tmp/wtpath {quest_runner.MAIN} "
-                                "hub-web 'build hub-web' && tests/run.sh")
+        parts = [shlex.split(p) for p in sh.split(' </dev/null')[0].removeprefix('( ').removesuffix(' )').split(' && ')]
+        self.assertEqual((parts[0], parts[-1]), (['bash', '-c', 'python3 hub-web/build.py'], ['bash', '-c', 'tests/run.sh']))
+        self.assertEqual(parts[1][1:], [f'{quest_runner.HERE}/wt_git.py', '/tmp/wtpath', quest_runner.MAIN, 'hub-web', 'build hub-web'])
         st = {'id': 'x', 'repo': quest_runner.MAIN}
         script = os.path.join(quest_runner._repo(st), quest_runner._proj(st)['deploy'])
         self.assertEqual((script, os.path.dirname(script)), (f'{quest_runner.MAIN}/hub-web/deploy.sh', f'{quest_runner.MAIN}/hub-web'))
@@ -282,6 +367,7 @@ class DemoProjectE2E(unittest.TestCase):
         return subprocess.run(['git', '-C', repo or self.repo, *a], capture_output=True, text=True, check=True).stdout.strip()
 
     def setUp(self):
+        _util.hub_folder(self)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.repo = os.path.join(d, 'demo')

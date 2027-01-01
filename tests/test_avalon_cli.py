@@ -56,6 +56,32 @@ class Cli(unittest.TestCase):
         lines = json.loads(self.run_cli('-o', 'json', 'logs', 'abc12345', '--fail')[1])
         self.assertTrue(any('timed out' in l for l in lines) and any(l.startswith('FAIL: test_slow') for l in lines))
 
+    def test_quota_names_the_vendor(self):
+        """`dispatch who` writes the vendor under 'agent'."""
+        self.write('state/roster.json', {'agents': [{'agent': 'claude', 'quota': {'checked_at': 1, 'windows': [{'name': '5h', 'used_pct': 11, 'resets_at': 2}]}}]})
+        self.assertEqual([r['vendor'] for r in cli.quota()], ['claude'])
+
+    def test_unreadable_since_is_refused(self):
+        rc, out, err = self.run_cli('get', 'events', '--since', '30min')
+        self.assertEqual((rc, out), (1, ''))
+        self.assertIn('30m', err)
+
+    def test_yaml_problems_are_plain_refusals(self):
+        path = os.path.join(self.tmp, 'c.yaml')
+        with open(path, 'w') as f:
+            f.write('title: x')
+        with mock.patch.dict('sys.modules', {'yaml': None}):
+            rc, _, err = self.run_cli('plan', '-f', path)
+        self.assertEqual((rc, 'PyYAML' in err and 'JSON' in err), (1, True), err)
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            return      # without PyYAML the first refusal is all there is
+        with open(path, 'w') as f:
+            f.write('title: a: b')
+        rc, _, err = self.run_cli('plan', '-f', path)
+        self.assertEqual((rc, 'not valid YAML' in err, err.count('\n')), (1, True, 1), err)
+
     def test_get_blocked_groups(self):
         # the board's queued lane carries the tick's verdicts (quota gate included); get blocked and describe say the same
         q = lambda i, why: {'id': i, 'state': 'queued', 'reason': why}  # noqa: E731

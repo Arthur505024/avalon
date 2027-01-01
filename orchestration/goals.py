@@ -3,9 +3,9 @@ schemas/goal*.jsonschema and the token limits in goal.json (always counted by to
 summary). Not valid: config_store.SettingsError with [{path, message, hint}], nothing changed. Looks like a secret: ValueError. Writing uses
 the lock and commit of config_store: one write = one commit "<who>: <why>", undone when the commit fails. Switches: on for each goal, and a
 main switch in _all.json; each change notes who, when and why. When a goal has spent its weekly_budget, check_budgets switches it off (reason
-budget) and tells the owner; a new week does not switch it on. The start rule goal_off asks hold(). No model is called here. Fields:
-docs/settings/goals.md."""
-import datetime, fcntl, functools, json, os, re, shutil, tempfile, time, uuid
+budget) and tells the owner; a new week does not switch it on, and the site and the API refuse to while the budget is used up. The start rule
+goal_off asks hold(). No model is called here. Fields: docs/settings/goals.md."""
+import contextlib, datetime, fcntl, functools, hashlib, json, os, re, shutil, sys, tempfile, threading, time, uuid
 from pathlib import Path
 
 import config_store as cs
@@ -93,9 +93,37 @@ def check(name, obj, limits=None):
     return errs
 
 
-def _write_all(gid, docs, who, why):
-    """docs = {file name: content}. All are checked before one is written; one commit; put back after an error. True = something changed."""
+_held = threading.local()
+
+
+def _serial(fn):
+    """Read, change and write a goal as one step: no lost additions, and an undo token works once. A lock of its own: _write_all needs cs._lock.
+    Inside another _serial step of the same thread it only runs fn. Order of the locks: this one, the Backlog, cs._lock."""
+    @functools.wraps(fn)
+    def run(*a, **k):
+        if getattr(_held, 'on', False):
+            return fn(*a, **k)
+        cs.settings_dir()                        # the first goal: make the repository now, so that every writer finds the lock at one place
+        root = paths.get('PRIVATE')
+        gd = os.path.join(root, '.git')
+        with open(os.open(os.path.join(gd if os.path.isdir(gd) else root, 'goals-memory.lock'), os.O_WRONLY | os.O_CREAT, 0o600)) as f:
+            fcntl.flock(f, fcntl.LOCK_EX)        # closing the file lets it go
+            _held.on = True
+            try:
+                return fn(*a, **k)
+            finally:
+                _held.on = False
+    return run
+
+
+def _write_all(gid, docs, who, why, others=None):
+    """docs = {file name: content}. All are checked before one is written; one commit; put back after an error. True = something changed.
+    others = {other goal: its milestones.json}, only with the numbers in needs corrected: written in the same commit.
+    A token that changes text the planner reads is remembered in goal.json, in the same commit (create, settings and instructions do it themselves)."""
     d = _dir(gid)
+    if (tid := api_token(who)) and 'goal.json' not in docs and any(
+            _public(obj) != _public(rjson(os.path.join(d, name), {})) for name, obj in docs.items() if name in PLANNED):
+        docs = {'goal.json': marked(gid, {tid}), **docs}
     limits = (docs.get('goal.json') or rjson(os.path.join(d, 'goal.json'), {})).get('limits')
     limits = limits if isinstance(limits, dict) and set(LIMITS) - set(OPTIONAL_LIMITS) <= set(limits) else None
     texts = {}
@@ -107,13 +135,13 @@ def _write_all(gid, docs, who, why):
         if secretscan.scan_text(name, texts[name]):
             raise ValueError(f'refusing to write {gid}/{name}: looks like a secret')
     if 'milestones.json' in docs:
-        errs = _needs_errors(gid, docs['milestones.json']['milestones'])
+        errs = _needs_errors(gid, docs['milestones.json']['milestones'], others)
         if errs:
             raise cs.SettingsError(f'{gid}/milestones.json', errs)
     if 'goal.json' in docs and limits and os.path.isfile(os.path.join(d, 'goal.json')):
-        cur = read(gid)                                 # a limit cannot go below what is there already
+        cur = read(gid)                                 # a limit cannot go below what is there already; same limits: a goal over one can still be switched off
         for name, obj in (('memory.json', cur['memory']), ('instructions.md', cur['instructions'])):
-            errs = [] if name in docs else check(name, obj, limits)
+            errs = [] if name in docs or limits == cur['goal'].get('limits') else check(name, obj, limits)
             if errs:
                 raise cs.SettingsError(f'{gid}/goal.json', errs)
     with cs._lock():
@@ -124,9 +152,10 @@ def _write_all(gid, docs, who, why):
             with tempfile.TemporaryDirectory(dir=d) as staging:
                 # Stage the whole update before publishing any file. Keep the old inodes
                 # so rollback after ENOSPC can rename them back without rewriting data.
-                for name, text in texts.items():
-                    p = os.path.join(d, name)
-                    tmp, old = Path(staging, name), Path(staging, name + '.old')
+                every = {os.path.join(d, name): text for name, text in texts.items()}
+                every |= {os.path.join(_dir(g), 'milestones.json'): json.dumps(o, ensure_ascii=False, indent=1) + '\n' for g, o in (others or {}).items()}
+                for n, (p, text) in enumerate(every.items()):
+                    tmp, old = Path(staging, f'{os.path.basename(p)}.{n}'), Path(staging, f'{n}.old')
                     data = text.encode()
                     if os.path.isfile(p):
                         if Path(p).read_bytes() == data:
@@ -170,9 +199,9 @@ def _stored(gid):
         if re.fullmatch(r'[a-z0-9][a-z0-9-]*', gid) and os.path.isfile(os.path.join(d, 'goal.json')) else None
 
 
-def _needs_errors(gid, miles):
+def _needs_errors(gid, miles, others=None):
     """Errors in needs: no such milestone or goal, or a ring (also through other goals), which is named as a whole."""
-    errs, graph = [], {gid: miles}
+    errs, graph = [], {gid: miles, **{g: o['milestones'] for g, o in (others or {}).items()}}
     for i, m in enumerate(miles):
         for j, need in enumerate(m['needs']):
             other, k = _ref(gid, need)
@@ -213,9 +242,9 @@ def _needs_errors(gid, miles):
     return []
 
 
-def _put_miles(gid, miles, who, why, also=None):
-    """also = other files for the same commit {name: content}, for example plan.json without the accepted item."""
-    return _write_all(gid, {**(also or {}), 'milestones.json': {**_doc(gid), 'milestones': miles}}, who, why)
+def _put_miles(gid, miles, keys, who, why, also=None, others=None):
+    """also = other files for the same commit {name: content}, for example plan.json without the accepted item. others: see _write_all."""
+    return _write_all(gid, {**(also or {}), 'milestones.json': {**_doc(gid), 'milestones': miles, '_keys': keys}}, who, why, others)
 
 
 def _doc(gid):
@@ -224,34 +253,126 @@ def _doc(gid):
     return rjson(os.path.join(_dir(gid), 'milestones.json'), {'milestones': []})
 
 
+ORDER = 'goals.milestones.order'                         # name of the API endpoint, and of its switch
+
+
+def miles_keys(doc):
+    """One lasting key for each milestone of milestones.json: it moves along, so two that are the same in every word stay apart.
+    A file written before there were keys: by position, until its first change saves them."""
+    keys, n = doc.get('_keys') or [], len(doc['milestones'])
+    return keys if len(keys) == n else [f'm{i + 1}' for i in range(n)]
+
+
+def miles_rev(doc):
+    """Mark of all milestones together: it changes with every change, so also when positions moved."""
+    return hashlib.sha256(json.dumps([doc['milestones'], miles_keys(doc)], sort_keys=True).encode()).hexdigest()[:16]
+
+
+@_serial
 def add_milestone(gid, milestone, who, why, also=None):
     """Add a milestone at the end (name, short, state, needs, maybe quests). Returns its position from 0."""
-    miles = _doc(gid)['milestones'] + [milestone]
-    _put_miles(gid, miles, who, why, also)
+    doc = _doc(gid)
+    miles = doc['milestones'] + [milestone]
+    _put_miles(gid, miles, miles_keys(doc) + [uuid.uuid4().hex[:12]], who, why, also)
     return len(miles) - 1
 
 
+@_serial
 def edit_milestone(gid, index, changes, who, why, also=None):
-    """Change fields of milestone number index; pass only those that change."""
-    miles = _doc(gid)['milestones']
+    """Change fields of milestone number index; pass only those that change. rev (miles_rev, in progress()) = refuse when any milestone changed
+    since. position, without other fields = move it to that place, from 0; over the API only while the switch of the order endpoint is on."""
+    doc = _doc(gid)
+    miles, fields = doc['milestones'], {k: v for k, v in changes.items() if k not in ('rev', 'position')}
+    refuse = lambda path, message, hint: cs.SettingsError(f'{gid}/milestones.json', _err(path, message, hint))  # noqa: E731
+    if 'position' in changes and who.startswith('api:'):
+        from avalon import api_tokens                   # the API itself is calling, so it is loaded
+        if not api_tokens.is_on(ORDER):
+            raise api_tokens.DraftDenied(503, 'endpoint_disabled', f'{ORDER} is switched off on this install.')
+    if 'rev' in changes and changes['rev'] != miles_rev(doc):
+        raise refuse('rev', 'is not the present one: the milestones were changed after they were read', 'Read the goal again and send its new rev.')
     if not isinstance(index, int) or not 0 <= index < len(miles):
-        raise cs.SettingsError(f'{gid}/milestones.json', _err('index', f'no milestone at {index!r}',
-                                                              f'use 0 to {len(miles) - 1}'))
-    miles[index] = {**miles[index], **changes}
-    return _put_miles(gid, miles, who, why, also)
+        raise refuse('index', f'no milestone at {index!r}', f'use 0 to {len(miles) - 1}')
+    if 'position' in changes:
+        to = changes['position']
+        if fields or type(to) is not int or not 0 <= to < len(miles):
+            raise refuse('position', f'cannot move to {to!r}', f'use 0 to {len(miles) - 1}, without other fields')
+        order = [i for i in range(len(miles)) if i != index]
+        return reorder_milestones(gid, order[:to] + [index] + order[to:], who, why, also)
+    new = {**miles[index], **fields}
+    if any(new[k] != miles[index][k] for k in ('name', 'short')):       # waiting drafts may call it by its old name
+        also = _with_plan(gid, miles, also)
+    miles[index] = new
+    return _put_miles(gid, miles, miles_keys(doc), who, why, also)
 
 
+def _with_plan(gid, miles, also, new=None):
+    """also with plan.json, in which waiting drafts name their milestone by its position, no longer by its name. new = {old position: new}."""
+    if 'plan.json' in (also or {}) or not os.path.isfile(os.path.join(_dir(gid), 'plan.json')):
+        return also                                     # given: accept_milestone_change has moved its items already
+    import goals_plan
+
+    def pin(w):
+        name = w['item'].get('milestone') if w['type'] == 'draft' else None
+        at = next((i for i, m in enumerate(miles) if name in (m['name'], m['short'])), None) if isinstance(name, str) else None
+        return w if at is None else {**w, 'item': {**w['item'], 'milestone': at}}
+    doc = goals_plan._doc(gid)
+    return {**(also or {}), 'plan.json': {**doc, 'waiting': [goals_plan._moved(pin(w), new or {}) for w in doc['waiting']]}}
+
+
+@_serial
 def reorder_milestones(gid, order, who, why, also=None):
-    """order = the old positions in their new order, for example [2, 0, 1]. needs in this goal still point to the same milestones.
-    References from other goals ('id · n') are not changed."""
-    miles = _doc(gid)['milestones']
+    """order = the old positions in their new order, for example [2, 0, 1]. All that names a milestone by its position still means the same one:
+    needs here and in other goals ('id · n'), waiting proposals, and the cards in the Backlog. An accepted proposal (also has plan.json) may
+    leave out milestones that came after it: they keep their places and the named ones share out theirs."""
+    doc = _doc(gid)
+    miles, keys = doc['milestones'], miles_keys(doc)
+    plan = (also or {}).get('plan.json')
+    if plan and len(order) < len(miles) and len(set(order)) == len(order) and set(order) <= {*range(len(miles))}:
+        import goals_plan
+        named, order = dict(zip(sorted(order), order)), [*range(len(miles))]
+        order = [named.get(i, i) for i in order]
+        to = {old: i for i, old in enumerate(order)}    # accept_milestone_change moves the other proposals only for a whole order
+        also = {**also, 'plan.json': {**plan, 'waiting': [goals_plan._moved(w, to) for w in plan['waiting']]}}
     if sorted(order) != [*range(len(miles))]:
         raise cs.SettingsError(f'{gid}/milestones.json', _err('order', f'{order!r} is not an order of 0-{len(miles) - 1}',
                                                               'list every current position exactly once'))
     new = {old: i for i, old in enumerate(order)}
-    out = [{**miles[old], 'needs': [new[n] if isinstance(n, int) and n in new else n for n in miles[old]['needs']]}
-           for old in order]
-    return _put_miles(gid, out, who, why, also)
+
+    def moved(owner, ms):
+        def one(need):
+            other, k = _ref(owner, need)
+            return need if other != gid or k not in new else new[k] if isinstance(need, int) else f'{gid} · {new[k] + 1}'
+        return [{**m, 'needs': [one(n) for n in m['needs']]} for m in ms]
+    others = {g['id']: {**doc, 'milestones': ms} for g in _all_goals() if g['id'] != gid
+              and (ms := moved(g['id'], (doc := _doc(g['id']))['milestones'])) != doc['milestones']}
+    here = moved(gid, miles)
+    with _cards_moved(gid, new):
+        return _put_miles(gid, [here[old] for old in order], [keys[old] for old in order], who, why, _with_plan(gid, miles, also, new), others)
+
+
+@contextlib.contextmanager
+def _cards_moved(gid, new):
+    """The cards of the goal get the new positions of their milestones, and their old ones back when the change of the goal fails."""
+    import nightly, requests
+    path = Path(nightly.BACKLOG).absolute()
+    if not path.is_file():
+        yield
+        return
+    with requests._lock(Path(f'{path}.lock'), mode=0o640):
+        data, mode = requests._read(path), path.stat().st_mode & 0o777
+        was = [(t, t['milestone']) for t in data['tasks'] if t.get('goal') == gid and new.get(t.get('milestone'), t.get('milestone')) != t.get('milestone')]
+        for t, at in was:
+            t['milestone'] = new[at]
+        if was:
+            requests._write(path, data, mode)
+        try:
+            yield
+        except BaseException:
+            for t, at in was:
+                t['milestone'] = at
+            if was:
+                requests._write(path, data, mode)
+            raise
 
 
 def write(gid, name, obj, who, why):
@@ -259,18 +380,6 @@ def write(gid, name, obj, who, why):
     if not os.path.isfile(os.path.join(_dir(gid), 'goal.json')):
         raise KeyError(gid)
     return _write_all(gid, {name: obj}, who, why)
-
-
-def _serial(fn):
-    """Read, change and write a goal as one step: no lost additions, and an undo token works once. A lock of its own: _write_all needs cs._lock."""
-    @functools.wraps(fn)
-    def run(*a, **k):
-        root = paths.get('PRIVATE')
-        gd = os.path.join(root, '.git')
-        with open(os.open(os.path.join(gd if os.path.isdir(gd) else root, 'goals-memory.lock'), os.O_WRONLY | os.O_CREAT, 0o600)) as f:
-            fcntl.flock(f, fcntl.LOCK_EX)        # closing the file lets it go
-            return fn(*a, **k)
-    return run
 
 
 def api_token(who):
@@ -282,23 +391,34 @@ def api_sources(goal):
     return set(goal.get('_api_tokens', [])) | ({tid} if (tid := api_token(goal['created_by'])) else set())
 
 
+PLANNED = ('milestones.json', 'files.json', 'memory.json')      # files whose text the planner reads, next to goal.json and instructions.md
+
+
+def _public(doc):
+    return {k: v for k, v in doc.items() if not k.startswith('_')}
+
+
+def marked(gid, tids):
+    """goal.json with these tokens added to those whose text the planner reads."""
+    goal = read(gid)['goal']
+    goal['_api_tokens'] = sorted(api_sources(goal) | tids)
+    if goal.get('weekly_budget') is None:
+        goal['weekly_budget'] = BUDGET[0]               # old goals without a budget get the default
+    return goal
+
+
 @_serial
 def put_instructions(gid, text, who, why):
     """Write instructions.md; refused above limits.instructions tokens."""
-    if tid := api_token(who):
-        g = read(gid)
-        if g['instructions'] != text:
-            goal = g['goal']
-            goal['_api_tokens'] = sorted(api_sources(goal) | {tid})
-            if goal.get('weekly_budget') is None:
-                goal['weekly_budget'] = BUDGET[0]       # old goals without a budget get the default
-            return _write_all(gid, {'goal.json': goal, 'instructions.md': text}, who, why)
+    if (tid := api_token(who)) and read(gid)['instructions'] != text:
+        return _write_all(gid, {'goal.json': marked(gid, {tid}), 'instructions.md': text}, who, why)
     return write(gid, 'instructions.md', text, who, why)
 
 
 @_serial
-def patch_settings(gid, changes, who, why):
-    """Change settings in goal.json; automation and limits may be partial. Refused when out of range, or when the content no longer fits."""
+def patch_settings(gid, changes, who, why, week=None, now=None):
+    """Change settings in goal.json; automation and limits may be partial. Refused when out of range, or when the content no longer fits.
+    week = this_week(gid, ...), for a change that switches the goal on: refused while the budget is used up."""
     goal = read(gid)['goal']
     bad = [k for k in changes if k not in SETTINGS]
     if bad:
@@ -311,7 +431,8 @@ def patch_settings(gid, changes, who, why):
     if goal.get('weekly_budget') is None:
         goal['weekly_budget'] = BUDGET[0]               # old goal without a budget: the default
     if isinstance(changes.get('on'), bool) and changes['on'] != goal.get('on'):
-        goal['_switch'] = _switched(goal, changes['on'], who, why, 'owner')
+        _affordable(goal, changes['on'], changes.get('weekly_budget', goal['weekly_budget']), week)
+        goal['_switch'] = _switched(goal, changes['on'], who, why, 'owner', now)
     for k, v in changes.items():
         goal[k] = {**goal[k], **v} if k in ('automation', 'limits') and isinstance(v, dict) else v
     return _write_all(gid, {'goal.json': goal}, who, why)
@@ -414,6 +535,7 @@ def _slug(sentence):
     return s
 
 
+@_serial
 def create(sentence, who):
     """Make a goal from one sentence: defaults for the rest, no milestones, empty memory. Returns goal.json."""
     sentence = ' '.join((sentence or '').split())
@@ -455,14 +577,27 @@ def list_goals():
 list = list_goals                                       # the public name is list(); inside, it would hide the built-in
 
 
-def milestones_of(gid):
-    """Milestones of a goal, or None. Read-only: creates no folder and no repository, so checks of a card may use it."""
+def _folder(gid):
     if not isinstance(gid, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]*', gid):
         return None
     d = os.path.join(paths.get('PRIVATE'), 'goals', gid)
-    if not os.path.isfile(os.path.join(d, 'goal.json')):
+    return d if os.path.isfile(os.path.join(d, 'goal.json')) else None
+
+
+def milestones_of(gid):
+    """Milestones of a goal, or None. Read-only: creates no folder and no repository, so checks of a card may use it."""
+    d = _folder(gid)
+    return None if d is None else rjson(os.path.join(d, 'milestones.json'), {'milestones': []}).get('milestones', [])
+
+
+def miles_or_none(gid):
+    """milestones_of for a file somebody broke by hand: what is no milestone becomes an empty one at the same position. None only without the goal."""
+    if (d := _folder(gid)) is None:
         return None
-    return rjson(os.path.join(d, 'milestones.json'), {'milestones': []}).get('milestones', [])
+    many = type([])                                     # the name list is taken here, see above
+    doc = rjson(os.path.join(d, 'milestones.json'))
+    miles = doc.get('milestones') if isinstance(doc, dict) else None
+    return [m if isinstance(m, dict) and isinstance(m.get('quests', []), many) else {} for m in miles] if isinstance(miles, many) else []
 
 
 def card_state(card, runs=None):
@@ -481,16 +616,17 @@ WAITING = ('parked', 'paused', 'confirm')               # parked, paused, or wai
 
 
 def progress(gid, backlog_path=None, runs=None):
-    """{done, total, waiting, milestones: [{name, short, state, cards: [{id, title, state}]}], unassigned}.
+    """{done, total, waiting, milestones: [{name, short, state, key, rev, cards: [{id, title, state}]}], unassigned}. key, rev: see miles_keys, miles_rev.
     done and total count milestones. Cards are read from the work list and quest-runs each time and never written into the goal."""
-    miles = milestones_of(gid)
-    if miles is None:
+    if milestones_of(gid) is None:
         raise KeyError(gid)
+    doc = _doc(gid)                                     # read once: the rev must belong to the milestones shown with it
+    miles, keys, rev = doc['milestones'], miles_keys(doc), miles_rev(doc)
     import nightly
     tasks = (nightly.rjson(str(backlog_path or nightly.BACKLOG)) or {}).get('tasks', [])
     mine = [t for t in tasks if t.get('goal') == gid or any(t.get('id') in m.get('quests', []) for m in miles)]
     row = lambda t: {'id': t['id'], 'title': t.get('title', ''), 'state': card_state(t, runs)}  # noqa: E731
-    out = [{'name': m['name'], 'short': m['short'], 'state': m['state'],
+    out = [{'name': m['name'], 'short': m['short'], 'state': m['state'], 'key': keys[i], 'rev': rev,
             'cards': [row(t) for t in mine if t.get('goal') == gid and t.get('milestone') == i or t.get('id') in m.get('quests', [])]}
            for i, m in enumerate(miles)]
     states = [card_state(t, runs) for t in mine]
@@ -536,6 +672,7 @@ def all_switch():
     return {'on': v.get('on') is not False, 'tz': v['tz'] if _zone(v.get('tz')) else TZ_DEFAULT, 'log': v.get('log') or []}
 
 
+@_serial
 def set_all(on, who, why, tz=None, now=None):
     """Set the main switch (and time zone), in one commit "<who>: <why>". Returns the new {on, tz, log}."""
     _need(who, why, on)
@@ -557,11 +694,14 @@ def set_all(on, who, why, tz=None, now=None):
 
 
 @_serial
-def set_switch(gid, on, who, why, reason='owner', now=None, **extra):
-    """Switch a goal on or off and note {on, by, at, why, reason}; reason is owner or budget."""
+def set_switch(gid, on, who, why, reason='owner', now=None, week=None, **extra):
+    """Switch a goal on or off and note {on, by, at, why, reason}; reason is owner or budget. week = this_week(gid, ...), to switch on:
+    refused while the budget is used up, because the next check would switch it off again."""
     _need(who, why, on)
     goal = read(gid)['goal']
-    goal.setdefault('weekly_budget', BUDGET[0])
+    if goal.get('weekly_budget') is None:
+        goal['weekly_budget'] = BUDGET[0]               # old goal without a budget: the default
+    _affordable(goal, on, goal['weekly_budget'], week)
     goal.update(on=on, _switch=_switched(goal, on, who, why, reason, now, **extra))
     return _write_all(gid, {'goal.json': goal}, who, f'switch {gid} {"on" if on else "off"}: {why}')
 
@@ -591,13 +731,35 @@ def project_of(gid):
 def goal_of(card):
     if isinstance(card.get('goal'), str) and card['goal']:
         return card['goal']
-    return next((g['id'] for g in _all_goals() if any(card.get('id') in m.get('quests', []) for m in milestones_of(g['id']) or [])), None)
+    return _listed(card.get('id'))[0]
+
+
+def place_of(card):
+    """(goal, position of the milestone) a card belongs to: its own fields first, else the milestone that lists it. No goal: (None, None)."""
+    own, at = card.get('goal'), card.get('milestone')
+    if not (isinstance(own, str) and own):
+        return _listed(card.get('id'))
+    return own, _listed(card.get('id'), own)[1] if at is None else at
+
+
+def _listed(qid, gid=None):
+    """(goal, position) of the first milestone that lists this card, in every goal or only in gid. A goal whose files are broken lists nothing:
+    it must not stop the cards of the others."""
+    try:
+        every = [g.get('id') for g in _all_goals()]
+    except OSError:                                     # a folder that went away or cannot be read
+        every = []
+    for g in every:
+        if gid is None or g == gid:
+            for i, m in enumerate(miles_or_none(g) or []):
+                if qid in m.get('quests', []):
+                    return g, i
+    return None, None
 
 
 def build_instructions(card):
     """Instructions of the card's goal for the build prompt, cut to limits.instructions -> (gid, text, revision); None without a goal.
     revision = first 12 digits of a sha256 over the full text (empty text has one too). Read-only."""
-    import hashlib
     gid = goal_of(card or {})
     if not gid or milestones_of(gid) is None:
         return None
@@ -660,27 +822,101 @@ def week_spend(gid, tasks, now, rows, equiv=None, tz=None):
     return round(sum(per.values()), 4), per
 
 
+def next_week(now, tz=None):
+    """The Monday on which the next week begins in the owner's time zone, as YYYY-MM-DD."""
+    tz = tz or all_switch()['tz']
+    d = datetime.datetime.fromtimestamp(week_start(now, tz), _zone(tz) or _zone(TZ_DEFAULT)).date()
+    return (d + datetime.timedelta(days=7)).isoformat()
+
+
+def this_week(gid, backlog, state_dir=None, now=None):
+    """For set_switch and patch_settings: a function tz -> {spent, monday, tz}, the sum check_budgets will see and when the next week begins.
+    None when it cannot be read. It reads a large file, so call it before a function that takes the lock. The function reads no large file:
+    the writer asks it under the lock, with the time zone of that moment, which may have changed since."""
+    def look(tz):
+        try:
+            return {'spent': week_spend(gid, tasks, now, rows, tz=tz)[0], 'monday': next_week(now, tz), 'tz': tz}
+        except Exception as e:
+            return unread(e)
+
+    def unread(e):
+        print(f'what goal {gid} spent this week cannot be read, it may be switched on: {type(e).__name__}: {e}', file=sys.stderr)
+    try:
+        import quest_ledger
+        now = now or time.time()
+        with open(backlog, encoding='utf-8') as f:
+            tasks = json.load(f)['tasks']
+        ids = quests_of(gid, tasks)
+        rows = [r for r in quest_ledger._dispatch_rows(state_dir or paths.STATE) if r.get('request') in ids]
+        first = look(all_switch()['tz'])
+    except Exception as e:
+        return unread(e)
+    return first and (lambda tz: first if tz == first['tz'] else look(tz))
+
+
+def _way_out(spent, monday, tz):
+    """How a goal that used up its budget can be switched on again, for the owner. Above the highest budget only the new week is left."""
+    day = f'Monday {monday} ({tz})'
+    return (f'Raise weekly_budget above ${spent:.2f} or wait until {day}, then switch it on.' if spent < BUDGET[1] else
+            f'${BUDGET[1]} is the highest budget, so wait until {day}, then switch it on.')
+
+
+def _affordable(goal, on, budget, week):
+    """Refuse to switch on a goal that is off and has used up its budget. A budget that is no number or out of range is refused by check()."""
+    if not on or goal.get('on') is not False or not week or not (week := week(all_switch()['tz'])):
+        return
+    if not isinstance(budget, (int, float)) or not BUDGET[0] <= budget <= min(BUDGET[1], week['spent']):
+        return
+    name = goal.get('name') or goal['id']
+    raise cs.SettingsError(f'{goal["id"]}/goal.json', [{
+        **_err('on', f'{name} stays off: it spent ${week["spent"]:.2f} of its ${budget} weekly budget since Monday', _way_out(**week))[0],
+        'over_budget': {**week, 'name': name, 'budget': budget, 'highest': BUDGET[1]}}])
+
+
+def _trip(gid, tasks, now, rows, equiv, sd):
+    """Switch off one goal when it has spent its weekly_budget. Returns the message for the owner, or None.
+    First without the lock; a goal to switch off, or one that cannot be read, is looked at again under it: the owner may just have changed it."""
+    locked = getattr(_held, 'on', False)
+    if not isinstance(g := rjson(os.path.join(paths.get('PRIVATE'), 'goals', gid, 'goal.json')), dict):
+        if not locked:
+            return _serial(_trip)(gid, tasks, now, rows, equiv, sd)
+        raise ValueError('goal.json is missing or cannot be read')
+    if g.get('on') is False:
+        return None
+    seen, log = now, switch_state(g)['log']             # a tick keeps the time it began; switched on since then, in a new week: that week counts
+    if log and log[-1].get('on'):
+        now = max(now, datetime.datetime.fromisoformat(log[-1]['at']).timestamp())
+    spent, per = week_spend(gid, tasks, now, rows, equiv)
+    budget = BUDGET[0] if g.get('weekly_budget') is None else g['weekly_budget']
+    if spent < budget:
+        return None
+    if not locked:
+        return _serial(_trip)(gid, tasks, seen, rows, equiv, sd)
+    why = f'spent ${spent:.2f} of the ${budget} weekly budget'
+    set_switch(gid, False, 'ai: budget breaker', why, 'budget', now, spent=per)
+    n = {'ts': _stamp(now), 'for': 'owner', 'goal': gid, 'kind': 'budget', 'budget': budget, 'spent': spent, 'quests': per,
+         'message': f'{g.get("name") or gid} was switched off: {why}. It stays off. {_way_out(spent, next_week(now), all_switch()["tz"])}'}
+    os.makedirs(sd, exist_ok=True)
+    with open(os.path.join(sd, NOTICES), 'a', encoding='utf-8') as f:
+        f.write(json.dumps(n, ensure_ascii=False) + '\n')
+    return n
+
+
 def check_budgets(tasks, now=None, rows=None, equiv=None, state_dir=None):
     """Switch off each goal that has spent its weekly_budget (reason budget) and tell the owner. Returns the messages.
-    Goals that are off are not looked at, so there is one message. A new week does not switch a goal on; only the owner does."""
+    Goals that are off are not looked at, so there is one message. A new week does not switch a goal on; only the owner does (set_switch).
+    A goal that cannot be checked is named on stderr (the scheduler's log), and the others are checked all the same."""
     import quest_ledger
     now, tasks = now or time.time(), [*tasks]
     sd = state_dir or paths.STATE
     rows = quest_ledger._dispatch_rows(sd) if rows is None else rows
-    out = []
-    for g in _all_goals():
-        if g.get('on') is False:
-            continue
-        spent, per = week_spend(g['id'], tasks, now, rows, equiv)
-        budget = g.get('weekly_budget', BUDGET[0])
-        if spent < budget:
-            continue
-        why = f'spent ${spent:.2f} of the ${budget} weekly budget'
-        set_switch(g['id'], False, 'ai: budget breaker', why, 'budget', now, spent=per)
-        n = {'ts': _stamp(now), 'for': 'owner', 'goal': g['id'], 'kind': 'budget', 'budget': budget, 'spent': spent, 'quests': per,
-             'message': f'{g.get("name") or g["id"]} was switched off: {why}. It stays off until you switch it on.'}
-        os.makedirs(sd, exist_ok=True)
-        with open(os.path.join(sd, NOTICES), 'a', encoding='utf-8') as f:
-            f.write(json.dumps(n, ensure_ascii=False) + '\n')
-        out.append(n)
+    d, out = os.path.join(paths.get('PRIVATE'), 'goals'), []
+    for gid in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        try:
+            if not os.path.isdir(p := os.path.join(d, gid)) or not os.listdir(p):
+                continue                                # _all.json, or an empty folder; files without a goal.json are a broken goal
+            if n := _trip(gid, tasks, now, rows, equiv, sd):
+                out.append(n)
+        except Exception as e:
+            print(f'budget check of goal {gid} failed, its budget is NOT enforced: {type(e).__name__}: {e}', file=sys.stderr)
     return out

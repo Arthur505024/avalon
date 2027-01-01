@@ -2,7 +2,7 @@
 
 Status: **experimental**
 
-What you can do with a card on the board of the site: answer it, pause it, move it, cancel it. **A local install has no browser sign-in yet, so these buttons do not work there.** This table shows what you can do instead:
+What you can do with a card on the board of the site: answer it, pause it, move it, cancel it. On a local install, [`avalon open`](install.md#good-to-know) signs in a browser on the same machine. Some of it also works on the command line:
 
 | On the board | On the command line |
 |---|---|
@@ -12,7 +12,7 @@ What you can do with a card on the board of the site: answer it, pause it, move 
 | Move up or down | `avalon set priority ID P0 --why "…"` |
 | Pause, confirm, send back | Nothing yet |
 
-The rest of this page is for sites with a sign-in in front, and for developers.
+The rest of this page is for developers.
 
 ## How it works
 

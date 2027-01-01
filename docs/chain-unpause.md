@@ -13,12 +13,15 @@ the *predecessor*, the later one the *follower*.
 | is merged | Starts like any other card. It does not wait for the deploy |
 | is parked | Waits. It is not parked with it |
 | is put back to work and merged | Starts |
-| is closed without being done | **Waits for ever.** Remove the entry from `after`, or close the follower |
+| is closed because another card replaced it or took it in (`closed_into`) | Waits for that other card instead, also in another chain. If that is the follower itself, it does not wait. `after` keeps the first id, so the first card counts again when you reopen it |
+| is closed without being done, and no card took it over | **Waits for ever**, and the reason says that the card will not merge. Remove the entry from `after`, or close the follower |
 
 ## When a merged change is undone
 
 After the merge the tests run again, and the project may be deployed. If one of these fails, the merge is undone. Followers in the same chain that have already started are then stopped, because their code is built on something that is
 gone. They keep their work copy and hold no slot.
+
+This also happens when the undone card had [taken over](#what-happens) the predecessor, even if you have reopened the predecessor since. The follower then waits for the reopened card.
 
 When the predecessor is merged again, `main` is merged into the follower's branch, and it goes on. Its checks, tests and review run again. This does not count as a round, nor as a rescue.
 
@@ -32,6 +35,6 @@ It stays parked when the child was cancelled, replaced or merged into another ca
 
 ## Older records
 
-Earlier versions paused the followers instead of blocking them. Such cards have a `paused_reason` like `chain predecessor <id> parked`. They are still released when the predecessor is merged. Each release is an event `chain-unpause`.
+Earlier versions paused the followers instead of blocking them. Such cards have a `paused_reason` like `chain predecessor <id> parked`. They are still released when the predecessor is merged, or the card that took it over. Each release is an event `chain-unpause`.
 
 This does not depend on `rescue.off` or on quiet hours.

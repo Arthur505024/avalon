@@ -40,6 +40,7 @@ class SingleVendor(unittest.TestCase):
         self.now = 1_800_000_000                                  # 16:00 in Taipei, outside quiet hours
         self.launches = []
         for p in (mock.patch.object(qr, 'Popen', side_effect=self.fake_cli), mock.patch.object(qr, 'run', side_effect=self.fake_run),
+                  mock.patch.object(qr.test_sandbox, 'launch_line', _util.plain_launch_line),        # the work copy is made up
                   mock.patch.object(qr, '_alive', return_value=False), mock.patch.object(qr, '_kill'),
                   mock.patch.object(qr, 'BACKLOG', self.backlog), mock.patch.object(scheduler, 'BACKLOG', self.backlog),
                   mock.patch.object(scheduler, 'load_config', return_value=json.loads(json.dumps(ONE))),
@@ -69,8 +70,8 @@ class SingleVendor(unittest.TestCase):
     def fake_run(self, cmd, **kw):
         if cmd[0] == 'git':
             sub = cmd[3:]
-            out = ('orchestration/foo.py\n' if sub[:2] == ['diff', '--name-only'] else
-                   '3\t1\torchestration/foo.py\n' if sub[:2] == ['diff', '--numstat'] else
+            out = ('orchestration/foo.py\0' if sub[:2] == ['diff', '--name-only'] else
+                   '3\t1\torchestration/foo.py' + '\0\n'['-z' not in sub] if sub[:2] == ['diff', '--numstat'] else
                    '+x\n' if sub[0] == 'diff' else 'abc1234\n' if sub[0] == 'rev-parse' else
                    f'{MERGE}\n' if sub[0] == 'log' else '')
             return subprocess.CompletedProcess(cmd, 0, out, '')

@@ -98,10 +98,17 @@ def problems(st, task, cfg):
         if (n := _norm(c['title'])) in have or n in seen:
             out.append(f'card {i}: duplicates an existing card ({c["title"][:80]})')
         seen.add(n)
+        root = R._repo(st)
+        if c.get('project') is not None:        # the draft names a project itself: its paths are checked there
+            try:
+                root = requests._root(str(c['project']) or '?')
+            except ValueError as e:
+                out.append(f'card {i}: {e}')
+                continue
         if not brief.ok_for_gate(c):            # the start gate wants 'what' and 'see' in the brief
             out.append(f'card {i}: brief missing (needs what and see)')
         out += [f'card {i}: {e["path"]}: {e["message"]}' for e in requests.problems(
-            brief=c.get('brief'), allowed_paths=c['allowed_paths'], title=c['title'], done_when=c['done_when'], root=R._repo(st))]
+            brief=c.get('brief'), allowed_paths=c['allowed_paths'], title=c['title'], done_when=c['done_when'], root=root)]
     return cards, out
 
 
@@ -160,19 +167,44 @@ def decide(qid, verdict, who, reason='', owner=False, now=None, drafts=None):
         return rec
 
 
-def _decision(st, now):
+def _elsewhere(st, task, cfg):
+    """Does the draft put a card into another goal or project than the plan card's? Then only the owner approves it: a model must not leave the
+    budget, the vendor limits or the repository it was started for by itself."""
+    import nightly
+    from quest_requests import inherited
+    cards, _ = R.parse_plan(f'PLAN_BEGIN\n{st.get("draft") or ""}\nPLAN_END', task, cfg)
+    home = inherited(_now(st, task, (nightly.rjson(_backlog()) or {}).get('tasks', [])))
+    return any(_leaves(_place(c, home), home) for c in cards or [])
+
+
+def _now(st, task, tasks):
+    """The plan card as the work list has it now: its goal may have changed since the scheduler read `task`."""
+    return {'project': task.get('project'), **next((t for t in tasks if t.get('id') == st['id']), task)}
+
+
+def _leaves(place, home):
+    where = lambda p: (p.get('goal'), p.get('project') or R.projects.DEFAULT)  # noqa: E731
+    return where(place) != where(home)
+
+
+def _owners(st):
+    """The owner's decision on the present draft, or None. A decision on another draft does not count."""
+    try:
+        with open(decision_path(st['id'])) as f:
+            return rec if (rec := json.load(f)).get('drafts') == draft_hash(st) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _decision(st, now, elsewhere=False):
     """The decision {'decision', 'by', 'reason'}: the owner's if there is one, else by approval_mode. None = still waiting."""
     from rules import proposals
     h = draft_hash(st)
-    try:
-        with open(decision_path(st['id'])) as f:
-            if (rec := json.load(f)).get('drafts') == h:     # a decision on another draft does not count
-                return rec
-    except (OSError, ValueError, AttributeError):
-        pass
+    if rec := _owners(st):
+        return rec
     if (st.get('approval') or {}).get('drafts') != h:
         st['approval'] = {'mode': proposals._mode(), 'drafts': h}
-    mode, ap = st['approval']['mode'], st['approval']
+    mode, ap = 'manual' if elsewhere else st['approval']['mode'], st['approval']
     if mode == 'auto':
         return {'decision': 'approve', 'by': 'approval mode auto', 'reason': '', 'drafts': h}
     if mode == 'model' and not ap.get('owner'):
@@ -189,7 +221,8 @@ def _decision(st, now):
         if verdict in ('APPROVE', 'REJECT'):
             return {'decision': verdict.lower(), 'by': f'model review by {ap["vendor"]}', 'reason': verdict, 'drafts': h}
         ap['owner'] = f'model review {verdict}'
-    R._note_once(st, 'approval-wait', ap.get('owner') or f'{mode}: new cards need the owner')
+    R._note_once(st, 'approval-wait', 'a draft names another goal or project: this needs the owner' if elsewhere else
+                 ap.get('owner') or f'{mode}: new cards need the owner')
     R.save(st)
     return None
 
@@ -197,7 +230,7 @@ def _decision(st, now):
 def _step_approve(st, task, cfg, quota_ok, now):
     """Nothing goes on without a decision, however long it takes. Rejected: park, and create no card."""
     with _locked(st['id']):
-        if (d := _decision(st, now)) is None:
+        if (d := _decision(st, now, _elsewhere(st, task, cfg))) is None:
             return None
         if d['decision'] != 'approve':
             return R.park(st, f'plan rejected by {d["by"]}: {d.get("reason") or ""}'[:800], now)
@@ -207,15 +240,34 @@ def _step_approve(st, task, cfg, quota_ok, now):
     return R._act(st, 'advance', f'plan approved by {d["by"]}')
 
 
-def write_cards(st, task, cards, now):
-    """Add the cards to the work list, under its lock. They depend on nothing. Ids come from the plan id and a number, so a rerun adds none twice."""
+class Leaves(Exception):
+    """A card would leave the goal or project of the plan card, and the owner did not approve the draft."""
+
+
+def _place(c, home):
+    """Goal, milestone and project of a new card: those of the plan card (`home`), unless the draft `c` names them itself (a goal that is gone does not
+    count)."""
+    import requests
+    place = dict(home)
+    goal, milestone = requests._live_goal({k: c[k] for k in ('goal', 'milestone') if k in c}) if c.get('goal') else (None, None)
+    if goal and goal != place.get('goal'):
+        place.pop('milestone', None)                    # a position in the other goal
+    own = {'goal': goal, 'milestone': milestone, 'project': c.get('project')}
+    return {**place, **{k: v for k, v in own.items() if v is not None}}
+
+
+def write_cards(st, task, cards, now, may_leave=True):
+    """Add the cards to the work list, under its lock. They depend on nothing. Ids come from the plan id and a number, so a rerun adds none twice.
+    may_leave=False: raise Leaves, and add none, when a new one would go elsewhere than the plan card. Asked under the lock: that card may have moved."""
     import brief, nightly
+    from quest_requests import inherited
     path = _backlog()
     with open(f'{path}.lock', 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        d = nightly.rjson(path) or {}
+        d = nightly.backlog_read(path)       # a broken file raises and is left as it is
         tasks, ids = d.setdefault('tasks', []), []
         have = {t.get('id') for t in tasks}
+        home = inherited(_now(st, task, tasks))
         titles = _existing_titles(tasks, st['id'])
         if dup := [c['title'] for c in cards if _norm(c['title']) in titles]:
             raise ValueError(f'a card with the same title was added meanwhile: {dup[0][:80]}')   # someone may have added it meanwhile
@@ -223,12 +275,14 @@ def write_cards(st, task, cards, now):
             ids.append(cid := hashlib.sha1(f'{st["id"]}:spawn:{i}'.encode()).hexdigest()[:8])
             if cid in have:
                 continue
+            if _leaves(place := _place(c, home), home) and not may_leave:
+                raise Leaves(c['title'])
             contract = {k: (c[k].strip() if isinstance(c[k], str) else c[k]) for k in ('done_when', 'allowed_paths', 'verify', 'max_diff_lines')}
             tasks.append({'id': cid, 'title': c['title'].strip()[:200], 'agent': 'hub', 'status': 'todo', 'run_as': None, 'kind': 'write',
                           'note': (str(c.get('note') or '').strip() + f'\n\nProposed by plan QUEST {st["id"]} (card {i + 1}/{len(cards)}).').strip(),
                           'added': int(now), 'added_by': 'scheduler:plan-kind', 'source': task.get('source') or 'system',
                           'priority': task.get('priority') or 'P2', 'grade': c['grade'], 'planned_by': st['id'], 'contract': contract,
-                          'brief': brief.normalize(c['brief']) or c['brief'], **({'project': task['project']} if task.get('project') else {})})
+                          'brief': brief.normalize(c['brief']) or c['brief'], **place})
         nightly.wjson(path, d)
         return ids
 
@@ -240,7 +294,14 @@ def _step_spawn(st, task, cfg, quota_ok, now):
     if probs:
         return R.park(st, 'spawn: cards no longer pass validation: ' + '; '.join(probs)[:700], now)
     try:
-        ids = write_cards(st, task, cards, now)
+        ids = write_cards(st, task, cards, now, may_leave=bool(_owners(st)))
+    except Leaves as e:                         # the plan card moved after a mode or a model approved: ask the owner
+        st['step'] = 'approve'
+        for k in ('approved_by', 'approved_hash'):
+            st.pop(k, None)
+        R._note(st, 'approval-void', f'the plan card moved to another goal or project: {e}'[:300], now)
+        R.save(st)
+        return R._act(st, 'advance', 'the plan card moved after the approval; a draft now leaves its goal or project: waiting for the owner')
     except (OSError, ValueError) as e:
         return R.park(st, f'spawn failed: {e}', now)
     st.update(spawned=ids, step=R.next_step(st, 'ok'))

@@ -4,11 +4,10 @@
 The first layer (self_heal in hub-web/server.py) restarts Avalon's own services and removes harmless leftovers. What it cannot solve comes here:
 
   1. Triggers (scan): a service that is still down after 3 restarts; a new Python traceback of the site (known by type and place); a failed check
-  in
-     checks.json; failed unit tests; and work that did not get done: failed timers and nightly runs, and jobs that failed twice in the same way
-     within 48 hours. Each problem has a fixed fingerprint and is one incident.
-     A repeated failure of jobs needs evidence of its root cause. After the repair it is 'verifying' until a later job gets past the old point.
-     Files that somebody changed within the last hour, or has not committed, are left alone: the incident waits.
+     in checks.json, or one without a result three times in a row; failed unit tests; and work that did not get done: failed timers and nightly
+     runs, and jobs that failed twice in the same way within 48 hours. Each problem has a fixed fingerprint and is one incident. A repeated
+     failure of jobs needs evidence of its root cause. After the repair it is 'verifying' until a later job gets past the old point. Files that
+     somebody changed within the last hour, or has not committed, are left alone: the incident waits.
   2. Triage: rules decide whether it was a hiccup or is really broken. CLASSIFIERS is a hook for a cheap classifier; none is used.
   3. Diagnosis by a vendor whose quota would be lost otherwise, read-only. The answer has fixed fields: cause, locked files or not, repair, size.
   4. Repair: a small one (code: 40 lines, 3 files; tests: 80 lines, 2 files) that touches no locked file becomes a card with a complete contract.
@@ -33,11 +32,7 @@ FORBIDDEN_ADDED, and the closing text begins with relaxed-zone.
 import fcntl, hashlib, json, os, re, subprocess, sys, time
 
 import brief as briefs
-import capacity, nightly
-import conductor_ledgers
-import paths
-import plugins
-import wt_git
+import capacity, conductor_ledgers, nightly, paths, plugins, wt_git
 
 CORE = paths.CORE
 HERE = f'{CORE}/orchestration'
@@ -68,28 +63,31 @@ TIMEOUT = 900
 # -- Locked files: diagnose only, never repair by itself --
 DISPATCH_CODE = r'(?:dispatch|providers\.json|(?![\w-]*(?i:token|credential|secret|key|passw))[\w-]+\.py)'
 _BOT = paths.get('TRADING_BOT'); _BOT_RX = re.escape(_BOT) + '|' if _BOT else ''   # the trading bot of this machine, if any
-FORBIDDEN_PATHS = [
-    (re.compile(r'(^|/)policies/'), 'rules (policies/)'),
-    (re.compile(r'(^|/)orchestration/policy\.json$'), 'routing rules (policy.json)'),
-    (re.compile(r'(?i)(^|/)(skills/vault/|secrets?/|\.env($|\.)|.*credential|.*secret|.*token\.json$|.*\.pem$|.*\.key$|id_(rsa|ed25519)|api-keys)'), 'secrets, vault or credentials'),
-    (re.compile(r'(^|/)\.ssh(/|$)'), 'SSH keys'),
-    (re.compile(r'(^|/)skills/agent-logins/|(^|/)reference/agents\.json$|root-activity'), 'sign-ins and credential distribution (root runs these)'),
-    (re.compile(r'(^|/)skills/hardening/|^/usr/|^/etc/|sudoers'), 'root-owned or system files'),
-    (re.compile(r'(?i)' + _BOT_RX + r'trading|交易'), f'the trading bot ({_BOT})' if _BOT else 'the trading bot'),
-    (re.compile(r'(?i)cloudflared'), 'the Cloudflare tunnel'),
-    (re.compile(r'(^|/)orchestration/secretscan\.py$'), 'the secret scanner'),
-    (re.compile(r'(^|/)(AGENTS[\w-]*(\.override)?|CLAUDE(\.local)?|GEMINI)\.md$|(^|/)\.(claude|codex|gemini|grok|agents?|git)/|(^|/)\.mcp\.json$'), 'agent instructions and settings'),
-    # In skills/dispatch/ only program files are relaxed (DISPATCH_CODE); documents, settings, credentials and subfolders stay locked
-    (re.compile(r'(^|/)skills/dispatch/(?!' + DISPATCH_CODE + r'$)'), 'dispatch (only its program files are relaxed)'),
+HOOK_FILES = re.compile(r'(?is)^\.(husky|githooks|lefthook(-local)?)(/|$)|^(\.config/)?\.?lefthook(-local)?\.(ya?ml|toml|json[c5]?)$|^\.pre-commit-config\.ya?ml$'), 'git hook programs and their settings'
+FORBIDDEN_PATHS = [        # in any letter case: macOS and Windows disks open Policy.json when asked for policy.json
+    (re.compile(r'(?is)(^|/)policies/'), 'rules (policies/)'),
+    (re.compile(r'(?is)(^|/)orchestration/policy\.json$'), 'routing rules (policy.json)'),
+    (re.compile(r'(?is)(^|/)(skills/vault/|secrets?/|\.env($|\.)|.*credential|.*secret|.*token\.json$|.*\.pem$|.*\.key$|id_(rsa|ed25519)|api-keys)'), 'secrets, vault or credentials'),
+    (re.compile(r'(?is)(^|/)\.ssh(/|$)'), 'SSH keys'),
+    (re.compile(r'(?is)(^|/)skills/agent-logins/|(^|/)reference/agents\.json$|root-activity'), 'sign-ins and credential distribution (root runs these)'),
+    (re.compile(r'(?is)(^|/)skills/hardening/|^/usr/|^/etc/|sudoers'), 'root-owned or system files'),
+    (re.compile(r'(?is)' + _BOT_RX + r'trading|交易'), f'the trading bot ({_BOT})' if _BOT else 'the trading bot'),
+    (re.compile(r'(?is)cloudflared'), 'the Cloudflare tunnel'),
+    (re.compile(r'(?is)(^|/)orchestration/secretscan\.py$'), 'the secret scanner'),
+    (re.compile(r'(?is)(^|/)(AGENTS[\w-]*(\.override)?|CLAUDE(\.local)?|GEMINI)\.md$|(^|/)\.(claude|codex|gemini|grok|agents?|git)/|(^|/)\.mcp\.json$'), 'agent instructions and settings'),
+    HOOK_FILES,             # git starts these at a merge; the folder in core.hooksPath: steps/scope.py hook_files
+    # In skills/dispatch/ only program files are relaxed (DISPATCH_CODE), in this spelling of the folder; documents, settings, credentials and
+    # subfolders stay locked
+    (re.compile(r'(^|/)skills/dispatch/(?!' + DISPATCH_CODE + r'\Z)|(?i:(^|/)skills/dispatch/)(?<!skills/dispatch/)'), 'dispatch (only its program files are relaxed)'),
 ]
 # The relaxed zone: files that cards may change and merge by themselves, with the usual conditions (tests, a review with an empty context,
 # tests after the merge, undo when a check fails after the deploy) and a note to the owner afterwards (relaxed-zone in the closing text).
 # Only these exact paths, from the root of the repository
 RELAXED_PATHS = [
-    (re.compile(r'^skills/dispatch/' + DISPATCH_CODE + r'$'), 'dispatch'),
-    (re.compile(r'^orchestration/(heal|deploy_guard)\.py$|^hub-web/deploy\.sh$|^tests/test_heal\.py$|^orchestration/(backup|snapshot)\.sh$'),
+    (re.compile(r'^skills/dispatch/' + DISPATCH_CODE + r'\Z'), 'dispatch'),
+    (re.compile(r'^orchestration/(heal|deploy_guard)\.py\Z|^hub-web/deploy\.sh\Z|^tests/test_heal\.py\Z|^orchestration/(backup|snapshot)\.sh\Z'),
      'self-healer, deploy and backup safety nets'),
-    (re.compile(r'^hub-web/access\.py$'), 'sign-in checks'),
+    (re.compile(r'^hub-web/access\.py\Z'), 'sign-in checks'),
 ]
 FORBIDDEN_ADDED = [
     (re.compile(r'\bsudo\b|\bsetpriv\b|\bpkexec\b'), 'adds a root command'),
@@ -100,14 +98,15 @@ FORBIDDEN_ADDED = [
 
 def forbidden_path(path):
     """Why this path is locked, or None."""
-    p = path.strip()
-    p = re.sub(r'^(\./)+', '', p)
-    if p.startswith(CORE + '/'):
-        p = p[len(CORE) + 1:]
-    d = p if any(rx.search(p) for rx, _ in RELAXED_PATHS) else p.rstrip('/') + '/'   # the folder itself counts too; a relaxed file does not
-    for rx, why in FORBIDDEN_PATHS:
-        if rx.search(p) or rx.search(d):
-            return why
+    raw, p = (re.sub(r'^(\./)+', '', x).removeprefix(CORE + '/') for x in (path, path.strip()))
+    relaxed = raw == p and any(rx.search(p) for rx, _ in RELAXED_PATHS)      # a real name may end in a space or a line break: another file
+    if not relaxed and any(re.search(rx.pattern, p.casefold(), re.I) for rx, _ in RELAXED_PATHS):
+        return 'another spelling of a relaxed file'
+    for q in (raw, p, p.casefold()):
+        d = q if relaxed else q.rstrip('/') + '/'      # the folder itself counts too; a relaxed file does not
+        for rx, why in FORBIDDEN_PATHS:
+            if rx.search(q) or rx.search(d):
+                return why
     return None
 
 
@@ -129,7 +128,7 @@ def relaxed_path(path):
 def parse_diff(text):
     """Text of git diff -> {path: {'added': n, 'deleted': n, 'lines_added': [...], 'lines_deleted': [...]}}."""
     files, cur = {}, None
-    for line in text.splitlines():
+    for line in text.split('\n'):              # not splitlines: a line break of another kind would hide the rest of an added line
         if line.startswith('diff --git '):
             m = re.match(r'diff --git a/(.+?) b/(.+)$', line)
             cur = files.setdefault(m.group(2) if m else line[11:], {'added': 0, 'deleted': 0, 'lines_added': [], 'lines_deleted': []})
@@ -393,15 +392,18 @@ SKIP_CHECKS = {'errors', 'work', 'dispatched'}   # errors, work: have their own 
 
 def scan_checks(d, now, checks=None):
     ck = checks if checks is not None else rjson(CHECKS) or {}
-    seen, good = [], []
+    seen, good = [], [fingerprint('no-result', c.get('key')) for c in ck.get('checks', []) if not c.get('no_result')]
     for c in ck.get('checks', []):
         k = c.get('key')
         if k in SKIP_CHECKS:
             continue
+        if c.get('no_result'):              # unknown (checks.py): opens and closes nothing, but three in a row are an incident of their own kind
+            if c['no_result'] >= 3:
+                seen.append(observe(d, 'no-result', k, f'The hourly {"test" if k == "tests" else k} check gives no answer: {c.get("detail")}',
+                                    json.dumps(c, ensure_ascii=False), now=now, extra={'slot_busy': c.get('slot_busy', c.get('ok') is True)})['id'])
+            continue
         if c.get('ok'):
-            good.append(fingerprint('check', k))
-            if k == 'tests':
-                good.extend(i['id'] for i in d['items'].values() if i['kind'] == 'tests')
+            good += [fingerprint('check', k), *(i['id'] for i in d['items'].values() if k == i['kind'] == 'tests')]
             continue
         if k == 'tests':
             first = re.search(r'first failure: (\S+)', c.get('detail') or '')
@@ -1032,6 +1034,8 @@ def triage(inc, now=None, scan_good=()):
         started = HOOKS['hubweb_started']()
         if f and started and started > inc.get('last_seen', now) and file_changed_since(f, inc.get('first_seen', now)):
             return 'watching'           # changed, site restarted, not seen again: probably repaired
+    if k == 'no-result' and inc.get('slot_busy'):
+        return 'watching'               # the test check let other suites go first: nothing is broken
     if k == 'check':
         if inc.get('check_key') in SELF_EXPLAINED:
             return 'ignored'
@@ -1134,7 +1138,7 @@ FORBIDDEN_TEXT = ('policies/; orchestration/policy.json; secrets, the vault (ski
                   'sign-ins and credential distribution (skills/agent-logins, reference/agents.json); anything needing root or sudo; '
                   f'{_BOT or "the trading bot"} and anything about trading; cloudflared; secretscan.py; '
                   'skills/dispatch/ except its program files (dispatch, *.py, providers.json); '
-                  'and the agent instruction files (AGENTS*.md, CLAUDE.md, GEMINI.md, .mcp.json, .claude/ and the same folder of other tools)')
+                  'the agent instruction files (AGENTS*.md, CLAUDE.md, GEMINI.md, .mcp.json, .claude/ and the same folder of other tools); git hook programs and their settings (.husky/, .githooks/, lefthook, pre-commit)')
 
 
 def recent_git(files):

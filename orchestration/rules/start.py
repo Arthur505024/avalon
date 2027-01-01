@@ -5,6 +5,7 @@ Helpers of the scheduler are imported inside the functions: nothing is copied, a
 Quiet hours come from params['window'] only (rules in environments.json); without one that rule abstains.
 A rule returns (reason_code, detail): the code is the id of the rule, detail the text of the old gate."""
 import json, os
+from pathlib import Path
 
 import paths
 from rules import DENY, Rule, result
@@ -62,12 +63,112 @@ def slots(snap, card, cfg, p):                          # A13
         return 'slots', f'slots full: {used}/{cap} in use'
 
 
+def taken_over(a, cards):
+    """The card that does the work of card a now: when a was closed as replaced by or merged into another one, that one (closed_into), and so on.
+    A loop, or a closed card that nobody took over, stays as it is. cards = {id: card as in the work list}."""
+    seen, at = set(), a
+    while at not in seen:
+        seen.add(at)
+        c = cards.get(at) or {}
+        if c.get('status') != 'done' or c.get('closed_as') not in ('superseded', 'merged_into') or c.get('closed_into') not in cards:
+            return at
+        at = c['closed_into']
+    return a
+
+
+def waits_on(card, cards):
+    """The ids in `after` of a card, each as the card that does its work now (taken_over). The card itself is left out: it does not wait for itself.
+    The queue, handed-over branches, steps/chain.py and rescue.chain_unpause all read `after` here. Never write the result back to a card: when
+    the closed card is opened again, the card must wait for that one."""
+    import scheduler
+    return [a for a in dict.fromkeys(taken_over(a, cards) for a in scheduler._list(card.get('after'))) if a != card.get('id')]
+
+
+def halted(card):
+    """Closed or paused in any form: a finished branch of this card is not adopted."""
+    import scheduler
+    return card.get('status') in ('done', 'paused') or scheduler.is_paused(card) or scheduler._owner_paused(card)
+
+
+def not_halted(found, tasks, snap):
+    """The rows of scheduler.adoptable, each card read again just before it is adopted: the old task page can pause or close it after the tick has
+    read the work list. A card that may not go on is brought up to date in tasks and snap, so that this tick does not start it either; one that is
+    gone or cannot be read is held for this tick."""
+    import scheduler
+    for t, *rest in found:
+        try:
+            card = scheduler.load_tasks().get(t['id'])
+        except (OSError, ValueError):
+            card = None
+        if card and not halted(card):
+            tasks[t['id']] = card
+            yield (card, *rest)
+            continue
+        if card:
+            tasks[t['id']] = card
+        row = {k: v for k, v in scheduler._quests([card])[0].items() if k != 'after'} if card else {'state': 'held'}
+        for q in snap['quests']:
+            if q['id'] == t['id']:
+                q.update(row)
+
+
+def adopt_locked(row, tasks, snap, cfg):
+    """Adopt one row of not_halted, or return None when its card may not go on any more. The card is read again and the state file is written under
+    the lock of the work list, so a pause by the old task page comes before the read or after the adoption. A card of an unknown project is parked
+    by adopt, and that takes the same lock: it is adopted after the lock is released."""
+    import quest_runner, scheduler
+    from requests import _lock
+    from steps.chain import remember
+    path = os.path.abspath(scheduler.BACKLOG)
+    with _lock(Path(f'{path}.lock'), mode=0o640):
+        fresh = next(not_halted([row], tasks, snap), None)
+        if fresh is None:
+            return None
+        t, wt, to, model = fresh
+        if quest_runner._set_project({}, t) is None:
+            act = quest_runner.adopt(t, wt, cfg, snap['now'], agent=to, model=model)
+            remember(t['id'], tasks)
+            return act
+    return quest_runner.adopt(t, wt, cfg, snap['now'], agent=to, model=model)
+
+
+STALE_GAP_S = 3600           # no start was blocked by an old reading for this long: the next time begins a new episode
+
+
+def stale_over(mark, now):
+    return now - (mark.get('seen') or mark['since']) > STALE_GAP_S
+
+
+def still_stale(marks):
+    """The notes of quota-stale.json without the windows that were read again since the note began: that episode is over, also when no card asked,
+    or when that reading is too old by now (no tick ran in between). A reading that was fresh at `since` cannot be the one that began the note."""
+    import decide, scheduler
+    roster, cfg = decide.rjson(scheduler._state('roster.json')), scheduler.load_config()
+    agents = roster.get('agents') if isinstance(roster, dict) else None
+    again = set()
+    for x in agents if isinstance(agents, list) else []:
+        q = x.get('quota') if isinstance(x, dict) else None
+        for w in (q.get('windows') or []) if isinstance(q, dict) else []:
+            at = w.get('checked_at') or q.get('checked_at')
+            k = f'{x.get("agent")} {w.get("name")}'
+            if k in marks and isinstance(at, (int, float)) and marks[k]['since'] - at <= decide.fresh_s(x.get('agent'), w.get('name'), cfg):
+                again.add(k)
+    return {k: v for k, v in marks.items() if k not in again}
+
+
+def after_text(a, state):
+    """Why a card waits for card a. rules/queued.py reads the id and the state from the beginning of this text."""
+    import scheduler
+    never = '; it was closed without merging and will not merge: point this card at another one or close it'
+    return f'waiting on {a} to merge (now {state or "unknown"})' + (never if state in scheduler.DROPPED_STATES else '')
+
+
 def after(snap, card, cfg, p):                          # A14
     scheduler, by_id, _, _, _ = _ctx(snap)
     for a in scheduler._list(card.get('after')):
         st = (by_id.get(a) or {}).get('state')
         if st not in scheduler.MERGED:
-            return 'after', f'waiting on {a} to merge (now {st or "unknown"})'
+            return 'after', after_text(a, st)
 
 
 def excl(snap, card, cfg, p):                           # A15

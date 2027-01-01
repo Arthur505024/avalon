@@ -214,7 +214,7 @@ class MergeRefresh(unittest.TestCase):
         self.assertNotIn('refresh_tests', st)
         prompt = qr.review_prompt({'id': 't1', 'title': 'x', 'contract': {'done_when': 'DONE-WHEN-TEXT'}}, st, 'diff')
         self.assertIn(st['blockers'][0], prompt)                 # the second round looks only at this item
-        self.assertNotIn('DONE-WHEN-TEXT', prompt)
+        self.assertEqual(prompt.count('DONE-WHEN-TEXT'), 1)      # with the contract next to it
         self.assertEqual(prompt.count('BLOCKER: after syncing main'), 1)
         st.update(step='test'); qr.save(st); self.pass_tests()   # the fix passes its tests: go to a second review, not straight to the merge
         self.assertEqual((self.step()['step'], self.merges, qr.load('t1')['stages'][0]), ('review', 0, review))

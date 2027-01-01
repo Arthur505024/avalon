@@ -1,7 +1,7 @@
 #!/bin/sh
 # avalon command line (docs/cli.md). Symlink-safe: resolves to this checkout's orchestration/avalon_cli.py.
 # `avalon update` goes to orchestration/avalon_update.py (docs/update.md); `avalon doctor` to orchestration/doctor.py (docs/doctor.md);
-# `avalon setup` to orchestration/setup_cli.py (docs/setup.md); `avalon uninstall` and quest verbs to orchestration/avalon_cli.py (docs/install.md, docs/cli.md).
+# `avalon setup` to orchestration/setup_cli.py (docs/setup.md); `avalon open`, `avalon uninstall` and quest verbs to orchestration/avalon_cli.py (docs/install.md, docs/cli.md).
 D="$(dirname "$(readlink -f "$0")")/../orchestration"
 [ "${1:-}" = update ] && shift && exec python3 "$D/avalon_update.py" "$@"
 [ "${1:-}" = doctor ] && shift && exec python3 "$D/doctor.py" "$@"

@@ -1,10 +1,11 @@
 """Sign-in plugins: the guided one only reads each CLI's status, runs its own sign-in command and never touches credentials."""
 import _util  # noqa: F401  replaces HOME first
-import ast, builtins, fnmatch, json, os, subprocess, sys, threading, time, unittest
+import ast, builtins, json, os, subprocess, sys, threading, time, unittest
 from unittest import mock
 
 from avalon import guided_signin
 import plugins
+import public_export
 
 CORE = _util.CORE
 REAL = os.path.join(CORE, 'plugins')
@@ -226,12 +227,11 @@ class AutoPlugin(unittest.TestCase):
         self.assertEqual({s['id'] for s in d['signins']}, set(SIGNIN_KINDS))
 
     def test_owner_classes(self):
-        groups = json.loads(jload(os.path.join(CORE, 'orchestration', 'file-owners.json')))['groups']
-        def cls(path):
-            return next(g['class'] for g in groups if not g.get('default') and any(fnmatch.fnmatch(path, p.replace('**', '*')) for p in g['patterns']))
-        self.assertEqual(cls('plugins/signin-auto/plugin.json'), 'private')
-        self.assertEqual(cls('plugins/signin-guided/plugin.json'), 'plugin:signin-guided')
-        self.assertEqual(cls('skills/agent-logins/distribute.sh'), 'private')
+        owners = json.loads(jload(os.path.join(CORE, 'orchestration', 'file-owners.json')))
+        expected = {'plugins/signin-auto/plugin.json': 'private',
+                    'plugins/signin-guided/plugin.json': 'plugin:signin-guided',
+                    'skills/agent-logins/distribute.sh': 'private'}
+        self.assertEqual(public_export.classes(owners, expected), expected)
 
 
 if __name__ == '__main__':

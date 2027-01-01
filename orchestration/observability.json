@@ -1,6 +1,7 @@
 {
- "_note": "追蹤(OpenTelemetry)開關,預設關。enabled=true 才會 import 官方套件(從 venv 載入;沒裝 = 動作紀錄警告一次、其他照舊)。endpoint:OTLP over HTTP 的 traces 位址。venv 由 host/observability/install-otel.sh 建。metrics=true:每個 scheduler tick 結尾寫 <狀態目錄>/metrics/avalon.prom 給 node exporter 的 textfile collector(不需要套件)。",
+ "_note": "追蹤(OpenTelemetry)開關,預設關。enabled=true 才會 import 官方套件(從 venv 載入;沒裝 = 動作紀錄警告一次、其他照舊)。endpoint:OTLP over HTTP 的 traces 位址。venv 由 host/observability/install-otel.sh 建。gen_ai=false:不帶 gen_ai.* 屬性,只留 avalon.*(見 docs/tracing.md)。metrics=true:每個 scheduler tick 結尾寫 <狀態目錄>/metrics/avalon.prom 給 node exporter 的 textfile collector(不需要套件)。",
  "enabled": false,
+ "gen_ai": true,
  "metrics": false,
  "endpoint": "http://127.0.0.1:4318/v1/traces",
  "service_name": "avalon-scheduler",

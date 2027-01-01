@@ -2,15 +2,17 @@
 
 One JSON file per waiting key in <slot_dir>/claims/ (step, rank, priority, since, pid, refreshed). Order: rank
 (0 verify/deploy/post on main > 1 merge and its refresh > 2 final > 3 test after scope > 4 builder run.sh), then P0
-first, then oldest 'since'. A claim waiting longer than scheduler.json cpu_starve_min counts as rank 0. Claims not
-refreshed within STALE_S are ignored; so is a claim whose pid is gone, but only when checked from the host and written
+first, then oldest 'since'. A claim waiting longer than scheduler.json cpu_starve_min goes before the other claims of
+rank 2 to 4, but never before a merge or a check of main (rank 0 and 1): there it only goes first of its own rank. Claims not
+refreshed within STALE_S, or with a time in the future, are ignored; so is a claim whose pid is gone, but only when checked from the host and written
 from the host's pid namespace (a sandbox can't see host pids, and vice versa). Pure module."""
+import contextlib
 import json
 import os
 import re
-import tempfile
 import time
 
+import test_loops
 import test_select
 
 RANKS = {'verify': 0, 'deploy': 0, 'post': 0, 'merge': 1, 'refresh': 1, 'final': 2, 'test': 3, 'build': 4}
@@ -18,11 +20,13 @@ LOWEST = max(RANKS.values())
 RANK_ENV = 'AVALON_CPU_RANK'           # set by hub-web/deploy.sh around its tests/run.sh
 STALE_S = 300                       # a claim not refreshed for 5 minutes is dead even if its pid was reused
 STARVE_MIN = 30
+CLAIM_RE = re.compile(r'[A-Za-z0-9_.-]+\.json')     # what _path makes
 
 
 def _dir(d=None):
     d = os.path.join(d or test_select.slot_dir(), 'claims')
-    os.makedirs(d, exist_ok=True)
+    with contextlib.suppress(OSError), test_loops.opened(d):     # made when missing
+        pass
     return d
 
 
@@ -49,47 +53,29 @@ def _pidns():
 
 
 def _read(p):
-    try:
-        with open(p) as f:
-            c = json.load(f)
-        return c if isinstance(c, dict) else None
-    except (OSError, ValueError):
-        return None
+    return test_loops.read_json(p)
 
 
 def claim(dir, key, rank, priority, pid, now=None):
     """Write or refresh key's claim; rank is 0-4 or a step name from RANKS. Keeps the first 'since'. Atomic.
     pid None = a short-lived writer (one scheduler tick): judged by its refresh time only."""
-    d = _dir(dir)
     now = time.time() if now is None else now
     if rank == 'build' and os.environ.get(RANK_ENV) in ('deploy',):    # deploy.sh's run.sh: the deploy rank, not a builder's
         rank = os.environ[RANK_ENV]
     step = rank if isinstance(rank, str) else None
     rank = RANKS.get(rank, LOWEST) if isinstance(rank, str) else int(rank)
-    p = _path(d, key)
+    p = _path(_dir(dir), key)
     old = _read(p) or {}
+    since = old.get('since')
     c = {'key': str(key), 'step': step or old.get('step'), 'rank': rank, 'priority': priority,
-         'since': old.get('since', now), 'pid': None if pid is None else int(pid),
+         'since': since if isinstance(since, (int, float)) and 0 <= since <= now else now, 'pid': None if pid is None else int(pid),
          'pidns': None if pid is None else _pidns(), 'refreshed': now}
-    fd, tmp = tempfile.mkstemp(dir=d, prefix='.tmp-')
-    try:
-        with os.fdopen(fd, 'w') as f:
-            json.dump(c, f)
-        os.replace(tmp, p)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    test_loops.write_file(p, json.dumps(c))
     return c
 
 
 def drop(key, dir=None):
-    try:
-        os.unlink(_path(_dir(dir), key))
-    except FileNotFoundError:
-        pass
+    test_loops.remove(_path(_dir(dir), key), CLAIM_RE)
 
 
 def _alive(pid):
@@ -99,15 +85,16 @@ def _alive(pid):
         return False
     except PermissionError:
         return True
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return False
     return True
 
 
 def _order(c, now, starve_s):
-    rank = 0 if now - c['since'] >= starve_s else c['rank']
+    starved = now - c['since'] >= starve_s
+    rank = min(c['rank'], RANKS['final']) if starved else c['rank']     # up to the first rank after the merges, not above them
     p0 = str(c.get('priority')).upper() in ('P0', '0')
-    return (rank, 0 if p0 else 1, c['since'], c['key'])
+    return (rank, 0 if starved else 1, 0 if p0 else 1, c['since'], c['key'])
 
 
 def live_claims(dir=None, now=None, cfg=None):
@@ -116,16 +103,19 @@ def live_claims(dir=None, now=None, cfg=None):
     now = time.time() if now is None else now
     ns = None if os.environ.get('AVALON_SANDBOX') else _pidns()     # inside a sandbox: trust refresh time only
     out = []
-    for n in os.listdir(d):
-        if not n.endswith('.json') or n.startswith('.'):
-            continue
-        c = _read(os.path.join(d, n))
+    late = max(now, time.time()) + STALE_S          # refreshed after this: nobody wrote that, and it would never get old
+    found = []
+    with contextlib.suppress(OSError), test_loops.opened(d) as at:
+        found = [(n, st, test_loops.read_json(n, at)) for n, st in test_loops.listing(d, CLAIM_RE, at).items() if not n.startswith('.')]
+    for n, st, c in found:
         try:
-            c['since'], c['rank'] = float(c['since']), int(c['rank'])
+            c['since'], c['rank'], c['key'] = float(c['since']), int(c['rank']), str(c['key'])
             check = ns is not None and c.get('pidns') == ns       # other namespace: its pid means nothing here
-            if now - float(c['refreshed']) <= STALE_S and (not check or _alive(c['pid'])):
+            if float(c['refreshed']) > late:
+                test_loops._note_odd(n, st, 'has a time in the future')
+            elif now - float(c['refreshed']) <= STALE_S and (not check or _alive(c['pid'])):
                 out.append(c)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             pass
     starve_s = starve_min(cfg) * 60
     return sorted(out, key=lambda c: _order(c, now, starve_s))
@@ -163,10 +153,11 @@ def step_take(st, name, n, now, take_free, backlog=None, dir=None):
     """A scheduler step waiting for the slot -> (fd, ('', '')) or (None, ('; 2nd in line', '; held by wt-…')). Its claim (keyed by the card,
     rank of the step) is refreshed every tick without a pid: each tick is a short-lived process. Takes a free slot only
     when first in line; the test_loops step marker stays so builders keep waiting behind scheduler steps."""
-    import test_loops
     key = str(st['id'])
     _TOUCHED.add(key)
-    claim(dir, key, RANKS.get(name.split('-')[0], LOWEST), priority(key, backlog), None, now)
+    with contextlib.suppress(OSError):          # no claim: it can still take the slot when nobody waits
+        name = 'refresh' if name == 'test' and st.get('refreshed') and st['refreshed'] == st.get('round') else name    # accepted: only the merge is left
+        claim(dir, key, RANKS.get(name.split('-')[0], LOWEST), priority(key, backlog), None, now)
     fd = take_free(n) if may_take(key, dir, now) else None
     if fd is not None:
         drop(key, dir)
@@ -178,11 +169,17 @@ def step_take(st, name, n, now, take_free, backlog=None, dir=None):
     return None, (f'; {_nth(pos)} in line' if pos and pos > 1 else '', f'; held by {who}' if who else '')
 
 
+def keep(st, name, now, backlog=None, dir=None):
+    """A place in line for a step that asks for the slot only in the next tick: without it, another card takes the slot in between."""
+    _TOUCHED.add(key := str(st['id']))
+    with contextlib.suppress(OSError):
+        claim(dir, key, RANKS[name], priority(key, backlog), None, now)
+
+
 def settle(key, dir=None):
     """End of a card's turn in the tick: drop its claim and slot-queue marker unless its step waited for the slot this tick."""
     key = str(key)
     if key not in _TOUCHED:
-        import test_loops
         drop(key, dir)
         test_loops.unqueue({'id': key})
     _TOUCHED.discard(key)

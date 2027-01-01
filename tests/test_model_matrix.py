@@ -145,7 +145,9 @@ class TestModelMatrix(unittest.TestCase):
         self.roster.write_text(json.dumps({'agents': agents}))
         with self.assertRaisesRegex(ValueError, 'Unknown model'):
             mm.set_cell('dev', 'gemini', {'model': variant})
-        self.assertEqual(mm.cell('dev', 'gemini')['resolved_model'], variant)
+        got = mm.cell('dev', 'gemini')                          # retired, and no other model: none, and the square says why
+        self.assertEqual((got['value'], got['resolved_model']), ({'model': variant}, None))
+        self.assertIn(f'no longer offers {variant}', got['reason'])
 
     def test_invalid_edits_rejected(self):
         for args, reason in [

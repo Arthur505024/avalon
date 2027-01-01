@@ -7,14 +7,15 @@ If the code and this page disagree, the code is right and the page is a bug: ple
 
 ### Can I run this on my work laptop?
 
-Not yet. Your project's tests run as you, outside any sandbox, on code an AI has just written. Such code can read your files, use your sign-ins and reach your network.
+Better not yet. Code that an AI has just written runs in a sandbox, for the build and for your tests, but the sandbox leaves many files readable, and builds can reach your network.
 Use a virtual machine, a spare computer or a separate account that holds no production credentials. The [security model](security-model.md) lists what is protected and what is not.
 
 ### You say "sandbox". What is in it?
 
-One thing: the **build** step on Linux, whichever AI tool does it. It runs under `bwrap`. A build by Claude can write only its work copy, its own conversation folder, Claude's sign-in file and temporary files. Other tools can write their own settings folder instead. The rest of your home folder is hidden.
-The network is open. Files outside your home folder can still be read. Reviews by Claude or Gemini, and your tests, have no sandbox. Reviews by Codex and Grok use the sandbox of the tool.
-If the sandbox cannot start, the build is refused. The code is one short file, `skills/dispatch/claude_sandbox.py`.
+Two things, on Linux: the **build** step, whichever AI tool does it, and your project's tests. Both use `bwrap`. A build by Claude can write only its work copy, its own conversation folder, Claude's sign-in file and temporary files. Other tools can write their own settings folder instead. The rest of your home folder is hidden.
+The network is open to builds. [Tests](security-model.md#the-test-sandbox-linux) get no network by default. Files outside your home folder can still be read. Reviews by Claude or Gemini have no sandbox. Reviews by Codex and Grok use the sandbox of the tool.
+On macOS only jobs of Claude run in a sandbox, [another one](macos.md), also those that only read. Other tools cannot write code there, and your tests run without a sandbox.
+If the sandbox cannot start, the build is refused, but tests still run, without one. With `test_sandbox.mode` `off`, or a `bwrap` that can only do the basic part, tests can read your home folder. The code is in `skills/dispatch/claude_sandbox.py` (builds) and `orchestration/test_sandbox.py` (tests).
 
 ### Does it change anything outside its own folder?
 

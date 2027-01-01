@@ -3,9 +3,10 @@
 capped selection without the slot. Outer: scheduler test/verify steps go first in the slot queue; shared-machinery
 changes rerun the full suite before merge; a full pass on the tree that lands on main is not run again.
 `test_loops.py deploy-skip`: exit 0 + 'tests ok: same tree passed on main at <sha>' when AVALON_PASSED_TREE = HEAD^{tree}.
+`test_loops.py tree <folder> <file>`: write down the committed tree of the folder; none when tracked files have uncommitted changes.
 `test_loops.py checks [--json]`: checks.py, whose unit-test row says the same instead of rerunning the suite.
 """
-import contextlib, fcntl, fnmatch, glob, json, os, re, subprocess, sys, time
+import contextlib, errno, fcntl, fnmatch, glob, json, os, re, shlex, stat, subprocess, sys, time
 
 import test_select
 import wt_git
@@ -67,9 +68,8 @@ def save_often(logdir, log, parse, now):
     (once per card round) from the logs and write the top OFTEN_MAX for builders, who cannot read the logs. parse: log text -> test ids."""
     import test_duration
     path, seen, cards, count, end = os.path.join(test_select.slot_dir(), OFTEN), set(), {}, {}, _ended(log)
-    with contextlib.suppress(OSError):   # the step is polled again (waiting for a reviewer): this run is counted already
-        if end is not None and os.path.getmtime(path) > end:
-            return
+    if end is not None and (st := look(path)) and end < st.st_mtime <= time.time() + 1:
+        return                           # the step is polled again (waiting for a reviewer): this run is counted already
     for p in glob.glob(os.path.join(logdir, '*.test.r*.log')):
         name, t = os.path.basename(p), _ended(p)
         m = test_duration.NAME.search(name + '.rc')
@@ -82,17 +82,13 @@ def save_often(logdir, log, parse, now):
         for f in (f'{d}/{mod}.py' for d in test_select.TEST_DIRS):
             if test_select.is_test(f) and os.path.isfile(os.path.join(test_select.REPO, f)):
                 count[f] = count.get(f, 0) + 1
-    tmp = f'{path}.{os.getpid()}.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(dict(sorted(count.items(), key=lambda x: (-x[1], x[0]))[:OFTEN_MAX]), f)
-    os.replace(tmp, path)
+    write_file(path, json.dumps(dict(sorted(count.items(), key=lambda x: (-x[1], x[0]))[:OFTEN_MAX])))
 
 def often():                             # test files that failed most often first; missing or unreadable -> []
+    d = read_json(os.path.join(test_select.slot_dir(), OFTEN)) or {}
     try:
-        with open(os.path.join(test_select.slot_dir(), OFTEN)) as f:
-            d = json.load(f)
         return sorted((f for f in d if test_select.is_test(f)), key=lambda f: (-d[f], f))[:OFTEN_MAX]
-    except (OSError, ValueError, TypeError, AttributeError):
+    except TypeError:
         return []
 
 def inner(root, files=None):
@@ -107,22 +103,238 @@ def inner(root, files=None):
         first = [f for f in [*config()['first_files'], *filter(test_select.is_test, changed), *often()] if here(f)]
     return list(dict.fromkeys(first + [test_select.QUICK] * here(test_select.QUICK) + files)), note
 
+# ---- Files below the slot folder. Builds can write there too, so no name in it is trusted: every access goes through the descriptor of a
+# real folder, no link is followed, and a new text goes to a new file. An entry of another kind is skipped or replaced, and noted once.
+SUBFOLDERS = ('runs', 'queue', 'claims')
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+READ_MAX = 65536
+ODD, ODD_MAX = 'slot-folder-odd.json', 500     # in the state dir: entries noted already; when it is full, the last line says so
+_TOLD = set()
+
+def _odd(st, kind=stat.S_IFREG):
+    """What is wrong with an entry that should be a regular file (or a folder); fine -> None."""
+    if stat.S_IFMT(st.st_mode) == kind:
+        if kind == stat.S_IFREG and st.st_nlink > 1:
+            return 'has a second name'          # which can be outside: neither read nor used
+        return None if st.st_mode & 0o400 else 'cannot be read'
+    return 'is a link' if stat.S_ISLNK(st.st_mode) else f'is not a {"folder" if kind == stat.S_IFDIR else "regular file"}'
+
+def _look(at, name, kind=stat.S_IFREG):
+    """(lstat, what is wrong) of an entry in the opened folder at, with its owner's rights given back; nothing there -> (None, None)."""
+    rights = 0o700 if kind == stat.S_IFDIR else 0o600
+    try:
+        st = os.stat(name, dir_fd=at, follow_symlinks=False)
+        if stat.S_IFMT(st.st_mode) == kind and ~st.st_mode & rights and _give_back(at, name, rights):
+            st = os.stat(name, dir_fd=at, follow_symlinks=False)
+    except OSError:
+        return None, None
+    why = _odd(st, kind)
+    why and _note_odd(name, st, why)
+    return st, why
+
+def _give_back(at, name, rights):
+    """Give our own file or folder the owner's rights back, which a build can take away. A new one in its place would be a second lock on the same slot.
+    Never through a link, and not for a file with a second name, which can be outside. -> done?"""
+    with contextlib.suppress(OSError):
+        if not (path := getattr(os, 'O_PATH', 0)):                  # macOS
+            st = os.stat(name, dir_fd=at, follow_symlinks=False)
+            if (ok := _ours(st)) and os.chmod in os.supports_follow_symlinks:
+                os.chmod(name, stat.S_IMODE(st.st_mode) | rights, dir_fd=at, follow_symlinks=False)
+            return ok
+        fd = os.open(name, path | os.O_NOFOLLOW, dir_fd=at)
+        try:
+            if ok := _ours(st := os.fstat(fd)):
+                os.chmod(f'/proc/self/fd/{fd}', stat.S_IMODE(st.st_mode) | rights)
+            return ok
+        finally:
+            os.close(fd)
+    return False
+
+def _ours(st):
+    return st.st_uid == os.geteuid() and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+
+def _note_odd(name, st, why):
+    """One line on stderr (the scheduler's journal). The state dir remembers it: every tick is a new process, and two can run at once."""
+    import paths
+    key, old = f'{name} {st.st_ino} {st.st_mtime_ns}', []
+    if key in _TOLD:
+        return
+    _TOLD.add(key)
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(OSError):          # a builder's sandbox has no state dir
+            fcntl.flock(stack.enter_context(open(os.path.join(paths.STATE, ODD + '.lock'), 'a')), fcntl.LOCK_EX)
+        with contextlib.suppress(OSError, ValueError), open(os.path.join(paths.STATE, ODD)) as f:
+            old = json.load(f)
+        old = old if isinstance(old, list) else []
+        if key not in old and len(old) < ODD_MAX:
+            last = f' ({ODD_MAX} noted: no more are, until {ODD} is removed)' if len(old) == ODD_MAX - 1 else ''
+            print(f'test slot folder: {name!r} {why}: not used{last}', file=sys.stderr)
+            with contextlib.suppress(OSError):
+                _write_state(ODD, [*old, key])
+
+def _clear(at, name, kind=stat.S_IFREG):
+    """Take an entry of the wrong kind out of the way; a link is removed, not what it points to. The lock on the folder keeps two
+    processes from removing each other's new file; when it is taken, this try fails."""
+    if not _look(at, name, kind)[1]:
+        return
+    fcntl.flock(at, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        st, why = _look(at, name, kind)
+        if why and stat.S_ISDIR(st.st_mode):
+            os.rename(name, f'.odd-{os.urandom(8).hex()}', src_dir_fd=at, dst_dir_fd=at)      # it can be full: never emptied
+        elif why:
+            os.unlink(name, dir_fd=at)
+    finally:
+        fcntl.flock(at, fcntl.LOCK_UN)
+
+def _real_dir(name, at=None):
+    """Descriptor of a real folder. One that its owner cannot read or change (a build can set that) gets the owner's rights back."""
+    try:
+        fd = os.open(name, DIR_FLAGS, dir_fd=at)
+    except PermissionError:
+        if not _give_back(at, name, 0o700):
+            raise
+        fd = os.open(name, DIR_FLAGS, dir_fd=at)
+    with contextlib.suppress(OSError):
+        if ~(mode := stat.S_IMODE(os.fstat(fd).st_mode)) & 0o700:
+            os.fchmod(fd, mode | 0o700)
+    return fd
+
+def _open_dir(at, name):
+    for left in (2, 1, 0):
+        try:
+            return _real_dir(name, at)
+        except OSError:
+            if not left:
+                raise
+        _clear(at, name, stat.S_IFDIR)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, dir_fd=at)
+
+@contextlib.contextmanager
+def opened(d):
+    """Descriptor of a slot folder, or of one of its SUBFOLDERS opened inside it. Made when missing."""
+    base, sub = os.path.split(d) if os.path.basename(d) in SUBFOLDERS else (d, None)
+    fds = []
+    try:
+        try:
+            fds.append(_real_dir(base))
+        except OSError:
+            os.makedirs(os.path.dirname(base), exist_ok=True)
+            fds.append(os.open(os.path.dirname(base), os.O_RDONLY | os.O_DIRECTORY))
+            fds.append(_open_dir(fds[0], os.path.basename(base)))
+        if sub:
+            fds.append(_open_dir(fds[-1], sub))
+        yield fds[-1]
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+def _at(d, at):
+    """The opened folder at, or without one the folder d. Who scans a folder and then uses its files does both through one descriptor."""
+    return opened(d) if at is None else contextlib.nullcontext(at)
+
+def look(p):
+    """lstat of a regular file; missing or anything else -> None."""
+    with contextlib.suppress(OSError), opened(os.path.dirname(p)) as at:
+        st, why = _look(at, os.path.basename(p))
+        return None if why else st
+    return None
+
+def listing(d, form, at=None):
+    """{name: lstat} of the regular files in folder d whose whole name matches form, sorted by name."""
+    out = {}
+    with contextlib.suppress(OSError), _at(d, at) as at:
+        for name in sorted(os.listdir(at)):
+            st, why = (None, None) if name.startswith('.odd-') else _look(at, name)
+            if st and not why and form.fullmatch(name):
+                out[name] = st
+    return out
+
+def open_file(p, flags=os.O_RDONLY, at=None):
+    """Descriptor of a regular file; OSError for anything else."""
+    with _at(os.path.dirname(p), at) as at:
+        name = os.path.basename(p)
+        if why := _look(at, name)[1]:            # first: a file that lost its owner's rights opens after this
+            raise OSError(errno.EINVAL, why, name)
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=at)      # NONBLOCK: a pipe never makes us wait
+        if why := _odd(os.fstat(fd)):
+            os.close(fd)
+            _look(at, name)
+            raise OSError(errno.EINVAL, why, name)
+        return fd
+
+def read_json(p, at=None):
+    """The JSON object in a file (a path, or a descriptor, which stays open); missing, unreadable or anything else -> None."""
+    try:
+        with contextlib.nullcontext(p) if isinstance(p, int) else os.fdopen(open_file(p, at=at), 'rb') as f:
+            d = json.loads(os.pread(f if isinstance(f, int) else f.fileno(), READ_MAX, 0))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return d if isinstance(d, dict) else None
+
+def _create(at, name):
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        return os.open(name, flags, 0o600, dir_fd=at)
+    except FileExistsError:
+        _clear(at, name)
+        return os.open(name, flags, 0o600, dir_fd=at)
+
+def write_file(p, text):
+    """Write a new file, then rename it to p."""
+    with opened(os.path.dirname(p)) as at:
+        name, tmp = os.path.basename(p), f'.tmp-{os.urandom(8).hex()}'
+        fd = _create(at, tmp)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write(text)
+                f.flush()
+                if (st := _look(at, tmp)[0]) is None or not os.path.samestat(st, os.fstat(fd)):
+                    raise OSError(errno.ESTALE, 'another entry took its place', tmp)      # not published
+            st, _ = _look(at, name)
+            if st and stat.S_ISDIR(st.st_mode):      # a rename replaces everything else
+                _clear(at, name)
+            os.replace(tmp, name, src_dir_fd=at, dst_dir_fd=at)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=at)
+            raise
+
+def write_locked(p, text):
+    """Descriptor of a new file p with a shared lock. Locked under a hidden name first, then renamed: a scan never sees it unlocked."""
+    with opened(os.path.dirname(p)) as at:
+        name = os.path.basename(p)
+        fd = _create(at, '.' + name)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            os.write(fd, text.encode())
+            os.rename('.' + name, name, src_dir_fd=at, dst_dir_fd=at)
+        except OSError:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink('.' + name, dir_fd=at)
+            raise
+        return fd
+
+def remove(p, form, at=None):
+    """Delete a regular file whose name has the form this code writes; anything else stays. A link put there meanwhile goes itself, not its target."""
+    with contextlib.suppress(OSError), _at(os.path.dirname(p), at) as at:
+        name = os.path.basename(p)
+        st, why = _look(at, name)
+        if st and not why and form.fullmatch(name):
+            os.unlink(name, dir_fd=at)
+
 # ---- slot queue, in the slot folder so a builder's sandbox sees it too: scheduler steps first (a `step-<cpu_wait>-<card>`
 # marker the waiting step touches every tick; untouched for FRESH_S = not waiting), oldest cpu_wait first; then other
 # waiters (main checkout, a builder asking for more, hourly checks), oldest ticket first (a file locked by the waiter).
+STEP_RE, TICKET_RE = re.compile(r'step-([0-9]+)-(.+)'), re.compile(r't[0-9]{20}-[0-9]+')
+
 def _qdir():
-    d = os.path.join(test_select.slot_dir(), 'queue')
-    try:
-        os.makedirs(d, exist_ok=True)
-    except OSError:
-        pass
-    return d
+    return os.path.join(test_select.slot_dir(), 'queue')
 
 def _ls():
-    try:
-        return sorted(os.listdir(_qdir()))
-    except OSError:
-        return []
+    return list(listing(_qdir(), re.compile(f'{STEP_RE.pattern}|{TICKET_RE.pattern}')))
 
 def _waiting(q):                         # host: the card's saved state still waits (a sandbox cannot read it: trust the marker)
     import paths
@@ -137,85 +349,48 @@ def _waiting(q):                         # host: the card's saved state still wa
 
 def step_waiters():                      # [(cpu_wait, card id)] of scheduler steps waiting for the slot, oldest first
     out = []
-    for name in _ls():
-        if name.startswith('step-') and name.count('-') >= 2:
-            try:
-                fresh = time.time() - os.path.getmtime(os.path.join(_qdir(), name)) <= FRESH_S
-            except OSError:
-                continue
-            w, q = name[5:].split('-', 1)
-            fresh and w.isdigit() and _waiting(q) and out.append((int(w), q))
+    for name, st in listing(_qdir(), STEP_RE).items():
+        w, q = STEP_RE.fullmatch(name).groups()
+        time.time() - st.st_mtime <= FRESH_S and _waiting(q) and out.append((int(w), q))
     return sorted(out)
 
 def unqueue(st):                         # the card is not waiting for the slot (got it, or blocked on something else)
-    for name in _ls():
-        if name.startswith('step-') and name.split('-', 2)[-1] == str(st.get('id')):
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(_qdir(), name))
+    with contextlib.suppress(OSError), opened(_qdir()) as at:
+        for name in listing(None, STEP_RE, at):
+            if STEP_RE.fullmatch(name)[2] == str(st.get('id')):
+                remove(name, STEP_RE, at)
 
 def _enqueue(st, since):
     with contextlib.suppress(OSError):
-        open(os.path.join(_qdir(), f'step-{int(since):012d}-{st["id"]}'), 'w').close()
+        write_file(os.path.join(_qdir(), f'step-{int(since):012d}-{st["id"]}'), '')
 
 def other_waiters():                     # [(ticket name, who)] of live tickets, oldest first; dead ones removed
     out = []                             # a live ticket untouched for FRESH_S (its waiter stopped asking) is skipped
-    for name in _ls():
-        if not name.startswith('t'):            # step markers, and '.' = a ticket not yet locked (join)
-            continue
-        with contextlib.suppress(OSError):
-            if time.time() - os.path.getmtime(os.path.join(_qdir(), name)) > FRESH_S:
-                if not _dead(name):
-                    continue
-        try:
-            fd = os.open(os.path.join(_qdir(), name), os.O_RDONLY)
-        except OSError:
-            continue
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:                 # locked: the waiter is alive
-            out.append((name, os.read(fd, 300).decode(errors='replace') or '?'))
-        else:
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(_qdir(), name))
-        finally:
-            os.close(fd)
+    with contextlib.suppress(OSError), opened(_qdir()) as at:
+        for name, st in listing(None, TICKET_RE, at).items():
+            try:
+                fd = open_file(name, at=at)
+            except OSError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:             # locked: the waiter is alive
+                if time.time() - st.st_mtime <= FRESH_S:
+                    out.append((name, os.read(fd, 300).decode(errors='replace') or '?'))
+            else:
+                remove(name, TICKET_RE, at)
+            finally:
+                os.close(fd)
     return out
 
-def _dead(name):                         # an unlocked (dead) ticket is removed -> True
-    try:
-        fd = os.open(os.path.join(_qdir(), name), os.O_RDONLY)
-    except OSError:
-        return True
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        os.remove(os.path.join(_qdir(), name))
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
-
 def join(who):
-    """Ticket for a waiting run, locked until leave() or exit -> (fd, name). Locked under a hidden name first, then
-    renamed into the queue, so a scan never sees it unlocked."""
+    """Ticket for a waiting run, locked until leave() or exit -> (fd, name)."""
     name = f't{time.time_ns():020d}-{os.getpid()}'
-    tmp = os.path.join(_qdir(), '.' + name)
-    fd = os.open(tmp, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        os.write(fd, who.encode())
-        os.rename(tmp, os.path.join(_qdir(), name))
-    except OSError:
-        os.close(fd)
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
-        raise
-    return fd, name
+    return write_locked(os.path.join(_qdir(), name), who), name
 
 def leave(ticket):
     if ticket:
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(_qdir(), ticket[1]))
+        remove(os.path.join(_qdir(), ticket[1]), TICKET_RE)
         os.close(ticket[0])
 
 def quest_waiters(now=None):             # quest IDs waiting for the CPU test slot (step markers or ranked claims)
@@ -256,7 +431,7 @@ def drop():                              # this process stopped waiting without 
 
 def _touch(ticket):
     with contextlib.suppress(OSError):
-        os.utime(os.path.join(_qdir(), ticket[1]))
+        os.utime(ticket[0])
 
 def step_take(st, n, now, take_free=None):
     """The scheduler's test/verify step -> (fd, '') or (None, '; held by …; queue position k'). Waiting = its marker
@@ -294,7 +469,7 @@ def checkout_tree(root):
 def outer(st, files, r, logdir, now, cfg=None):
     """Test-step selection -> (files or None = full suite, result). A card touching shared machinery runs the full
     suite (first run and the rerun after syncing main); a full run notes its log (st['full_tree'] = [round, log]): the
-    command writes the tree it actually tests (after any build commit) to <log>.tree, <log>.rc says if it passed."""
+    runner writes the tree about to be tested (after any build commit) to <log>.tree, <log>.rc says if it passed."""
     hit = shared(st.get('files') or [], cfg)
     if files is not None:
         reason = f'shared machinery: {", ".join(hit[:3])}' if hit else None
@@ -308,21 +483,33 @@ def outer(st, files, r, logdir, now, cfg=None):
     return files, r
 
 def tree_env(st, env, log, full):
-    """Request a tree record for this full-suite invocation, leaving the shell command intact."""
+    """Request a tree record for this full-suite invocation of the main project; run_line takes the name out of env again."""
+    import projects
     env.pop(LOG_TREE_ENV, None)
-    if full or st.get('full_tree') == [st.get('round'), log]:
+    if (st.get('project') or projects.DEFAULT) == projects.DEFAULT and (full or st.get('full_tree') == [st.get('round'), log]):
         path = log + '.tree'
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
         env[LOG_TREE_ENV] = path
 
-def record_tree(root, mode, args):
-    """Record the tree at test start, after any build commit. Without evidence, verification runs normally."""
-    if (path := os.environ.get(LOG_TREE_ENV)) and mode == 'held' and not args:
-        with contextlib.suppress(OSError):
-            if t := checkout_tree(root):
-                with open(path, 'w') as f:
-                    f.write(t + '\n')
+def run_line(cmd, env, cwd, repo, build=None):
+    """The shell line of a run, in separate parts: the build, its commit, the tree record, cmd. A failed part stops the rest.
+    Commit and record are made by the engine's own files. Takes LOG_TREE_ENV out of env: a branch must not write its own record.
+    build: {cmd, folder, message}. Without a test slot there is no record: tests/run.sh may then run only selected tests."""
+    path, parts = env.pop(LOG_TREE_ENV, None), []
+    engine = lambda name, *a: shlex.join([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), name), *a])  # noqa: E731
+    if build:
+        parts += [shlex.join(['bash', '-c', build['cmd']]), engine('wt_git.py', cwd, repo, build['folder'], build['message'])]
+    if path and env.get(test_select.ENV) == 'held':          # no record: verification runs normally
+        parts.append(f'{{ {engine("test_loops.py", "tree", cwd, path)}; true; }}')
+    return f'( {" && ".join([*parts, shlex.join(cmd)])} )' if parts else shlex.join(cmd)
+
+def write_tree(root, path):              # what is there already is not ours (the build could have left it)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+    if t := checkout_tree(root):
+        with open(path, 'w') as f:
+            f.write(t + '\n')
 
 def main_pass(st, repo, full=False):
     """[tree, sha] of a full pass on main recorded in the verify log's .tree: the tree of main's HEAD (a snapshot may be
@@ -384,6 +571,22 @@ def skips(text):
     ends = re.findall(r'^(?:OK|FAILED)(?: \((.*)\))?$', text or '', re.M)
     return sum(int(n) for e in ends for n in re.findall(r'\bskipped=(\d+)', e)) if ends else None
 
+_LISTED = re.compile(r'^((?:(?:FILE|SKIP): .*\n)+)-{70}\nRan \d+ tests? in .*\n\nOK(?: \((.*)\))?$', re.M)
+
+def skipped_files(text):
+    """{test file: how many of its tests were skipped} from the output of tests/run.sh with AVALON_TEST_LIST_SKIPS. A list counts only as a whole:
+    it stands directly before the count of a run that passed. No such list, or one that does not match its count: None."""
+    out = {}
+    for lines, end in _LISTED.findall(text or ''):
+        files = re.findall(r'^FILE: (.+)$', lines, re.M)
+        skipped = [x.split() for x in re.findall(r'^SKIP: (.+?) : ', lines, re.M)]
+        if len(files) + len(skipped) != lines.count('\n') or len(skipped) != sum(map(int, re.findall(r'\bskipped=(\d+)', end))) or \
+                not set(files).issuperset(p for paths in skipped for p in paths):
+            return None
+        for path in files:
+            out[path] = out.get(path, 0) + sum(path in paths for paths in skipped)
+    return out or None
+
 def host_skips(logdir):
     """Skipped tests of the last full run that passed on this host, of the scheduler (its logs) or of the hourly check; none -> None."""
     import paths
@@ -402,8 +605,8 @@ def host_skips(logdir):
     return hourly[1]
 
 def passed_tree(st):
-    """The tree that passed the whole suite in this round's test step, on this host or on GitHub (steps/test.py records it
-    there); None after a run of selected tests, a failure, or 'only quarantined tests failed'."""
+    """The tree that passed the whole suite in this round's test step, on this host, on GitHub, or in two parts (steps/test.py
+    records the last two); None after a run of selected tests, a failure, or 'only quarantined tests failed'."""
     ft = st.get('full_tree')
     return _read(ft[1] + '.tree') or None if ft and ft[0] == st.get('round') and _read(ft[1] + '.rc') == '0' else None
 
@@ -450,11 +653,21 @@ def needs_full(st, script, peers=()):
     head = tree(os.path.dirname(script) or '.')
     return head if head and st.get('full_verified') != head else None
 
-def passed_on_main():                     # deploy.sh: 'tests ok: …' when the scheduler's marker is this tree, else None
+def same_code(root, t):
+    """Are the tracked files those of tree t? Only the live Backlog may differ, also committed (snapshot.sh): no test reads it. Tests read files in
+    host/ and the names of all tracked files, so a snapshot of host/ or state/ during a deploy means that the tests run again."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        return wt_git.run(root, '--no-optional-locks', 'diff', '--quiet', t, '--', ':(top)', ':(top,exclude,literal)backlog/tasks.json', timeout=30).returncode == 0
+    return False
+
+def passed_on_main():                     # deploy.sh: 'tests ok: …' when the scheduler's marker is this code, else None
     t = os.environ.get(TREE_ENV)
-    return t and t == checkout_tree('.') and f'tests ok: same tree passed on main at {(os.environ.get(AT_ENV) or "?")[:12]}' or None
+    return t and same_code('.', t) and f'tests ok: same tree passed on main at {(os.environ.get(AT_ENV) or "?")[:12]}' or None
 
 def main(argv):
+    if argv[:1] == ['tree'] and len(argv) == 3:
+        write_tree(*argv[1:])
+        return 0
     if argv[:1] == ['deploy-skip']:
         ok = passed_on_main()
         ok and print(ok)

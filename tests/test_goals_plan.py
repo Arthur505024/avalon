@@ -576,7 +576,6 @@ class GoalPlanQuestTest(RunnerBase):
         self.assertFalse([t for t in rjson(self.backlog)['tasks'] if t.get('goal') == self.g and t['id'] != self.cid])
 
     def switch(self, on, why='pause', reason='owner'):
-        self.raw_write('goal.json', {'limits': dict(goals.LIMITS)})    # default limits, so the switch can be written
         goals.set_switch(self.g, on, 'arthur', why, reason, now=QNOW)
 
     def planned_cards(self):

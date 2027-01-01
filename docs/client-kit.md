@@ -4,8 +4,8 @@ Status: **experimental**
 
 The client kit lets Claude Code, Codex or Gemini CLI on the same machine talk to Avalon: list the board, look at a card, open a card, and show what waits for you.
 
-> **It can only open cards for Avalon's own code** (the project `core`), not for your projects. Use it to look at the board, or if you work on Avalon itself. For your own projects write a card and use
-> [`avalon apply`](cli.md).
+> It opens cards only for the projects that its [token](#2-create-a-token) allows. For any other project, write a card and use
+> `avalon apply` ([Your project](your-project.md)).
 
 It needs the local site to run, and connects to `127.0.0.1` only.
 
@@ -27,10 +27,12 @@ To allow only looking, leave out `quests.create` here and `--scope quests:create
 ```sh
 python3 hub-web/avalon/api_tokens.py create assistant \
   --scope quests:create --scope quests:read --scope board:read \
-  --project core=docs/
+  --project shop=src/,docs/
 ```
 
-`--project core=docs/` says which folders of Avalon's code a card may change. Keep the name `core`. The token is valid for 30 days unless you add `--days N`.
+`--project NAME=PATHS` says for which project the token may open cards, and which folders they may change there. `NAME` is the name in
+[`projects.json`](settings/projects.md); `core` is Avalon's own code. Repeat `--project` for several projects. With one, `open_quest` uses it without asking. With
+several, the assistant must name one, and the answer lists the names if it does not. The token is valid for 30 days unless you add `--days N`.
 
 The command prints the token once. Copy the value of `token` and save it. These lines ask for it and keep it out of your shell history:
 
@@ -70,6 +72,8 @@ Ask your assistant to list the Avalon board.
 | `api_disabled`, `endpoint_disabled` | Switch it on as in step 1 |
 | `connection_failed` | Start the site ([Install](install.md#start-by-hand)) |
 | `token_expired` | Create a new token |
+| `bad_response` | Something else answers at that address, or the answer was broken. Check `AVALON_API_URL` |
+| `answer_too_large` | The answer is over 4 MB. Ask for fewer cards per page |
 
 ## The tools
 

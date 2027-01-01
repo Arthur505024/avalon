@@ -17,6 +17,10 @@ class Cooldown(Base):
     def setUp(self):
         super().setUp()
         self.cfg = dict(self.cfg, review_vendors=['grok', 'codex', 'gemini', 'claude'])
+        self.clock = NOW + 6 * 7200                                      # for the calls that get no time from the caller
+        p = mock.patch.object(rc, 'time', mock.Mock(wraps=time, time=lambda: self.clock))
+        p.start()
+        self.addCleanup(p.stop)
 
     def at_review(self, now):
         """Open a new card (again under the name t1) and go on until the review has started."""
@@ -199,6 +203,22 @@ class Cooldown(Base):
             rc.record_verdict('grok', full=True)
         self.assertEqual(rc.load()['grok']['full'], [0, 0, 0, 0, 1, 1, 1, 1, 1, 1])
         self.assertEqual(qr._reviewer(dict(early), Q, {}, self.cfg, NOW + 6 * 7200)[0], 'grok')
+
+    def test_results_older_than_seven_days_are_forgotten(self):
+        for i in range(5):
+            rc.record_no_verdict('grok', self.cfg, NOW + i, full=True)
+        week = 7 * 86400
+        self.assertIn('grok', rc.behind_reasons(['grok'], NOW + week))
+        self.assertEqual(rc.behind_reasons(['grok'], NOW + week + 1), {})
+        self.clock = NOW + week + 5
+        rc.record_verdict('grok', full=True)
+        self.assertEqual((rc.load()['grok']['full'], rc.load()['grok']['full_at']), ([1], [self.clock]))
+        rc._save({'grok': {'fails': [], 'until': 0, 'full': [0] * 10}})    # the file from before times were stored
+        self.assertEqual(rc.behind_reasons(['grok'], NOW), {})
+        early = {'agent': 'claude', 'model': 'sonnet', 'history': [], 'step': 'review'}
+        self.assertEqual(qr._reviewer(early, Q, {}, self.cfg, NOW)[0], 'grok')
+        rc.record_no_verdict('grok', self.cfg, NOW, full=True)
+        self.assertEqual(rc.load()['grok']['full'], [0])
 
 
 class KillTree(unittest.TestCase):

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import time
 
 import brief as briefs
 import nightly
+import owner_wait
 import paths
 import post_merge as _pm
 import review_findings
@@ -29,7 +31,8 @@ def _reject_links(path):
 
 
 @contextmanager
-def _lock(path, mode=0o600):
+def _lock(path, mode=0o600, block=True):
+    """block=False: a lock that somebody holds raises BlockingIOError at once."""
     _reject_links(path)
     flags = os.O_RDWR | os.O_NOFOLLOW
     try:
@@ -39,7 +42,7 @@ def _lock(path, mode=0o600):
         fd = os.open(path, flags)
         created = False
     with os.fdopen(fd, 'r+') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
         if created or mode == 0o600:
             os.fchmod(f.fileno(), mode)
         yield
@@ -84,15 +87,20 @@ def _path(request_id, state_dir):
     return _state(state_dir) / f'{request_id}.json'
 
 
-def _backlog(path, record, existing):
+def _backlog(path, record, existing, block=True, grows_from=None):
+    """grows_from = the card whose goal and milestone the new one gets. They are read under the lock, which a new order of the milestones holds too:
+    a position read earlier could be that of another milestone by now."""
     path = Path(path).absolute()
     # Stable ID lets a submission recover if interrupted between the two atomic writes.
     tid = hashlib.sha256(('request:' + record['request_id']).encode()).hexdigest()[:16]
-    with _lock(Path(f'{path}.lock'), mode=0o640):
+    with _lock(Path(f'{path}.lock'), mode=0o640, block=block):
         data = _read(path, {'tasks': []})
         tasks = data['tasks']
         if existing and any(t['id'] == existing for t in tasks):
             return existing
+        if grows_from:
+            goal, milestone = _live_goal(next((t for t in tasks if t.get('id') == grows_from.get('id')), grows_from))
+            record.update({k: v for k, v in (('goal', goal), ('milestone', milestone)) if v is not None})
         if not any(t['id'] == tid for t in tasks):
             fields = '\n'.join(f'{k}: {record[k]}' for k in ('origin', 'region', 'reply_to'))
             tasks.append(dict(id=tid, title=record['title'], note=f'{record["note"]}\n\n{fields}',
@@ -125,14 +133,20 @@ API_NEVER = tuple('orchestration/' + f for f in ('policy.json', 'engine-files.js
                   'skills/dispatch/claude_sandbox.py', 'skills/dispatch/sandboxes.py')
 # Only the file itself: a card may still ask for the whole tests/ folder of any project, and the changed files are checked against this list again
 API_NEVER_FILES = ('tests/run.sh', 'install.sh')
-API_NEVER_NAME = re.compile(r'(\.env.*|\.git|\.github|\.gitlab-ci\.yml|\.claude|policies|settings|AGENTS.*\.md|CLAUDE\.md|GEMINI\.md'
-                            r'|.*secret.*|.*credential.*|.*\.(pem|key))', re.I)
+API_NEVER_NAMES = ('.env*', '.git', '.github', '.gitlab-ci.yml', '.claude', 'policies', 'settings', 'AGENTS*.md', 'CLAUDE.md', 'GEMINI.md',
+                   '*secret*', '*credential*', '*.pem', '*.key',
+                   '.husky', '.githooks', '.lefthook*', 'lefthook.y*ml', 'lefthook.toml', 'lefthook.json*', 'lefthook-local.*', '.pre-commit-config.y*ml')     # git hooks
 
 
 def api_never(p):
     p = p.strip('/').casefold()              # macOS and Windows disks open Policy.json when asked for policy.json
     return p in API_NEVER_FILES or any(p == f or p.startswith(f + '/') or f.startswith(p + '/') for f in map(str.casefold, API_NEVER)) or any(
-        API_NEVER_NAME.fullmatch(x) for x in p.split('/'))
+        fnmatch.fnmatchcase(x, name.casefold()) for x in p.split('/') for name in API_NEVER_NAMES)
+
+
+def never_rule(t):
+    """The three lists of api_never in words, for a prompt; t = the prompts of a language (language.prompts)."""
+    return t['goal_never'].format(paths=', '.join(API_NEVER), files=', '.join(API_NEVER_FILES), names=', '.join(API_NEVER_NAMES))
 
 
 BRIEF_HINT = 'Plain words for the owner in the interface language: no code or file names (those go in contract.allowed_paths); steps 3-5 short lines.'
@@ -168,7 +182,7 @@ def _goal_problems(goal, milestone, e):
     if goal is None:
         return [] if milestone is None else [e('milestone', 'milestone needs goal', 'add --goal, or leave --milestone out')]
     import goals
-    miles = goals.milestones_of(goal)
+    miles = goals.miles_or_none(goal)
     if miles is None:
         return [e('goal', f'unknown goal {goal!r}', 'use the id of an existing goal (its folder name)')]
     if milestone is not None and (not isinstance(milestone, int) or isinstance(milestone, bool) or not 0 <= milestone < len(miles)):
@@ -345,13 +359,21 @@ def _root(project):
     return projects.get(project)['repo']
 
 
+def _test(project):
+    """The project's own test command, for a card that says nothing about checking."""
+    if not project:
+        return 'tests/run.sh'
+    import projects
+    return projects.get(project).get('test') or "the project's tests"
+
+
 def submit(request_id, title, note, origin, region='hub', reply_to='', backlog_id=None,
            state_dir=None, backlog_path=None, wait=False, allowed_paths=None, done_when=None, verify=None, brief=None, removes_tests=None,
-           post_merge=None, live_checks=None, confirm_before_deploy=None, goal=None, milestone=None, wide_scope_why=None, after=None, kind=None, **kwargs):
+           post_merge=None, live_checks=None, confirm_before_deploy=None, goal=None, milestone=None, wide_scope_why=None, after=None, kind=None, block=True, grows_from=None, **kwargs):
     brief = briefs.localize_goal_brief(brief)   # zh-TW sentences of goal planning become interface language first
     _refuse(problems(brief=brief, goal=goal, milestone=milestone) + after_problems(after, backlog_path) + kind_problems(kind))
     path = _path(request_id, state_dir)
-    with _lock(path.with_suffix('.lock')):
+    with _lock(path.with_suffix('.lock'), block=block):
         record = _read(path)
         if record is not None:
             if (kwargs.get('api') or {}).get('digest') not in (None, (record.get('api') or {}).get('digest')):
@@ -370,7 +392,7 @@ def submit(request_id, title, note, origin, region='hub', reply_to='', backlog_i
                       region=region, reply_to=reply_to, attempts=0, grade=kwargs.get('grade') or 'dev',
                       priority=kwargs.get('priority') or 'P1', contract=dict(
                           done_when=done_when or note.strip() or title, allowed_paths=allowed_paths,
-                          verify=verify or 'Run tests/run.sh and verify the requested behavior.'))
+                          verify=verify or f'Run {_test(kwargs.get("project"))} and verify the requested behavior.'))
         if kwargs.get('crew'):                  # a crew needs crew_by: who said it, and the words or reason
             record['contract'].update(crew=kwargs['crew'], crew_by=kwargs['crew_by'])
         record['contract']['confirm_before_deploy'] = bool(visual_default(allowed_paths) if confirm_before_deploy is None
@@ -383,7 +405,7 @@ def submit(request_id, title, note, origin, region='hub', reply_to='', backlog_i
             record['contract'].update(related_tests=adm['related_tests'], related_for=list(allowed_paths))  # API cards: never
         record['contract'].update({k: v for k, v in (('post_merge', post_merge), ('live_checks', live_checks),
                                                      ('max_diff_lines', kwargs.get('max_diff_lines'))) if v is not None})
-        record['contract'].update({k: kwargs[k] for k in CONTRACT_FIELDS     # any other listed field (e.g. verify_timeout_s) as given
+        record['contract'].update({k: kwargs[k] for k in (*CONTRACT_FIELDS, 'private_tests')     # private_tests: not in the API (docs/settings/projects.md); any other listed field (e.g. verify_timeout_s) as given
                                    if k not in record['contract'] and k not in ('crew', 'crew_by') and kwargs.get(k) is not None})
         record.update({k: kwargs[k] for k in ('project', 'api', 'followup_of') if kwargs.get(k)})
         if brief is not None:
@@ -393,7 +415,7 @@ def submit(request_id, title, note, origin, region='hub', reply_to='', backlog_i
             record['after'] = list(after)
         if kind:
             record['kind'] = kind
-        record['backlog_id'] = _backlog(backlog_path or nightly.BACKLOG, record, backlog_id)
+        record['backlog_id'] = _backlog(backlog_path or nightly.BACKLOG, record, backlog_id, block, grows_from)
         out = _queue(path, record)
         return dict(out, related_tests=adm.get('related_tests', []), would_wait_for=adm.get('would_wait_for', []), warnings=adm.get('warnings', []))
 
@@ -456,8 +478,9 @@ def after_merge(st, now, backlog_path, git, remote_target, was_rolled_back, note
 
 
 def _live_goal(task):
-    """(goal, milestone) a follow-up of `task` inherits; a goal or milestone that is gone is left out, so the card still opens."""
-    goal, milestone = task.get('goal'), task.get('milestone')
+    """(goal, milestone) a follow-up of `task` inherits, also when only a milestone lists `task`; a goal or milestone that is gone is left out, so the card still opens."""
+    import goals
+    goal, milestone = goals.place_of(task)
     if goal is None or _goal_problems(goal, None, lambda *a: a):
         return None, None
     return goal, None if _goal_problems(goal, milestone, lambda *a: a) else milestone
@@ -469,7 +492,6 @@ def open_followups(st, task, now, backlog_path, note, note_once):
     plain findings. request_id comes from (card id, normalised finding text), so reruns and restarts never duplicate cards
     or index rows; a failed submit is only noted and never blocks or rolls back the merge."""
     ids, c = st.setdefault('followup_cards', []), task.get('contract') or {}
-    goal, milestone = _live_goal(task)
     parent = list(c.get('allowed_paths') or [])
     api = task.get('api') or ({'source': 'api'} if task.get('source') == 'api' else None)
     under = lambda p: any(p.strip('/') == x.strip('/') or p.startswith(x.rstrip('/') + '/') for x in parent)  # noqa: E731
@@ -497,7 +519,7 @@ def open_followups(st, task, now, backlog_path, note, note_once):
             r = submit(rid, title[:200] or 'review follow-up', f'Review follow-up of {st["id"]} (merged at {st.get("merge_sha")}): {text}',
                        f'review follow-up of {st["id"]}', backlog_path=backlog_path, followup_of=st['id'], grade='dev',
                        priority=f.get('priority') or 'P2', project=st.get('project') or task.get('project'), api=api,
-                       allowed_paths=paths, goal=goal, milestone=milestone, wide_scope_why=None if named else c.get('wide_scope_why'))
+                       allowed_paths=paths, grows_from=task, wide_scope_why=None if named else c.get('wide_scope_why'))
             cid = r['backlog_id']
         except Exception as e:                                # noqa: BLE001  a card that cannot be opened does not undo the merge
             note_once(st, 'followup-failed', f'{text[:200]}: {type(e).__name__}: {str(e)[:300]}')
@@ -577,6 +599,8 @@ def close(backlog_id, as_, reason, into=None, backlog_path=None, runs_dir=None, 
     with _lock(runs.parent / 'scheduler.lock', mode=0o640), _lock(Path(f'{path}.lock'), mode=0o640):
         if (runs / f'{backlog_id}.json').exists():
             raise ValueError(f'{backlog_id} is running; wait for it to finish or park first')
+        if owner_wait.reason(str(runs.parent), backlog_id):     # merged, not live: once closed nobody could answer it, and it would hold every deploy
+            raise ValueError(f'{backlog_id} is merged and waits for a confirmation; confirm it or send it back instead of closing it')
         data = _read(path, {'tasks': []})
         task = next((t for t in data['tasks'] if t.get('id') == backlog_id), None)
         if task is None:
@@ -603,6 +627,8 @@ def main():
             p.add_argument('--allowed-path', dest='allowed_paths', action='append')
             p.add_argument('--confirm-before-deploy', choices=('true', 'false'), default=argparse.SUPPRESS,
                            help='wait for the owner before deploying (default: true when the scope has hub-web pages or styles)')
+            p.add_argument('--private-tests', action='store_true', default=argparse.SUPPRESS,
+                           help='never test this card on the public repository, for example the repair of a security fault')
             p.add_argument('--crew', action='append', default=argparse.SUPPRESS, help='vendor then model; needs --crew-by')
             for key in ('origin', 'region', 'reply-to', 'backlog-id', 'brief'):
                 p.add_argument(f'--{key}', required=key == 'origin', default=argparse.SUPPRESS)

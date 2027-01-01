@@ -118,16 +118,17 @@ class TestListenerGate(unittest.TestCase):
         import frontend_quality, reboot
         for uids, name in (({os.getuid() + 1}, 'ForeignListener'), (set(), 'SiteDown')):
             err = io.StringIO()
+            # Replace the name in frontend_quality only: a patch of subprocess.Popen itself also catches background threads of other tests.
+            proc = Mock(TimeoutExpired=subprocess.TimeoutExpired, SubprocessError=subprocess.SubprocessError)
             with patch.object(paths, '_listen_uids', return_value=uids), \
                  patch('urllib.request.urlopen') as urlopen, contextlib.redirect_stderr(err):
                 self.assertIsNone(reboot.site_jobs())
                 with patch.object(frontend_quality, 'node_bin', return_value='node'), \
-                     patch.object(frontend_quality.subprocess, 'run') as run, \
-                     patch.object(frontend_quality.subprocess, 'Popen') as popen:
+                     patch.object(frontend_quality, 'subprocess', proc):
                     got = frontend_quality.collect(mode='live')
             urlopen.assert_not_called()
-            run.assert_not_called()
-            popen.assert_not_called()
+            proc.run.assert_not_called()
+            proc.Popen.assert_not_called()
             self.assertIn(name, err.getvalue())
             self.assertFalse(got['ok'])
             self.assertIn(name, got['error'])

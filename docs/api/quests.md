@@ -26,7 +26,7 @@ Open a card, follow it, list the board, and see what waits for the owner. The AP
   "contract": {
     "done_when": "total([100], 0.1) returns 90.0 and a test covers it",
     "allowed_paths": ["shop/cart.py", "tests/test_cart.py"],
-    "verify": "sh avalon-test.sh"
+    "verify": "python3 -m unittest"
   }
 }
 ```
@@ -61,14 +61,15 @@ An unknown field is refused, and the hint lists the known ones.
 |---|---|
 | 201 | Opened: `{"id": "…", "request_id": "…", "status": "queued", "links": {"self": "/api/v1/quests/…"}}` |
 | 200 | This `request_id` was already used with the same content. You get that card |
-| 409 | It was used with other content, or by another token |
-| 403 | The project or a path is not allowed for this token, or for no token at all |
-| 422 | A rule is broken. `errors` names each field |
-| 429 | The token has opened its 20 cards today |
+| 409 | It was used with other content, or by another token. If the card names no `project`, `projects` is there too |
+| 403 | The project or a path is not allowed for this token, or for no token at all. `projects` lists the projects this token may open cards for |
+| 422 | A rule is broken. `errors` names each field; for `contract.verify`, `values` lists the accepted commands. If the card names no `project`, `projects` is there too |
+| 429 | The token has opened its 20 cards today. If the card names no `project`, `projects` is there too |
 
 ### Try it without opening
 
 `POST /api/v1/quests?dry_run=1` runs all checks and changes nothing. If everything is right, it answers `200` with `{"dry_run": true, "would_create": {"title": "…", "status": "queued"}}`.
+If the card names no `project` and the token has several, the answer has `projects` too: without a name the card would be for Avalon's own code.
 
 ## Read a card
 

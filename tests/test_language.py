@@ -14,6 +14,14 @@ class LanguageTest(unittest.TestCase):
         self.assertEqual(language.work_language({'project': 'pilot'}, data), 'en')
         self.assertEqual(language.work_language(None, {}), 'en')
 
+    def test_words_pick_the_column_and_default_to_the_interface_language(self):
+        table = {'en': 'yes', 'zh-TW': '是'}
+        self.assertEqual([language.words(table, x) for x in ('en', 'ja', 'xx', '', 'zh-TW', 'zh-CN')], ['yes'] * 4 + ['是'] * 2)
+        for iface, want in (('en', 'yes'), ('ja', 'yes'), ('zh-CN', '是')):
+            with mock.patch.object(language, 'interface_language', return_value=iface):
+                self.assertEqual(language.words(table), want)
+        self.assertIs(language.prompts(None), language.PROMPTS['en'])
+
     def test_reply_review_child_and_report_follow_the_work_language(self):
         ja, en = language.reply_instruction('ja'), language.reply_instruction('en')
         self.assertNotEqual(ja, en)
@@ -42,6 +50,25 @@ class LanguageTest(unittest.TestCase):
         plan = quest_runner.plan_prompt(task, {'id': 'q1', 'round': 1}, {})
         self.assertIn('brief', plan)
         self.assertIn('PLAN_BEGIN', plan)
+
+    def test_second_review_holds_the_contract_as_it_is_now(self):
+        task = {'id': 'q1', 'title': 'Health', 'contract': {'done_when': 'saves {all}. Accepted: a save in the same instant'}}
+        st = {'id': 'q1', 'wt': 'wt-1', 'round': 2, 'blockers': ['BLOCKER: loses a save']}
+        for lang, rule in (('en', 'judged as fixed'), ('ja', 'judged as fixed'), ('zh-TW', '就判「已修」'), ('zh-CN', '就判「已修」')):
+            with self.subTest(lang), mock.patch.object(language, 'work_language', return_value=lang):
+                done = task['contract']['done_when']
+                text = quest_runner.review_prompt(task, st, 'DIFF')
+                self.assertIn(rule, text)
+                self.assertLess(text.index('BLOCKER: loses a save'), text.index(done))
+                self.assertLess(text.index(done), text.index('DIFF'))
+                changed = quest_runner.review_prompt(dict(task, contract={'done_when': 'NEW TEXT'}), st, 'DIFF')
+                self.assertIn('NEW TEXT', changed)
+                self.assertNotIn(done, changed)
+                t = language.prompts(lang)
+                self.assertNotIn(rule, quest_runner.review_prompt(dict(task, contract={}), st, 'DIFF'))
+                api = quest_runner.review_prompt(dict(task, source='api', contract={'done_when': 'a\nb'}), st, 'DIFF')
+                self.assertIn(t['api_data'], api)                     # text from outside stays quoted data
+                self.assertIn('"a\\nb"', api)
 
     def test_build_prompt_follows_the_project_work_language_and_names_the_interface(self):
         data = {'work_language': 'en', 'interface_language': 'zh-TW', 'core': {'work_language': 'ja'}}

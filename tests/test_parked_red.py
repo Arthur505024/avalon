@@ -98,7 +98,7 @@ def red_board():
     return b
 
 
-DRIVER = r'''
+DRIVER = L.QUICK + r'''
 const { chromium } = require('playwright');
 const fs = require('fs');
 const [pagePath, dataPath, shots] = process.argv.slice(2), DATA = JSON.parse(fs.readFileSync(dataPath, 'utf8'));
@@ -115,9 +115,10 @@ const settle = page => page.waitForFunction(() => !document.getAnimations().some
   a.effect && a.effect.getComputedTiming().iterations !== Infinity), null, {timeout: 5000}).catch(() => {});
 (async () => {
   const out = {errors: []}, browser = await chromium.launch();
-  for (const [w, h] of [[1280, 800], [390, 844]]) {
+  await Promise.all([[1280, 800], [390, 844]].map(async ([w, h]) => {      // both sizes at once
     const page = await (await browser.newContext({viewport: {width: w, height: h}})).newPage();
     page.on('pageerror', e => out.errors.push(e.message));
+    await page.addInitScript(QUICK);
     await page.route('**/*', route => { const path = new URL(route.request().url()).pathname, json = o => route.fulfill({contentType: 'application/json', body: JSON.stringify(o)});
       if (path === '/quests') return route.fulfill({contentType: 'text/html', body: fs.readFileSync(pagePath, 'utf8')});
       if (path === '/api/quest-board') return json(DATA.board);
@@ -163,7 +164,7 @@ const settle = page => page.waitForFunction(() => !document.getAnimations().some
     await page.locator('#board .card[data-id="m3aaaaaa"]').click(); await page.waitForSelector('#pop .st');
     const sysMomPop = await page.locator('#pop').evaluate(look);
     out[w] = {cards, pop, sysPop, nodes, kidPop, mom, momPop, sysMom, sysMomPop};
-  }
+  }));
   await browser.close();
   console.log(JSON.stringify(out));
 })().catch(error => { console.log(JSON.stringify({fail: String(error.stack || error.message || error)})); process.exit(0); });

@@ -1,12 +1,15 @@
 """orchestration/test_select.py: module -> test files map built from imports (ast only)."""
 import contextlib
+import fcntl
 import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 
@@ -150,6 +153,17 @@ class TestSelectRules(unittest.TestCase):
                      'tests/sub/test_x.py'):
             with self.subTest(path=path):
                 self.assertAll(self.sel(path), 'test helper')
+
+    def test_tests_that_read_the_whole_tree_come_along_with_program_files(self):
+        whole = test_select.WHOLE_TREE[0]
+        graph = dict(self.GRAPH, **{whole: [whole]})
+        sel = lambda *paths: test_select.select([('M', p) for p in paths], graph)['selected']
+        self.assertEqual(sel('orchestration/mod_a.py'), ['tests/test_0.py', 'tests/test_1.py', whole])
+        self.assertEqual(sel('skills/tool/helper.py'), [whole])
+        self.assertEqual(sel('docs/a.md'), [])
+        inner = 'orchestration/tests/test_x.py'                  # a public test file is scanned too
+        self.assertEqual(test_select.select([('M', inner)], dict(graph, **{inner: [inner]}))['selected'], [inner, whole])
+        self.assertNotIn(whole, self.sel('orchestration/mod_a.py')['selected'])        # not in this repository: not invented
 
     def test_unknown_runs_all(self):
         for path in ('orchestration/new_mod.py', 'skills/tool/run.sh', 'hub-web/site.css', 'Makefile'):
@@ -403,7 +417,7 @@ class TestBranchStep(unittest.TestCase):
     def test_verify_step_unchanged(self):
         st = dict(self.st, step='verify', history=[])
         with unittest.mock.patch.object(test_select, 'branch') as sel, \
-                unittest.mock.patch.object(self.qr, '_repo', lambda st: self.tmp):
+                unittest.mock.patch.object(self.qr, 'main_copy', return_value=(self.tmp, None)):
             self.qr._verify_run(st, {}, 1000, 'rerun', ['test_x'])
         self.assertEqual(self.calls[-1], ['tests/run.sh', '-k', 'test_x'])
         sel.assert_not_called()
@@ -593,7 +607,7 @@ class BuilderYields(unittest.TestCase):
                 unittest.mock.patch.object(self.cq, 'starve_min', return_value=1):
             def tick():
                 self.assertLess(self.t[0] - self.NOW, 600, 'run.sh never took the free slot')
-                self.cq.claim(None, 'card-m', 'merge', 'P2', None, max(self.t[0], self.NOW + 1))   # step: each tick
+                self.cq.claim(None, 'card-m', 'test', 'P2', None, max(self.t[0], self.NOW + 1))   # step: each tick
                 if self.t[0] - self.NOW >= 60 and held is not None:
                     self.assertFalse(self.cq.may_take('card-m', None, self.t[0]))  # it yields to the starved run.sh
                     os.close(held)
@@ -697,6 +711,347 @@ class SlotProbe(unittest.TestCase):
             mode, args, fd = test_select.acquire([], test_select.REPO, now=lambda: 0, say=lambda m: None)
         self.assertEqual((mode, args, fd), ('selected', ['narrowed'], None))
         anc.assert_not_called()
+
+
+class SlotFolderEntries(unittest.TestCase):
+    """Builds can write in the slot folder: whatever lies there, the slots work as usual and nothing outside changes."""
+    LONG_AGO, SUBS = 1_000_000_000, ('runs', 'queue', 'claims')
+
+    def setUp(self):
+        import cpu_queue, test_loops
+        self.cq, self.tl = cpu_queue, test_loops
+        self.top = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(unittest.mock.patch.dict(os.environ, HOME=os.path.join(self.top, 'home'), AVALON_STATE=os.path.join(self.top, 'state')))
+        os.environ.pop('AVALON_SANDBOX', None)
+        self.d, self.out, self.n = os.path.join(self.top, 'home/.cache/avalon-cpu-slots'), os.path.join(self.top, 'outside'), 0
+        os.makedirs(self.out)
+        for name in ('keep', 'wt-a-1-2.json', '.wt-a-1-3.json', 'k.json', 'step-000000001000-q1', f't{7:020d}-1'):     # what clean-up looks for
+            with open(os.path.join(self.out, name), 'w') as f:
+                f.write('{"since": 5}')
+            os.utime(os.path.join(self.out, name), (self.LONG_AGO, self.LONG_AGO))
+        self.before = self.outside()
+
+    def outside(self):
+        got = {}
+        for name in sorted(os.listdir(self.out)):
+            with open(os.path.join(self.out, name)) as f:
+                got[name] = (f.read(), os.stat(os.path.join(self.out, name)).st_mtime_ns)
+        return got
+
+    def put(self, rel, text):
+        os.makedirs(os.path.dirname(os.path.join(self.d, rel)), exist_ok=True)
+        with open(os.path.join(self.d, rel), 'w') as f:
+            f.write(text)
+
+    def plant(self, rel, kind):
+        """Put an entry of this kind at rel in the slot folder, in place of what is there."""
+        p = os.path.normpath(os.path.join(self.d, rel))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if os.path.lexists(p):
+            os.rename(p, os.path.join(self.top, f'old-{self.n}'))
+            self.n += 1
+        if kind == 'folder':
+            os.makedirs(os.path.join(p, 'full'))
+        elif kind == 'pipe':
+            os.mkfifo(p)
+        elif kind == 'second name':
+            os.link(os.path.join(self.out, 'keep'), p)
+        elif kind == 'unreadable':
+            os.close(os.open(p, os.O_CREAT | os.O_WRONLY, 0))
+        else:
+            os.symlink(self.out if kind == 'link to folder' else os.path.join(self.out, 'keep' if kind == 'link' else 'new'), p)
+
+    def use(self):
+        """Everything the three modules do in the folder, with the results of an ordinary day."""
+        test_select.prepare(1)
+        fd = test_select.take_free(1, 'card q1 test')
+        self.assertIsNotNone(fd)
+        self.assertIsNone(test_select.take_free(1))
+        self.assertEqual(test_select._held_slots(1)[0]['purpose'], 'card q1 test')
+        with open(test_select._last_take_path()) as f:
+            self.assertIs(json.load(f)['ok'], False)
+        run = test_select.record('slot', '/x/wt-z', [])
+        self.assertEqual([r['wt'] for r in test_select.runs()], ['wt-z'])
+        self.assertEqual(test_select.status(1), {'limit': 1, 'used': 1, 'runs': {'wt-z': 1}})
+        self.tl.save_often(os.path.join(self.top, 'logs'), 'none', lambda text: [], time.time())
+        self.assertEqual(self.tl.often(), [])
+        ticket = self.tl.join('wt-t')
+        self.assertEqual(self.tl.other_waiters(), [(ticket[1], 'wt-t')])
+        self.tl._touch(ticket)
+        self.tl._enqueue({'id': 'q1'}, 1000)
+        self.assertEqual(self.tl.step_waiters(), [(1000, 'q1')])
+        with unittest.mock.patch.object(self.cq, 'priority', return_value='P2'):
+            self.assertIsNone(self.cq.step_take({'id': 'k', 'cpu_wait': 1000}, 'test', 1, 2000, test_select.take_free)[0])
+        self.assertEqual([(c['key'], c['rank']) for c in self.cq.live_claims(now=2000)], [('k', 3)])
+        self.cq.settle('k'), self.cq.settle('k')
+        self.tl.unqueue({'id': 'q1'}), self.tl.leave(ticket)
+        self.assertEqual((self.cq.live_claims(now=2000), self.tl._ls()), ([], []))
+        os.close(run), os.close(fd)
+        self.assertEqual((test_select.runs(), test_select.used(1)), ([], 0))
+
+    def test_entries_of_another_kind_are_replaced_and_the_outside_stays(self):
+        names = ['', 'runs', 'queue', 'claims', 'slot-0.lock', 'slot-0.holder', 'last-take.json', 'often-failed.json', 'claims/k.json',
+                 'queue/step-000000001000-q1', 'queue/step-000000001000-k']
+        for rel in names:
+            for kind in ('link', 'link to folder', 'link to nothing', 'pipe', 'folder', 'second name', 'unreadable'):
+                if kind == 'folder' and rel in ('', *self.SUBS) or kind == 'unreadable' and rel == 'queue/step-000000001000-k':
+                    continue                            # that is what belongs there; a marker without rights is still the marker of k
+                with self.subTest(rel=rel, kind=kind), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.plant(rel, kind)
+                    self.use()
+                    self.assertEqual(self.outside(), self.before)
+                    for name in ('', *self.SUBS):
+                        self.assertTrue(stat.S_ISDIR(os.lstat(os.path.join(self.d, name)).st_mode))
+                    quiet = kind == 'unreadable' and rel not in ('', *self.SUBS)      # its rights are given back without a word
+                    self.assertEqual(err.getvalue().count('test slot folder: '), 0 if quiet else 1, err.getvalue())
+
+    def test_temporary_names_are_never_opened_through_an_existing_entry(self):
+        pid, ns = os.getpid(), time.time_ns()
+        old = ['slot-0.holder.tmp', f'last-take.json.{pid}.tmp', f'often-failed.json.{pid}.tmp']
+        new = [f'{sub}.tmp-{"00" * 8}' for sub in ('', 'claims/', 'queue/')] + [f'runs/.wt-z-{pid}-{ns}.json', f'queue/.t{ns:020d}-{pid}']
+        for kind in ('link', 'link to nothing'):
+            for rel in old + new:
+                self.plant(rel, kind)
+            with self.subTest(kind=kind), unittest.mock.patch.object(os, 'urandom', side_effect=lambda n: b'\0' * n), \
+                    unittest.mock.patch.object(time, 'time_ns', return_value=ns), contextlib.redirect_stderr(io.StringIO()):
+                self.use()
+            self.assertEqual(self.outside(), self.before)
+
+    def test_a_folder_swapped_after_the_check_changes_nothing_outside(self):
+        real_list, real_new = os.listdir, self.tl._create
+        def swap(sub):
+            self.plant(sub, 'link to folder')
+        def listdir(at):
+            got = real_list(at)
+            swap(sub)
+            return got
+        def create(at, name):
+            swap(sub)
+            return real_new(at, name)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for sub, scan in (('runs', test_select.runs), ('queue', self.tl.other_waiters), ('queue', lambda: self.tl.unqueue({'id': 'q1'})),
+                              ('claims', self.cq.live_claims)):
+                scan()                                  # a real folder again
+                for name in self.before:                # the same names inside: found by the scan, then looked up again
+                    self.put(os.path.join(sub, name), '')
+                with unittest.mock.patch.object(os, 'listdir', listdir):
+                    scan()
+                self.assertEqual(self.outside(), self.before, sub)
+            for sub, write in (('queue', lambda: self.tl._enqueue({'id': 'q1'}, 1000)), ('claims', lambda: self.cq.claim(None, 'k', 0, 'P0', None)),
+                               ('runs', lambda: os.close(test_select.record('slot', '/x/wt-a', []))), ('queue', lambda: self.tl.leave(self.tl.join('w')))):
+                with unittest.mock.patch.object(self.tl, '_create', create):
+                    write()
+                self.assertEqual(self.outside(), self.before, sub)
+
+    def test_a_scan_reads_on_in_the_folder_that_it_listed(self):
+        fd, run, ticket = test_select.take_free(1), test_select.record('slot', '/x/wt-z', []), self.tl.join('wt-t')
+        self.addCleanup(lambda: [os.close(x) for x in (fd, run, ticket[0])])
+        self.cq.claim(None, 'k', 'test', 'P2', None, 2000)
+        real = os.listdir
+        for sub, scan, want in (('runs', lambda: [r['wt'] for r in test_select.runs()], ['wt-z']), ('queue', self.tl.other_waiters, [(ticket[1], 'wt-t')]),
+                                ('claims', lambda: [c['key'] for c in self.cq.live_claims(now=2000)], ['k'])):
+            def listdir(at):
+                got = real(at)
+                self.plant(sub, 'link to folder')  # noqa: B023
+                return got
+            with self.subTest(sub=sub), contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.object(os, 'listdir', listdir):
+                self.assertEqual(scan(), want)
+        self.assertEqual(self.outside(), self.before)
+
+    def test_a_new_file_that_was_replaced_before_its_rename_is_not_published(self):
+        self.cq.claim(None, 'k', 'test', 'P2', None, 2000)
+        real = os.fdopen
+        def swapped(fd, *a):
+            tmp = next(n for n in os.listdir(os.path.join(self.d, 'claims')) if n.startswith('.tmp-'))
+            self.plant(f'claims/{tmp}', 'link')
+            return real(fd, *a)
+        with contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.object(self.tl.os, 'fdopen', swapped), self.assertRaises(OSError):
+            self.tl.write_file(os.path.join(self.d, 'claims', 'k.json'), '{}')
+        self.assertEqual([c['key'] for c in self.cq.live_claims(now=2000)], ['k'])
+        self.assertEqual(self.outside(), self.before)
+
+    def test_clean_up_deletes_only_files_named_by_this_code(self):
+        self.use()
+        runs, queue = os.path.join(self.d, 'runs'), os.path.join(self.d, 'queue')
+        mine = [os.path.join(runs, 'wt-a-1-2.json'), os.path.join(runs, '.wt-a-1-3.json'), os.path.join(queue, f't{7:020d}-1')]
+        others = [os.path.join(runs, 'notes.txt'), os.path.join(runs, 'a.json'), os.path.join(queue, 'todo'), os.path.join(queue, 'step-x-q1'),
+                  os.path.join(queue, '01796987837584572970-15550')]
+        for p in mine + others:
+            open(p, 'w').close()
+            os.utime(p, (self.LONG_AGO, self.LONG_AGO))
+        self.plant('runs/wt-l-1-2.json', 'link')
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual((test_select.runs(), self.tl.other_waiters()), ([], []))
+        self.tl.unqueue({'id': 'q1'})
+        self.assertEqual([p for p in mine + others if os.path.exists(p)], others)
+        self.assertTrue(os.path.islink(os.path.join(runs, 'wt-l-1-2.json')))
+        self.assertEqual(self.outside(), self.before)
+
+    def test_a_skipped_entry_is_noted_once_also_by_the_next_process(self):
+        self.use()
+        self.plant('runs/wt-l-1-2.json', 'link')
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for _ in range(3):
+                test_select.runs()
+                self.tl._TOLD.clear()               # the next tick is a new process
+        self.assertEqual(err.getvalue(), "test slot folder: 'wt-l-1-2.json' is a link: not used\n")
+
+    def test_the_list_of_noted_entries_is_locked_and_says_when_it_is_full(self):
+        self.use()
+        self.enterContext(unittest.mock.patch.object(self.tl, 'ODD_MAX', 2))
+        for i in range(4):
+            self.plant(f'runs/wt-l-1-{i}.json', 'link')
+        held = os.path.join(os.environ['AVALON_STATE'], self.tl.ODD)
+        real, seen = json.load, []
+        def load(f):
+            if f.name == held:
+                with open(held + '.lock') as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.append(1)
+            return real(f)
+        with contextlib.redirect_stderr(io.StringIO()) as err, unittest.mock.patch.object(json, 'load', load):
+            test_select.runs()
+        lines = err.getvalue().splitlines()
+        self.assertEqual((len(lines), 'no more are' in lines[-1], bool(seen)), (2, True, True), lines)
+
+    def test_odd_contents_stop_nobody(self):
+        fd, run = test_select.take_free(1), test_select.record('slot', '/x/wt-z', [])
+        self.addCleanup(lambda: [os.close(x) for x in (fd, run)])
+        texts = ['', '[', '[1]', '"x"', 'null', '{}', '[' * 60000, '{"pid": [1], "start": [], "since": "x", "purpose": 1, "key": 1, "rank": 1e999}',
+                 '{"key": [2], "rank": 0, "since": 1, "refreshed": 2000, "pid": 1e30, "wt": 5, "mode": []}', '{"pid": 1, "since": 1e30, "purpose": "x"}',
+                 '{"key": {}, "rank": 0, "since": "nan", "refreshed": 2000, "pidns": "x"}']
+        for i, text in enumerate(texts):
+            for rel in ('slot-0.holder', 'last-take.json', 'often-failed.json', f'claims/c{i}.json', 'claims/k.json'):
+                self.put(rel, text)
+            held = os.open(os.path.join(self.d, 'runs', f'wt-b-{i}-1.json'), os.O_CREAT | os.O_RDWR, 0o600)
+            self.addCleanup(os.close, held)
+            os.write(held, text.encode())
+            fcntl.flock(held, fcntl.LOCK_SH)
+            with self.subTest(text=text[:60]):
+                for busy in (test_select._locked_inodes(), None):
+                    with unittest.mock.patch.object(test_select, '_locked_inodes', return_value=busy):
+                        self.assertIsNone(test_select.held_by_ancestor(1))
+                        test_select.slot_holders(1), test_select.used(1)
+                self.assertEqual(test_select.status(1)['runs'], {'wt-z': 1})
+                self.assertEqual((self.tl.holders(), self.tl.often()), ('wt-z', []))
+                self.tl.quest_waiters(now=2000)
+                self.cq.claim(None, 'k', 'test', 'P2', None, 2000)
+                self.assertIsNotNone(self.cq.position('k', now=2000))
+
+    def step(self, now=None):
+        with unittest.mock.patch.object(self.cq, 'priority', return_value='P2'):
+            fd = self.cq.step_take({'id': 'q1', 'cpu_wait': 1000}, 'test', 1, now, test_select.take_free)[0]
+        fd is None or os.close(fd)
+        return fd is not None
+
+    def test_a_claim_with_a_time_in_the_future_blocks_nobody(self):
+        for refreshed in (time.time() + 1e6, 1e300):
+            self.put('claims/z.json', json.dumps({'key': 'z', 'rank': 0, 'priority': 'P0', 'since': 0, 'pid': None, 'refreshed': refreshed}))
+            with self.subTest(refreshed=refreshed), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertTrue(self.step() and self.step())
+                self.assertEqual(err.getvalue(), "test slot folder: 'z.json' has a time in the future: not used\n")
+        self.put('claims/z.json', json.dumps({'key': 'z', 'rank': 0, 'priority': 'P0', 'since': 0, 'pid': None, 'refreshed': time.time()}))
+        self.assertFalse(self.step(time.time() - 30))            # refreshed by another process after this tick began: a real claim
+
+    def test_folders_without_the_owners_rights_work_again(self):
+        self.use()
+        for rel in ('', *self.SUBS):
+            for mode in (0, 0o300, 0o400, 0o500):
+                with self.subTest(rel=rel, mode=oct(mode)):
+                    os.unlink(os.path.join(self.d, 'slot-0.lock'))
+                    os.chmod(os.path.join(self.d, rel), mode)
+                    self.use()
+                    self.assertTrue(self.step())
+
+    def test_taking_the_rights_away_does_not_give_the_same_slot_twice(self):
+        fd, run = test_select.take_free(1), test_select.record('slot', '/x/wt-z', [])
+        self.addCleanup(lambda: [os.close(x) for x in (fd, run)])
+        inodes = lambda: [os.lstat(os.path.join(self.d, rel)).st_ino for rel in ('', 'runs', 'slot-0.lock')]  # noqa: E731
+        before = inodes()
+        for rel in ('', 'runs', 'slot-0.lock'):
+            for mode in (0, 0o200, 0o300):
+                with self.subTest(rel=rel, mode=oct(mode)), contextlib.redirect_stderr(io.StringIO()):
+                    os.chmod(os.path.join(self.d, rel), mode)
+                    self.assertIsNone(test_select.take_free(1))
+                    self.assertEqual([r['wt'] for r in test_select.runs()], ['wt-z'])
+                    self.assertEqual(inodes(), before)
+
+    def test_a_file_without_some_of_the_owners_rights_gets_them_back_and_keeps_its_contents(self):
+        lock, claim = os.path.join(self.d, 'slot-0.lock'), os.path.join(self.d, 'claims', 'k.json')
+        test_select.prepare(1)
+        self.cq.claim(None, 'k', 'test', 'P2', None, 1900)
+        for mode in (0, 0o200, 0o400):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(lock, mode), os.chmod(claim, mode)
+                test_select.prepare(1)
+                self.assertEqual([c['since'] for c in self.cq.live_claims(now=2000)], [1900])
+                self.assertEqual([stat.S_IMODE(os.stat(p).st_mode) for p in (lock, claim)], [0o600, 0o600])
+                os.chmod(claim, mode)
+                self.assertEqual(self.cq.claim(None, 'k', 'test', 'P2', None, 2000)['since'], 1900)
+
+    def test_a_file_with_a_second_name_outside_is_not_read(self):
+        test_select.prepare(1)
+        for rel in ('claims/k.json', 'often-failed.json', 'slot-0.holder'):
+            self.plant(rel, 'second name')
+            with self.subTest(rel=rel), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIsNone(self.tl.read_json(os.path.join(self.d, rel)))
+                self.assertIn('has a second name: not used', err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cq.claim(None, 'k', 'test', 'P2', None, 2000)['since'], 2000)
+        self.assertEqual(self.outside(), self.before)
+
+    def test_leaving_the_queue_removes_the_marker_from_the_folder_that_was_listed(self):
+        self.tl._enqueue({'id': 'q1'}, 1000)
+        real, queue = os.listdir, os.path.join(self.d, 'queue')
+        held = os.open(queue, os.O_RDONLY)
+        self.addCleanup(os.close, held)
+        def listdir(at):
+            got = real(at)
+            self.plant('queue', 'link to folder')
+            return got
+        with contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.object(os, 'listdir', listdir):
+            self.tl.unqueue({'id': 'q1'})
+        self.assertEqual(real(held), [])
+        self.assertEqual(self.outside(), self.before)
+
+    def test_rights_are_given_back_neither_through_a_link_nor_to_a_file_with_a_second_name(self):
+        secret = os.path.join(self.out, 'keep')
+        self.use()
+        os.chmod(secret, 0o200)
+        self.addCleanup(os.chmod, secret, 0o600)
+        for kind in ('link', 'second name'):
+            self.plant('slot-0.lock', kind)
+            with self.subTest(kind=kind), contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(self.tl._give_back(None, os.path.join(self.d, 'slot-0.lock'), 0o600))
+                self.use()
+                self.assertEqual(stat.S_IMODE(os.stat(secret).st_mode), 0o200)
+
+    def test_a_list_of_failed_tests_with_a_time_in_the_future_is_written_again(self):
+        log = os.path.join(self.top, 'q1.test.r1.1.log')
+        open(log, 'w').close()
+        self.put('often-failed.json', '{"tests/test_x.py": 9}')
+        os.utime(os.path.join(self.d, 'often-failed.json'), (4e9, 4e9))
+        self.tl.save_often(self.top, log, lambda text: [], time.time())
+        with open(os.path.join(self.d, 'often-failed.json')) as f:
+            self.assertEqual(json.load(f), {})
+
+    def test_files_of_the_version_before_still_count(self):
+        now = int(time.time())
+        for rel, text in (('claims/old.json', json.dumps({'key': 'old', 'step': 'merge', 'rank': 1, 'priority': 'P2', 'since': now - 50, 'pid': None,
+                                                         'pidns': None, 'refreshed': now})),
+                          (f'queue/step-{now - 50:012d}-old', ''), ('slot-0.lock', '')):
+            self.put(rel, text)
+        ino = os.stat(os.path.join(self.d, 'slot-0.lock')).st_ino
+        held = os.open(os.path.join(self.d, 'slot-0.lock'), os.O_RDWR)         # a run that began before the update holds the slot
+        fcntl.flock(held, fcntl.LOCK_EX)
+        self.assertIsNone(test_select.take_free(1))
+        os.close(held)
+        self.assertEqual(self.cq.claim(None, 'old', 'merge', 'P2', None, now + 1)['since'], now - 50)
+        self.assertEqual(self.tl.step_waiters(), [(now - 50, 'old')])
+        fd = test_select.take_free(1)
+        self.assertEqual(os.fstat(fd).st_ino, ino)
+        os.close(fd)
+
 
 if __name__ == '__main__':
     unittest.main()

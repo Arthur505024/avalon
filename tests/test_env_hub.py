@@ -2,7 +2,7 @@ import _util  # noqa: F401
 import getpass, json, os, stat, tempfile, unittest
 from unittest import mock
 
-import environments, paths, quest_runner as qr, scheduler
+import environments, paths, quest_requests, quest_runner as qr, scheduler
 
 
 def _load(envs):
@@ -220,6 +220,52 @@ class RemoteStart(unittest.TestCase):
         with mock.patch.object(qr, 'park', return_value={'action': 'park'}) as park:
             self.assertEqual(qr.start(CARD, {}, NOW), {'action': 'park'})
         self.assertTrue(park.call_args[0][1].startswith('remote: '))
+
+    def own_backlog(self):
+        path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), 'tasks.json')
+        with open(path, 'w') as f:
+            json.dump({'tasks': [CARD]}, f)
+        self.enterContext(mock.patch.object(qr, 'BACKLOG', path))
+        return path
+
+    def test_failed_resend_keeps_the_sequence_number(self):
+        self.engine()
+        self.own_backlog()
+        inbox = os.path.join(self.q, 'fit', 'in')
+        qr.start(CARD, {}, NOW)
+        self.assertEqual(os.listdir(inbox), ['envc1.1.json'])
+        qr.park(qr.load('envc1'), 'paused by the owner', NOW + 1)
+        os.rename(inbox, inbox + '.away')
+        for i in (2, 3):                                                # the inbox is gone, more than once
+            self.assertEqual(qr.start(CARD, {}, NOW + i)['action'], 'park')
+            self.assertEqual(_read(qr._path('envc1', ('parked',)))['seq'], 1)
+        with mock.patch.object(qr, '_crew', return_value=(None, None)):     # a park before the work order keeps it too
+            self.assertEqual(qr.start(CARD, {}, NOW + 4)['action'], 'park')
+        os.rename(inbox + '.away', inbox)
+        self.assertEqual(qr.start(CARD, {}, NOW + 5)['action'], 'start')
+        self.assertEqual(sorted(os.listdir(inbox)), ['envc1.1.json', 'envc1.2.json'])
+        self.assertEqual((_read(os.path.join(inbox, 'envc1.2.json'))['seq'], qr.load('envc1')['seq']), (2, 2))
+
+    def test_start_by_hand_without_inbox_answers_not_started(self):
+        self.engine()
+        backlog = self.own_backlog()
+        os.rmdir(os.path.join(self.q, 'fit', 'in'))
+        state, tasks, busy = self.enterContext(tempfile.TemporaryDirectory()), {'envc1': dict(CARD)}, set()
+        snap = scheduler_snap(scheduler._quests([CARD]))
+        ok, rid = quest_requests.submit(state, 'start', 'envc1', now=NOW)
+        self.assertTrue(ok, rid)
+        with mock.patch.object(scheduler, '_gate', return_value=None), mock.patch.object(scheduler, 'live_gate', return_value=None), \
+             mock.patch.object(scheduler, 'quota_gate', return_value=None), \
+             mock.patch.object(quest_requests, 'KEEP_S', float('inf')):      # its clean-up compares NOW with real file times
+            acts = quest_requests.process(state, snap, {}, tasks, busy, NOW, backlog)
+        answer = quest_requests.status(state, rid)
+        self.assertFalse(answer['ok'])
+        self.assertIn('environment inbox', answer['msg'])
+        self.assertNotIn('undo_s', answer)
+        self.assertEqual([a['action'] for a in acts], ['park'])
+        self.assertEqual((snap['quests'][0]['state'], snap['running'], busy), ('parked', [], set()))
+        self.assertEqual(_read(backlog)['tasks'][0]['status'], 'paused')
+        self.launch.assert_not_called()
 
     def tick(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())

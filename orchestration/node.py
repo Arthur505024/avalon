@@ -9,7 +9,7 @@ PARENT = os.getppid()                                 # as early as possible: an
 import contextlib, datetime, fcntl, grp, json, re, signal, stat, subprocess, sys, time, types
 
 import paths
-from steps.procs import _session_tree, _sweep
+from steps.procs import _session_tree, _sweep, run_pid
 
 REQUIRED = ('env', 'repo', 'test')
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -51,7 +51,7 @@ def interrupt(queue, inbox, state, mk):
             st = json.load(f)
     except (OSError, ValueError):
         pass
-    if (pid := st.get('pid')):                             # has its own session; tests may open more groups in it
+    if (pid := run_pid(st)):                               # has its own session; tests may open more groups in it
         descendants = _session_tree(pid)
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, signal.SIGKILL)

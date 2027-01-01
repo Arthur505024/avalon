@@ -226,7 +226,8 @@ def git(*x):
     subprocess.run(['git', *x], check=True, capture_output=True)
 if a[:2] == ['wt', 'merge']:
     repo = a[a.index('--dir') + 1]
-    git('-C', repo, 'merge', '--no-ff', '-m', f'Merge branch avalon/{a[2]}', f'avalon/{a[2]}')
+    branch = f'avalon/{a[2]}'
+    git('-C', repo, 'merge', '--no-ff', '-m', f"Merge branch '{branch}'", branch)
     sys.exit(0)
 if a[:2] == ['wt', 'discard']:
     repo = a[a.index('--dir') + 1]
@@ -278,7 +279,8 @@ class NodeRun(unittest.TestCase):
             f.write('{"tasks": []}')
         os.utime(bl, (1000, 1000))
         g = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@x', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@x'}
-        self.env.update(g, AVALON_CORE=core, FAKE_WTS=wts, FAKE_SECRET='zq' + 'UNIQUEMARK' + '7731')
+        os.mkdir(f'{t}/hub')                    # the test step lists the hub folder to hide what is in it
+        self.env.update(g, AVALON_ROOT=f'{t}/hub', AVALON_CORE=core, FAKE_WTS=wts, FAKE_SECRET='zq' + 'UNIQUEMARK' + '7731')
         ge = {**os.environ, **g}
         for cmd in (['init', '-q', '-b', 'main', repo], ['-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']):
             subprocess.run(['git', *cmd], check=True, env=ge, capture_output=True)
@@ -496,7 +498,9 @@ unittest.main()
                     return proc
 
                 st = {'id': 'c1', 'step': step, 'round': 1}
-                with patch.object(qr, 'state_dir', return_value=t), patch.object(qr, 'Popen', side_effect=spawn):
+                # this test follows the process numbers that the run prints, and a sandbox has its own (test_step_sandbox does the same inside)
+                with patch.object(qr, 'state_dir', return_value=t), patch.object(qr, 'Popen', side_effect=spawn), \
+                        patch.object(qr.test_sandbox, 'launch_line', _util.plain_launch_line):
                     qr.launch(st, ['timeout', '300', sys.executable, '-c', code], cwd=t, now=NOW)
                 proc = launched[0]
                 self.addCleanup(qr._kill, proc.pid)
@@ -639,7 +643,8 @@ class NodeBoundary(NodeRun):
         with open(log) as f:
             seen = f.read().split()
         self.assertGreater(len(seen), 20)
-        self.assertEqual(audit_escapes(seen, [t]), [])
+        # one listing outside: the sandbox of the test step looks for ~/.cache/avalon-* of the account, to keep those folders closed
+        self.assertLessEqual(set(audit_escapes(seen, [t])), {os.path.join(_util.REAL_HOME, '.cache')})
         # counterexample: the same audit must catch a node that reads a path of the main machine
         hub = os.path.dirname(os.path.dirname(NODE))
         bad = subprocess.run([sys.executable, '-c', HOOK + f'os.listdir({os.path.join(hub, "docs")!r}); open({os.path.join(hub, "README.md")!r}).close()'],

@@ -164,9 +164,9 @@ class Loops(unittest.TestCase):
 
     def test_ticket_is_locked_before_a_scan_can_see_it(self):
         real, seen = os.rename, []
-        def rename(a, b):                                        # another waiter scans between create and rename
+        def rename(a, b, **kw):                                  # another waiter scans between create and rename
             seen.append(test_loops.other_waiters())
-            real(a, b)
+            real(a, b, **kw)
         with mock.patch.object(test_loops.os, 'rename', rename):
             t = test_loops.join('wt-first')
         self.addCleanup(test_loops.leave, t)
@@ -222,8 +222,7 @@ class SelectedVerifyThenDeploy(unittest.TestCase):
         if full:                                                  # a full run on main records its tree (selected runs do not)
             env = {}
             test_loops.tree_env(st, env, st['log'], True)
-            with mock.patch.dict(os.environ, env):
-                test_loops.record_tree(self.repo, 'held', [])
+            test_loops.write_tree(self.repo, env[test_loops.LOG_TREE_ENV])
         for ext, text in (('', 'Ran 24 tests\nOK\n'), ('.rc', f'{rc}\n')):
             write(st['log'] + ext, text)
 
@@ -381,7 +380,8 @@ class SelectedVerifyThenDeploy(unittest.TestCase):
             text = f.read()
         marks = ['phase "tests skipped"', 'phase "tests running', 'phase "tests passed"', 'phase "rehearsal"', 'phase "restart"', 'phase "checks"']
         self.assertEqual([text.index(m) for m in marks], sorted(text.index(m) for m in marks))
-        self.assertIn('AVALON_CPU_RANK=deploy ../tests/run.sh', text)
+        self.assertIn('AVALON_CPU_RANK=deploy python3 ../orchestration/test_sandbox.py suite ..', text)
+        self.assertNotIn('../tests/run.sh 2>', text)              # never outside the sandbox
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         with mock.patch.dict(os.environ, {cpu_queue.RANK_ENV: 'deploy'}):
@@ -390,6 +390,45 @@ class SelectedVerifyThenDeploy(unittest.TestCase):
             cpu_queue.claim(d, 'run.sh-wt-2', 'build', None, None, self.now)
         ranks = {c['key']: c['rank'] for c in map(cpu_queue._read, (cpu_queue._path(cpu_queue._dir(d), k) for k in ('run.sh-core-1', 'run.sh-wt-2')))}
         self.assertEqual(ranks, {'run.sh-core-1': cpu_queue.RANKS['deploy'], 'run.sh-wt-2': cpu_queue.LOWEST})
+
+
+class ListOfSkips(unittest.TestCase):
+    """AVALON_TEST_LIST_SKIPS of tests/run.sh, read by test_test_loops.skipped_files."""
+    FILES = {
+        'tests/test_none.py': 'import unittest\nclass N(unittest.TestCase):\n    def test_it(self): pass\n',
+        'tests/test_one.py': 'import unittest\nclass A(unittest.TestCase):\n    def test_a(self): self.SKIP("so")\n    def test_b(self): print("OK (skipped=7)")\n',
+        'tests/test_sub.py': 'import unittest\nclass S(unittest.TestCase):\n    def test_a(self):\n        for i in "a) (b : c", "d":\n            with self.subTest(i): self.SKIP("so")\n',
+        'tests/test_class.py': 'import unittest\nclass C(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): raise unittest.SKIPTEST("so")\n    def test_a(self): pass\n    def test_b(self): pass\n',
+        'tests/test_module.py': 'import unittest\ndef setUpModule(): raise unittest.SKIPTEST("so")\nclass M(unittest.TestCase):\n    def test_a(self): pass\n',
+        'tests/test_uses.py': 'from test_one import A\n',                          # runs a class of another file
+        'orchestration/tests/test_side.py': 'import os, unittest\nclass D(unittest.TestCase):\n    def test_it(self): self.assertNotIn("AVALON_TEST_LIST_SKIPS", os.environ)\n'}
+    WANT = {'tests/test_none.py': 0, 'tests/test_one.py': 2, 'tests/test_sub.py': 2, 'tests/test_class.py': 1, 'tests/test_module.py': 1, 'tests/test_uses.py': 2,
+            'orchestration/tests/test_side.py': 0}
+
+    def test_what_run_sh_writes_is_what_the_test_step_reads(self):
+        root = tempfile.mkdtemp(prefix='skips-')
+        self.addCleanup(shutil.rmtree, root, True)
+        for name, text in self.FILES.items():
+            os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+            with open(os.path.join(root, name), 'w') as f:
+                f.write(text.replace('SKIPTEST', 'Skip' + 'Test').replace('SKIP', 'skip' + 'Test'))
+        sh = shutil.copy(os.path.join(_util.CORE, 'tests', 'run.sh'), os.path.join(root, 'tests'))
+
+        def run(*args, rc=0, **env):
+            got = subprocess.run(['bash', sh, *args], env=_util.safe_env(os.environ['HOME'], **env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            self.assertEqual(got.returncode, rc, got.stdout)
+            return got.stdout
+        whole = run(AVALON_TEST_LIST_SKIPS='1')
+        self.assertEqual(test_loops.skipped_files(whole), self.WANT, whole)
+        parts = '\n'.join(run(AVALON_TEST_LIST_SKIPS='1', AVALON_TEST_PART=f'{i}/3') for i in (1, 2, 3))
+        self.assertEqual({p: bool(n) for p, n in test_loops.skipped_files(parts).items()}, {p: bool(n) for p, n in self.WANT.items()}, parts)
+        plain = run('tests/test_one.py')                                            # not asked for: as before
+        self.assertNotRegex(plain, '(?m)^(FILE|SKIP): ')
+        self.assertIsNone(test_loops.skipped_files(plain))
+        with open(os.path.join(root, 'tests', 'test_red.py'), 'w') as f:            # a failed run still fails, and proves nothing
+            f.write('import unittest\nclass R(unittest.TestCase):\n    def test_it(self): self.fail()\n')
+        red = run('tests/test_red.py', rc=1, AVALON_TEST_LIST_SKIPS='1')
+        self.assertEqual((qr.failed_tests(red), test_loops.skipped_files(red)), (['test_red.R.test_it'], None))
 
 
 if __name__ == '__main__':

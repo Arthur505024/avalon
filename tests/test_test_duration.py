@@ -1,8 +1,10 @@
 """How long the full suite takes, and the warning about it (orchestration/test_duration.py): a fake temporary logs folder, no real state."""
 import _util  # replaces HOME first
 import json, os, shutil, tempfile, time, unittest
+from unittest import mock
 
 import checks
+import quest_runner as qr
 import test_duration as td
 import test_loops as td_loops
 
@@ -118,6 +120,16 @@ class TestTestDuration(unittest.TestCase):
         ok, detail = checks.c_test_duration()   # no records under the temporary HOME
         self.assertTrue(ok)
         self.assertIn('not enough data: 0', detail)
+
+
+class TestDeploySuiteGetsTheProjectLimit(unittest.TestCase):
+    def test_deploy_step_and_site_restart_of_the_default_project(self):
+        for qid in ('q1', 'site-restart'):                       # neither names a project or a target branch
+            st, seen = {'id': qid, 'step': 'deploy', 'round': 0, 'deploy_phase': 'tests'}, {}
+            with mock.patch.object(qr, 'Popen', side_effect=lambda *a, **k: seen.update(k) or mock.Mock(pid=1)), \
+                    mock.patch.object(qr, '_proj', return_value={'test': 'tests/run.sh', 'test_timeout_s': 1800}):
+                qr.launch(st, ['true'], now=NOW)
+            self.assertEqual((seen['env']['AVALON_TEST_TIMEOUT_S'], qr._test_poll_s(st)), ('1800', 1800), qid)
 
 
 if __name__ == '__main__':

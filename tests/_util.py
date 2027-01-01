@@ -27,6 +27,7 @@ _OUTER_STATE = _outer_dirs('AVALON_STATE')
 _OUTER_CORE = _outer_dirs('AVALON_CORE')    # the code folder: tests read it, only writes are blocked
 for _k in [k for k in os.environ if k.startswith('AVALON_') and k != 'AVALON_TESTS_RUNNING']:
     del os.environ[_k]
+os.environ.pop('XDG_CONFIG_HOME', None)    # git then reads its settings under the temporary HOME, not the caller's folder (a CI runner's may be unreadable: git warns)
 # The code folder is always the checkout this test runs from. Code that asks "is this the live folder?" (for example the live
 # check in dispatch) then behaves the same in a work copy and in the live folder. A test of the default value clears AVALON_CORE itself.
 os.environ['AVALON_CORE'] = CORE
@@ -37,6 +38,7 @@ if os.path.realpath(os.environ.get('HOME') or REAL_HOME) == os.path.realpath(REA
     _h = tempfile.mkdtemp(prefix='avalon-test-home-')
     os.environ['HOME'] = _h
     atexit.register(shutil.rmtree, _h, True)
+os.environ.pop('XDG_CONFIG_HOME', None)    # git reads it before HOME: the caller's folder (another user's in CI) must not count
 assert os.path.realpath(os.path.expanduser('~')) != os.path.realpath(REAL_HOME), 'tests must not run with the real HOME'
 
 # Second safety net: any open, move, delete, mkdir or listdir of this process inside the real state folder raises an error.
@@ -312,6 +314,19 @@ def repo_graph(test_select, root=None):
     if key not in _REPO_GRAPHS:
         _REPO_GRAPHS[key] = test_select.build(root or test_select.REPO)
     return _REPO_GRAPHS[key]
+
+
+def hub_folder(test):
+    """An empty hub folder for a test whose test steps really start: without one the sandbox refuses them, and not every machine has it."""
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d, True)
+    test.enterContext(patch.dict(os.environ, {'AVALON_ROOT': d}))
+
+
+def plain_launch_line(st, cmd, workdir, repo, project, env, build=None, **kw):
+    """Stand-in for test_sandbox.launch_line where the folders are made up or the shell line is compared: the same parts, no sandbox."""
+    import test_loops
+    return test_loops.run_line(cmd, env, workdir, repo, build)
 
 
 def fs_clock():

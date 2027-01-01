@@ -58,14 +58,14 @@ class Suite(unittest.TestCase):
         cpu_queue.claim(None, 'q-wait', 'test', 'P1', None, now=NOW)
         with self.suite(10):
             ok, detail = checks.c_tests()
-        self.assertEqual((ok, self.calls), (True, []))
+        self.assertEqual((ok, self.calls), (None, []))
         self.take.assert_not_called()
         self.assertIn('no result', detail)
         self.assertNotIn('fail', detail.lower())
         cpu_queue.drop('q-wait')
         with mock.patch.object(test_select, 'take', return_value=None), self.suite(10):
             ok, detail = checks.c_tests()
-        self.assertEqual((ok, self.calls), (True, []))
+        self.assertEqual((ok, self.calls), (None, []))
         self.assertIn('test slot busy', detail)
         self.assertIn('no result', detail)
         self.assertNotIn('fail', detail.lower())
@@ -73,14 +73,14 @@ class Suite(unittest.TestCase):
     def test_no_result_says_so(self):
         with self.suite(99999):
             ok, detail = checks.c_tests()
-        self.assertFalse(ok)
+        self.assertIsNone(ok)
         self.assertIn('no result', detail)
         self.assertNotIn('fail', detail.lower())
         for out in (subprocess.CompletedProcess([], 124, '', 'Ran 10 tests in 900.0s\n\nOK\nTimeout: test limit 900 s used up'),
                     subprocess.CompletedProcess([], 2, '', 'failed to launch runner')):
             with mock.patch.object(checks, 'run', return_value=out):
                 ok, detail = checks.c_tests()
-            self.assertFalse(ok)
+            self.assertIsNone(ok)
             self.assertIn('no result', detail)
             self.assertNotIn('fail', detail.lower())
 

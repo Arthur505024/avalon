@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 import quest_runner as qr, rescue, scheduler, tune
+from steps import scope as scope_steps
 from test_review_findings import _WT    # the work copy prefix in the original review text
 
 LAUNCH_BUILD = qr._launch_build        # the real build start (kept before setUp replaces it)
@@ -287,31 +288,38 @@ class ScopeWiden(unittest.TestCase):
         st = self.reviewed('BLOCKER: the flag is ignored\nVERDICT: REJECT\n')   # no test named: no sync
         self.assertEqual((self.review(st)['action'], st['round']), ('retry', 2))
 
+    def refused_twice(self, text, path, rnd=1):
+        """Round 1 goes on with the file closed; the same rejection in the next round is returned to the caller.
+        Tests named parks_at_once keep their old names: at once now means in that second round, before a third build."""
+        a = self.review(st := self.reviewed(text, rnd=rnd))
+        self.assertEqual((a['action'], st['round'], len(self.launches)), ('retry', rnd + 1, 1))
+        self.assertNotIn(path, self.launches.pop()['allowed'])
+        self.assertIn(f'stay closed, do not change them: {path}', st['fail'])
+        st.update(step='review', pid=_util.NO_PID + 4321, log=os.path.join(self.tmp, 'review.log'))
+        return st, self.review(st)
+
     def test_review_citing_protected_or_other_region_parks_at_once(self):
-        st = self.reviewed('BLOCKER: policies/x.md must change too\nVERDICT: REJECT\n')
-        a = self.review(st)
+        st, a = self.refused_twice('BLOCKER: policies/x.md must change too\nVERDICT: REJECT\n', 'policies/x.md')
         self.assertEqual(a['action'], 'park')
         self.assertIn('needs scope: policies/x.md', a['reason'])
-        self.assertEqual(self.launches, [])                                       # does not spend a second round
+        self.assertEqual(self.launches, [])                                       # does not spend a third round
         self.assertEqual(rescue.classify(st)[0], 'scope')
 
     def test_review_citing_dotfile_parks_at_once(self):
         self.task['contract']['allowed_paths'] = ['orchestration/quest_runner.py']
-        st = self.reviewed('BLOCKER: .gitignore:9 must change too\nVERDICT: REJECT\n')
-        a = self.review(st)
+        st, a = self.refused_twice('BLOCKER: .gitignore:9 must change too\nVERDICT: REJECT\n', '.gitignore')
         self.assertEqual((a['action'], a['reason']), ('park', 'needs scope: .gitignore (other_region)'))
         self.assertEqual(self.launches, [])
 
     def test_explicit_relative_citation_of_file_without_extension(self):
         Path(self.repo, 'Makefile').touch()
-        st = self.reviewed('BLOCKER: check ./Makefile:9\nVERDICT: REJECT\n')
-        a = self.review(st)
+        st, a = self.refused_twice('BLOCKER: check ./Makefile:9\nVERDICT: REJECT\n', 'Makefile')
         self.assertEqual((a['action'], a['reason']), ('park', 'needs scope: Makefile (other_region)'))
         self.assertEqual(self.launches, [])
 
     def test_second_review_citing_protected_file_parks_before_owner_question(self):
         st = self.reviewed('BLOCKER: policies/x.md must change too (could be a follow-up)\nVERDICT: REJECT\n',
-                           blockers=['BLOCKER: old'], rnd=2)
+                           blockers=['BLOCKER: old'], rnd=2, closed_only=1)
         a = self.review(st)
         self.assertEqual((a['action'], a['reason']), ('park', 'needs scope: policies/x.md (protected)'))
         self.assertNotIn('owner_question', st)
@@ -386,8 +394,7 @@ class ScopeWiden(unittest.TestCase):
 
     def test_api_card_citing_api_never_path_parks_at_once(self):
         self.task.update(source='api', contract={'allowed_paths': ['orchestration/avalon_cli.py'], 'max_diff_lines': 100})
-        st = self.reviewed('BLOCKER: orchestration/quest_runner.py must change too\nVERDICT: REJECT\n')
-        a = self.review(st)
+        st, a = self.refused_twice('BLOCKER: orchestration/quest_runner.py must change too\nVERDICT: REJECT\n', 'orchestration/quest_runner.py')
         self.assertEqual(a['action'], 'park')
         self.assertIn('needs scope: orchestration/quest_runner.py (api never allows)', a['reason'])
         self.assertEqual(self.launches, [])
@@ -419,6 +426,11 @@ class ScopeWiden(unittest.TestCase):
     def test_fa433c73_named_change_out_of_scope_still_parks(self):
         st = self.fa433c73('BLOCKER: tests/test_scope_widen.py:273 fails; hub-web/quest.html:88 must change too\nVERDICT: REJECT\n')
         a = self.review(st)
+        self.assertEqual((a['action'], st['round']), ('retry', 2))
+        self.assertNotIn('hub-web/quest.html', self.launches[0]['allowed'])
+        self.assertIn('stay closed, do not change them: hub-web/quest.html', self.launches[0]['fail'])
+        self.launches.clear()                                                     # named alone in two rounds in a row: parks
+        st, a = self.refused_twice('BLOCKER: hub-web/quest.html:88 must change too\nVERDICT: REJECT\n', 'hub-web/quest.html')
         self.assertEqual((a['action'], a['reason']), ('park', 'needs scope: hub-web/quest.html (other_region)'))
         self.assertEqual(self.launches, [])
 
@@ -618,6 +630,160 @@ class NeedsScopeLines(unittest.TestCase):
         self.assertEqual(self.paths('NEEDS_SCOPE: `orchestration/a.py` — why, with a comma and x/y.py'),
                          ['orchestration/a.py'])
         self.assertEqual(qr.review_findings.parse_needs_scope('NEEDS_SCOPE: docs/b.md: spec')[0]['why'], 'spec')
+
+
+class HookPrograms(unittest.TestCase):
+    """Programs that git starts as hooks in the registered folder: only the exact name in the contract lets a card change them."""
+    git, commit, card, step, built = ScopeWiden.git, ScopeWiden.commit, ScopeWiden.card, ScopeWiden.step, ScopeWiden.built
+
+    def setUp(self):
+        ScopeWiden.setUp(self)
+        # hooks of another project than core; global settings of this machine do not count
+        self.enterContext(mock.patch.object(qr.projects, 'load', return_value={n: {'repo': self.repo, 'default_branch': 'main', 'test_runners': ['local']} for n in ('core', 'pilot')}))
+        self.enterContext(mock.patch.object(qr, '_launch_tests', return_value=False))
+        self.enterContext(mock.patch.object(qr, '_with_cpu', side_effect=lambda st, cfg, now, go: go(0)))
+        self.enterContext(mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull))
+
+    def scope(self, files, allowed, hooks=None, **card):
+        """The scope step for a branch that changes these files. -> the reason it gives"""
+        self.git('checkout', '-q', '-B', f'avalon/{WT}', 'main')
+        for f in [files] if isinstance(files, str) else files:
+            Path(self.repo, f).parent.mkdir(parents=True, exist_ok=True)
+            self.commit(f, 'echo changed\n')
+        self.git('checkout', '-q', 'main')
+        self.git('config', 'core.hooksPath', hooks) if hooks is not None else None
+        task = {'id': 'sw1', 'title': 't', 'project': 'pilot', 'contract': {'allowed_paths': allowed, 'max_diff_lines': 100}, **card}
+        st = {'id': 'sw1', 'step': 'scope', 'round': 1, 'max_rounds': 2, 'max_diff': 100, 'wt': WT, 'repo': self.repo, 'project': 'pilot', 'history': [], 'kind': 'change',
+              'source': card.get('source') or 'quest', 'grade': 'simple', 'started': NOW}
+        with mock.patch.object(qr, 'climb', return_value={'action': 'escalate', 'reason': 'climbed'}):
+            a = qr._step_scope(st, task, {}, {}, NOW)
+        self.assertEqual(a['action'], 'park' if 'scope check failed' in a['reason'] else 'escalate' if a['reason'] == 'climbed' else 'advance')
+        return a['reason']
+
+    def locked(self, reason, *files):
+        self.assertIn('files in a locked area: ', reason)
+        for f in files:
+            self.assertIn(f'{f} (git hook programs and their settings)', reason)
+
+    def test_files_below_the_hooks_folder_are_locked_unless_named(self):
+        real = os.path.realpath(self.repo)
+        for hooks in ('tools/hooks', 'tools/hooks/', './tools/x/../hooks', f'{self.repo}/tools/hooks', f'{real}/Tools/Hooks'):
+            for allowed in (['src/'], ['*'], ['tools/*'], ['tools/hooks/*'], ['tools/'], ['tools/hooks'], ['tools/hooks/pre-pus?']):
+                with self.subTest(hooks=hooks, allowed=allowed):
+                    self.locked(self.scope('tools/hooks/pre-push', allowed, hooks), 'tools/hooks/pre-push')
+            self.assertIn('tests launched', self.scope(['tools/hooks/pre-push', 'tools/other.sh'], ['tools/other.sh', 'tools/hooks/pre-push'], hooks))
+        self.locked(self.scope(['tools/hooks/pre-push', 'tools/hooks/lib/a.sh'], ['tools/hooks/pre-push', '*'], 'tools/hooks'), 'tools/hooks/lib/a.sh')
+        self.assertIn('tests launched', self.scope('tools/other.sh', ['*'], 'tools/hooks'))
+
+    def test_a_hooks_folder_elsewhere_or_none_locks_nothing_more(self):
+        for hooks in (None, '', '/usr/share/hooks', '../hooks', '~/hooks', '.git/hooks'):
+            with self.subTest(hooks):
+                self.assertIn('tests launched', self.scope('tools/hooks/pre-push', ['*'], hooks))
+
+    def test_the_whole_repository_as_hooks_folder(self):
+        self.locked(self.scope('pre-commit', ['*'], '.'), 'pre-commit')
+        self.assertIn('tests launched', self.scope('pre-commit', ['pre-commit'], '.'))
+
+    def test_links_to_the_hooks_and_a_file_in_the_place_of_a_folder_are_locked(self):
+        Path(self.repo, 'real').mkdir()
+        os.symlink('real', os.path.join(self.repo, 'hooks'))
+        self.locked(self.scope('real/pre-commit', ['*'], 'hooks'), 'real/pre-commit')
+        self.assertEqual([f for f, _ in scope_steps.hook_files({'repo': self.repo}, ['hooks', 'other'])], ['hooks'])
+        self.locked(self.scope('tools', ['*'], 'tools/hooks'), 'tools')               # a link here would bring other hooks
+        self.locked(self.scope('packages/web/.husky/pre-commit', ['*'], 'packages/web/.husky/_'), 'packages/web/.husky/pre-commit')
+
+    def test_known_places_are_locked_without_the_setting(self):
+        for f in ('.husky/pre-commit', '.Husky/pre-commit', '.githooks/post-merge', 'lefthook.yml', '.pre-commit-config.yaml'):
+            with self.subTest(f):
+                self.locked(self.scope(f, ['*']), f)
+                self.locked(self.scope(f, ['src/']), f)
+                self.assertIn('tests launched', self.scope(f, [f]))
+
+    def test_an_api_card_never_may(self):
+        for f, hooks in (('tools/hooks/pre-push', 'tools/hooks'), ('.husky/pre-commit', None), ('lefthook.yml', None)):
+            with self.subTest(f):
+                self.assertIn('scope check failed: ', self.scope(f, [f], hooks, source='api'))
+        self.assertTrue(all(qr._api_never(f) for f in ('.husky', '.Husky/x', 'web/.husky/x', '.githooks/x', '.lefthook/a', 'lefthook.yml', '.lefthook-local.toml', '.pre-commit-config.yaml')))
+        self.assertFalse(any(qr._api_never(f) for f in ('src/husky.py', 'docs/lefthook.md', 'pre-commit.md')))
+
+    def test_an_adopted_card_goes_on_when_its_contract_names_the_file(self):
+        with mock.patch.object(qr, '_restore_protected', return_value=None):
+            for f, hooks in (('.husky/pre-commit', None), ('tools/hooks/pre-push', 'tools/hooks')):
+                self.assertIn('tests launched', self.scope(f, [f], hooks, source='adopted'))
+                self.locked(self.scope(f, [], hooks, source='adopted'), f)
+            self.assertIn('CLAUDE.md (agent instructions', self.scope('CLAUDE.md', ['CLAUDE.md'], source='adopted'))
+
+    def test_a_card_cannot_add_a_hook_to_its_own_contract(self):
+        self.git('config', 'core.hooksPath', 'orchestration/hooks')
+        for ask in ('orchestration/hooks/pre-push', './orchestration/Hooks/pre-push'):
+            a = self.step(self.built(f'worktree:{WT}(路徑 /tmp/x,分支 avalon/{WT})\nNEEDS_SCOPE: {ask} — fix the hook\n'))
+            self.assertEqual((a['action'], self.launches), ('park', []))
+            self.assertIn('(protected)', a['reason'])
+            self.assertEqual(self.card()['contract']['allowed_paths'], CONTRACT)
+
+    def test_git_that_cannot_say_locks_every_file_not_named(self):
+        real = qr._rgit
+        with mock.patch.object(qr, '_rgit', side_effect=lambda st, *a: None if a[0] == 'config' else real(st, *a)):
+            self.assertIn('src/a.py (core.hooksPath of the registered folder could not be read)', self.scope('src/a.py', ['*']))
+            self.assertIn('tests launched', self.scope('src/a.py', ['src/a.py']))
+
+    def test_a_card_resumed_from_the_board_goes_on_when_its_contract_names_the_file(self):
+        for f, hooks in (('.githooks/post-merge', None), ('tools/hooks/pre-push', 'tools/hooks')):
+            for allowed, ok in ([f], True), (['*'], False), (['src/'], False):
+                with self.subTest(f=f, allowed=allowed):
+                    self.scope(f, allowed, hooks)
+                    task = {'id': 'sw1', 'project': 'pilot', 'contract': {'allowed_paths': allowed}}
+                    st = {'id': 'sw1', 'step': 'scope', 'strict_scope': True, 'round': 1, 'max_diff': 100, 'wt': WT, 'repo': self.repo, 'history': []}
+                    with mock.patch.object(qr, 'active', return_value=['sw1']), mock.patch.object(qr, 'load', return_value=st), \
+                            mock.patch.object(qr, 'park', side_effect=lambda st, why, now, cause: why):
+                        got = scheduler._check_resumed_scope(qr, {'sw1': task}, NOW)
+                    self.assertEqual(got == [], ok, got)
+
+    def test_a_child_of_a_plan_may_name_a_hook_only_when_its_parent_does(self):
+        self.git('config', 'core.hooksPath', 'tools/hooks')
+        for f in ('.githooks/post-merge', 'tools/hooks/pre-push'):
+            card = {'title': 'c', 'done_when': 'd', 'verify': 'v', 'grade': 'simple', 'max_diff_lines': 10, 'allowed_paths': [f, 'src/a.py']}
+            text = 'PLAN_BEGIN\n' + json.dumps({'cards': [card]}) + '\nPLAN_END'
+            for allowed, source, ok in ([f, 'src/'], 'quest', True), (['*'], 'quest', False), (['tools/', '.githooks/', 'src/'], 'quest', False), ([f, 'src/'], 'api', False):
+                task = {'id': 'sw1', 'project': 'pilot', 'source': source, 'contract': {'allowed_paths': allowed}}
+                with self.subTest(f=f, allowed=allowed, source=source), mock.patch.object(qr, 'load', return_value={'id': 'sw1', 'repo': self.repo}):
+                    cards, why = qr.parse_plan(text, task, {})
+                    self.assertEqual((bool(cards), 'locked area' in (why or '')), (ok, not ok), why)
+
+    def test_a_hooks_folder_set_after_the_scope_check_is_seen_before_the_merge(self):
+        self.assertIn('tests launched', self.scope('orchestration/hooks/commit-msg', ['orchestration/']))
+        self.git('config', 'core.hooksPath', 'orchestration/hooks')
+        st = {'id': 'sw1', 'step': 'merge', 'round': 1, 'wt': WT, 'repo': self.repo, 'project': 'pilot', 'history': [], 'started': NOW}
+        for remote in (None, 'up'):
+            for allowed, ok in (['orchestration/'], False), (['orchestration/hooks/commit-msg'], True):
+                task = {'id': 'sw1', 'project': 'pilot', 'contract': {'allowed_paths': allowed}}
+                with self.subTest(remote=remote, allowed=allowed), mock.patch.object(qr, '_remote_mode', return_value=remote), \
+                        mock.patch.object(qr, '_merge_with_slot', return_value='merged'), mock.patch.object(qr, '_push', return_value='merged'), \
+                        mock.patch.object(qr, 'park', side_effect=lambda st, why, now, cause: why):
+                    got = qr._step_merge(dict(st), task, {}, {}, NOW)
+                    self.assertEqual(got, 'merged') if ok else self.locked(got, 'orchestration/hooks/commit-msg')
+                    with mock.patch.object(qr, '_changed_names', return_value=None):       # git failed: no merge without the answer
+                        self.assertEqual(qr._step_merge(again := dict(st), task, {}, {}, NOW)['action'], 'wait')
+                        self.assertIn('could not list the changed files', qr._step_merge(again, task, {}, {}, NOW + 60))        # parked, not asked for ever
+                        self.assertEqual(qr._step_merge(dict(st, merging='abc'), task, {}, {}, NOW), 'merged')     # merged, the branch is gone
+
+    def test_a_work_copy_thrown_away_before_the_merge_parks_the_card(self):
+        self.assertIn('tests launched', self.scope('src/a.py', ['src/']))
+        self.git('branch', '-D', f'avalon/{WT}')
+        st = {'id': 'sw1', 'step': 'merge', 'round': 1, 'wt': WT, 'repo': self.repo, 'project': 'pilot', 'history': [], 'started': NOW}
+        task = {'id': 'sw1', 'project': 'pilot', 'contract': {'allowed_paths': ['src/']}}
+        with mock.patch.object(qr, '_merge_with_slot') as merge:
+            self.assertEqual([qr._step_merge(st, task, {}, {}, NOW + i)['action'] for i in (0, 60)], ['wait', 'park'])
+        merge.assert_not_called()
+
+    def test_the_hooks_of_the_project_still_run_at_a_merge(self):
+        Path(self.repo, 'tools/hooks').mkdir(parents=True)
+        self.commit('tools/hooks/post-merge', '#!/bin/sh\ntouch "$(git rev-parse --git-dir)/hook-ran"\n')
+        os.chmod(os.path.join(self.repo, 'tools/hooks/post-merge'), 0o755)
+        self.assertIn('tests launched', self.scope('src/a.py', ['src/'], 'tools/hooks'))
+        self.assertFalse(Path(self.repo, '.git/hook-ran').exists())
+        self.assertIsNotNone(qr._git('merge', '--no-ff', '--no-edit', f'avalon/{WT}', cwd=self.repo))
+        self.assertTrue(Path(self.repo, '.git/hook-ran').exists())
 
 
 if __name__ == '__main__':

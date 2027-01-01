@@ -66,6 +66,14 @@ class TestChecks(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('x.py:1', detail)
 
+    def test_backup_is_red_while_the_snapshot_was_skipped(self):
+        now = 1_800_000_000
+        for detail, want in (('Pushed 3 commit(s); snapshot skipped (code 5, see backup.log); 2 file(s) changed but not committed', False),
+                             ('Up to date', True)):
+            Path(self.state, 'backup.json').write_text(json.dumps({'ts': now - 3600, 'ok': True, 'detail': detail, 'phase': ''}))
+            with mock.patch.object(checks.time, 'time', return_value=now):
+                self.assertEqual(checks.c_backup()[:2], (want, f'{detail}, 1 h ago'))
+
     def test_all_pass_summary(self):
         code, out = self.run_main([('a', 'Always', lambda: (True, 'fine')), ('b', 'Also', lambda: (1, 'truthy'))])
         self.assertEqual(code, 0)
@@ -73,10 +81,11 @@ class TestChecks(unittest.TestCase):
         self.assertTrue(json.load(open(checks.OUT))['checks'][1]['ok'] is True)
 
     def test_unit_tests_check_parses_results(self):
-        import subprocess
         fake = lambda rc, err: mock.patch.object(checks, 'run', return_value=subprocess.CompletedProcess([], rc, '', err))
         with mock.patch.dict(os.environ):
             os.environ.pop('AVALON_TESTS_RUNNING')
+            self.enterContext(mock.patch.object(checks.time, 'time', return_value=1_800_000_000))
+            self.enterContext(mock.patch('test_select.take', side_effect=lambda *a: os.open(os.devnull, os.O_RDONLY)))
             self.enterContext(mock.patch('test_loops.last_pass', return_value=None))
             self.enterContext(mock.patch('test_loops.quest_waiters', return_value=[]))
             self.enterContext(mock.patch('test_loops._save_pass'))
@@ -88,9 +97,62 @@ class TestChecks(unittest.TestCase):
                 self.assertEqual(detail, '3 / 5 passed in 2 s; first failure: test_x')
             with fake(124, ''):
                 ok, detail = checks.c_tests()
-                self.assertFalse(ok)
+                self.assertIsNone(ok)                       # unknown, not failing
                 self.assertIn('no result', detail)
                 self.assertNotIn('fail', detail.lower())
+            with fake(1, 'something broke before the first test\n'):
+                self.assertIsNone(checks.c_tests()[0])
+            for err in (OSError(28, 'No space left on device'), subprocess.TimeoutExpired('x', 1)):
+                with mock.patch.object(checks, 'run', side_effect=err):
+                    ok, detail = checks.c_tests()
+                self.assertIsNone(ok)
+                self.assertIn('no result', detail)
+            with fake(124, 'FAIL: test_x (test_a.T.test_x)\n---\nRan 5 tests in 2.0s\n\nFAILED (failures=1)\nTimeout: test limit 900 s used up; skipped the rest\n'):
+                self.assertEqual(checks.c_tests(), (False, '4 / 5 passed in 2 s, then cut off; first failure: test_x'))     # this one did fail
+            with mock.patch.object(checks, 'run', side_effect=subprocess.TimeoutExpired('x', 1, stderr=b'..F..')):
+                self.assertEqual(checks.c_tests(), (False, 'the suite was cut off after a test failed'))
+            for progress, expected in (('....', None), ('..E.', False)):
+                with fake(1, progress + 'Timeout (0:14:20.500000)!\nThread 0x1\n'):
+                    self.assertIs(checks.c_tests()[0], expected)
+
+    @mock.patch.object(checks.time, 'time', return_value=1_800_000_000)
+    def test_no_result_is_neither_passed_nor_failed(self, _now):
+        def broken():
+            raise PermissionError(13, 'denied')
+        other = ('disk', 'Disk', lambda: (True, 'fine'))
+        test = lambda answer: self.run_main([other, ('tests', 'Unit tests', answer)])      # noqa: E731
+        busy = lambda: (None, f'test slot busy; {checks.NOT_RUN}')      # noqa: E731
+        for n, answer in enumerate((lambda: (None, 'cut off: no result'), busy, broken), 1):
+            code, out = test(answer)
+            d = json.load(open(checks.OUT))
+            row = d['checks'][1]
+            self.assertEqual((code, d['passed'], d['total'], row['ok'], row['no_result']), (0, 1, 2, None, n))      # n = runs in a row
+            self.assertEqual(row.get('slot_busy', False), answer is busy)
+            self.assertIn('?     Unit tests', out)
+            self.assertIn('1 / 2 passed, 1 without a result', out)
+            self.assertNotIn('no_result', d['checks'][0])
+        def stopped():
+            raise KeyboardInterrupt('service stopped')
+        with mock.patch.object(checks, 'CHECKS', [other, ('tests', 'Unit tests', stopped)]), mock.patch('sys.argv', ['checks.py']):
+            self.assertRaises(KeyboardInterrupt, checks.main)
+        test(busy)                                                  # the stopped run left no row; the count goes on
+        self.assertEqual(json.load(open(checks.OUT))['checks'][1]['no_result'], 4)
+        self.assertEqual(test(lambda: (False, '1 / 2 passed'))[0], 1)
+        d = json.load(open(checks.OUT))
+        self.assertNotIn('no_result', d)
+        self.assertNotIn('no_result', d['checks'][1])
+        test(busy)
+        self.assertEqual(json.load(open(checks.OUT))['checks'][1]['no_result'], 1)
+
+    def test_site_shows_no_result_as_unknown(self):
+        import server
+        row = {'key': 'tests', 'name': 'Unit tests', 'detail': 'cut off: no result'}
+        self.assertEqual(server.check_issue(dict(row, ok=None, no_result=1)), {'owner': 'system', 'level': 'info', 'text': 'Unit tests: cut off: no result'})
+        self.assertIsNone(server.check_issue(dict(row, ok=True, no_result=1)))
+        self.assertIsNone(server.check_issue(dict(row, ok=True)))
+        self.assertEqual(server.check_issue(dict(row, ok=False))['text'], 'Check failing: Unit tests: cut off: no result')
+        self.assertIsNone(server.check_issue(dict(row, ok=False), handled=True))
+        self.assertEqual(server.check_issue(dict(row, ok=True, info=True, level='warn'))['level'], 'info')
 
     def test_results_written_as_each_check_ends(self):
         seen = []

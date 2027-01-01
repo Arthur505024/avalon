@@ -13,6 +13,7 @@ to a local checkout. One commit and one tag per release. Never pushes.
 
 Public = classes core, plugin:*, docs-public; private and unclassified files stay out. ROOT_MAP moves the project files from docs/public/ to
 the root; policy.json, plans.json and environments.json there replace the owner's files of that name in orchestration/.
+file-owners.json itself goes out without the groups and reasons of this host (public_owners).
 Relative Markdown links are rewritten for the new places, #anchors in GitHub's form; a link to a private file becomes plain
 text (fix_links).
 The release commit carries the message that a person wrote, never the title of a private commit.
@@ -43,6 +44,7 @@ OWNER_SETTINGS = tuple('orchestration/' + n for n in config_store.ENGINE_FILES) 
 OWNER_KEYS = ('declared_by', 'detected_hint')   # only in the settings of an owner
 STATE_FILE = 'avalon-public-export'          # in the public checkout's .git/: the private commit of the last release
 PENDING_FILE = 'avalon-public-export.pending'     # in the same place, only during a release: the public commit it started from ('' = none)
+OWNERS_FILE = 'orchestration/file-owners.json'
 LIST_FILE = 'orchestration/public-files.txt'  # private: every path of the last reviewed release, as it is named in the public repo
 VERSION = re.compile(r'v(\d+)\.(\d+)\.(\d+)\Z')     # `avalon update` reads these tags
 PICTURE = re.compile(r'\.(png|jpe?g|gif|webp|svg)\Z', re.I)
@@ -246,37 +248,50 @@ def fix_links(tree):
     return tree
 
 
+def public_owners(owners):
+    """file-owners.json as every public tree has it: the public groups, and of each only what decides about a path. The other groups, the
+    reasons and the note tell which files and tools only this host has. In a copy such a path may match a default group: a file that is
+    not there has no class (hub-web/avalon/edition.py)."""
+    groups = [g for g in owners['groups'] if PUBLIC.match(g['class'])]
+    names = [p for g in groups for p in g['patterns'] if not re.search(r'[*?\[]', p)]
+    _fail(f'{OWNERS_FILE}: a public group names a file that is not public', sorted(p for p, c in classes(owners, names).items() if c == 'private'))
+    out = [{'class': g['class'], 'patterns': g['patterns'], **({'default': True} if g.get('default') else {})} for g in groups]
+    return (json.dumps({'groups': out}, ensure_ascii=False, indent=2) + '\n').encode()
+
+
+def _build(owners, paths, read):
+    """{public path: (git mode, bytes)} of these paths; read(path) gives mode and bytes. The classes come from the full list."""
+    pub = [p for p, c in classes(owners, paths).items() if PUBLIC.match(c)]
+    replaced = {ROOT_MAP[p] for p in pub if p in ROOT_MAP}       # replaced by a public version, for example policy.json
+    tree = {ROOT_MAP.get(p, p): read(p) for p in pub if p in ROOT_MAP or p not in replaced}
+    if OWNERS_FILE in tree:
+        tree[OWNERS_FILE] = (tree[OWNERS_FILE][0], public_owners(owners))
+    return fix_links(tree)
+
+
 def public_tree(repo, sha):
     """{public path: (git mode, bytes)} at this commit, by its own file-owners.json, with ROOT_MAP applied."""
-    entries = _entries(repo, sha)
+    modes = {p: m for m, p in _entries(repo, sha)}
     try:
-        owners = json.loads(_git(repo, 'cat-file', 'blob', f'{sha}:orchestration/file-owners.json'))
+        owners = json.loads(_git(repo, 'cat-file', 'blob', f'{sha}:{OWNERS_FILE}'))
     except (ExportError, ValueError) as e:
-        raise ExportError(f'{sha[:12]}: cannot read orchestration/file-owners.json ({e})')
-    modes = {p: m for m, p in entries}
-    pub = [p for p, c in classes(owners, list(modes)).items() if PUBLIC.match(c)]
-    replaced = {ROOT_MAP[p] for p in pub if p in ROOT_MAP}       # replaced by a public version, for example policy.json
-    return fix_links({ROOT_MAP.get(p, p): (modes[p], _git(repo, 'cat-file', 'blob', f'{sha}:{p}'))
-                      for p in pub if p in ROOT_MAP or p not in replaced})
+        raise ExportError(f'{sha[:12]}: cannot read {OWNERS_FILE} ({e})')
+    return _build(owners, list(modes), lambda p: (modes[p], _git(repo, 'cat-file', 'blob', f'{sha}:{p}')))
 
 
 def worktree_tree(repo):
     """{public path: (mode, bytes)} from the folder: tracked files and new ones that are not ignored."""
     try:
-        with open(os.path.join(repo, 'orchestration', 'file-owners.json'), encoding='utf-8') as f:
+        with open(os.path.join(repo, OWNERS_FILE), encoding='utf-8') as f:
             owners = json.load(f)
     except (OSError, ValueError) as e:
-        raise ExportError(f'cannot read orchestration/file-owners.json ({e})')
+        raise ExportError(f'cannot read {OWNERS_FILE} ({e})')
     listed = _git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').decode().split('\0')
-    tree = sorted({p for p in listed if p and os.path.isfile(os.path.join(repo, p))})
-    pub = [p for p, c in classes(owners, tree).items() if PUBLIC.match(c)]
-    replaced = {ROOT_MAP[p] for p in pub if p in ROOT_MAP}
-    out = {}
-    for p in pub:
-        if p in ROOT_MAP or p not in replaced:
-            with open(os.path.join(repo, p), 'rb') as f:
-                out[ROOT_MAP.get(p, p)] = ('100644', f.read())
-    return fix_links(out)
+
+    def read(p):
+        with open(os.path.join(repo, p), 'rb') as f:
+            return '100644', f.read()
+    return _build(owners, sorted({p for p in listed if p and os.path.isfile(os.path.join(repo, p))}), read)
 
 
 def check(repo, words=None):

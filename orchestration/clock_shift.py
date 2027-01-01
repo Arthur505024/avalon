@@ -5,13 +5,17 @@ import hashlib, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import nightly, paths, quest_runner as qr, requests as reqs, scheduler  # noqa: E402
+import cpu_queue, nightly, paths, quest_runner as qr, requests as reqs, scheduler  # noqa: E402
 
 SHIFT_DAYS = (1, 7, 31)
-WAIT_SLOT, POLL = 30 * 60, 30                   # no test slot for 30 minutes: skip this night
+WAIT_SLOT, POLL = 30 * 60, 30                   # no test slot for 30 minutes before a run: skip the runs that are left
+RUN_S = 30 * 60                                  # time limit of one run
+START_S = 9000 - 300 - RUN_S                     # no run starts later than this: the service is stopped after 9000 s (TimeoutStartSec)
 ENV = 'CLOCKSHIFT_SECONDS'                       # not AVALON_...: tests/_util.py removes those, and the clock would be right again
 CLOSED = ('done', 'cancelled', 'canceled', 'dropped', 'rejected')
 TAG = '[clock-shift]'
+SUITE, PARTS = 'tests/run.sh', ('tests', 'orchestration/tests')   # the suite runs these folders one after the other (see run.sh)
+REAL_NAMES = 50                                  # so many names of tests that fail today go into the report (real_failures has the count)
 
 # Becomes sitecustomize.py in a temporary folder on PYTHONPATH: every Python process, also those started by tests, moves its clock at the start
 SHIM = r'''
@@ -77,6 +81,8 @@ def real_time():
     return time.time() - float(os.environ.get(ENV) or 0)
 
 
+RAN = re.compile(r'^Ran [1-9]\d* tests? in ', re.M)
+WATCHDOG = re.compile(r'^Timeout \(\d+:\d\d:\d\d.*', re.M)      # tests/_util.py stopped a batch: exit code 1, like a failed test
 HEAD = re.compile(r'^(FAIL|ERROR): (\S+) \(([\w.]+)\)', re.M)
 
 
@@ -91,22 +97,61 @@ def failures(out):
     return res
 
 
-def run_suite(cmd, cwd, seconds, timeout=1800):
-    p = subprocess.run(cmd, cwd=cwd, env=shim_env(seconds), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       text=True, timeout=timeout)
-    return p.returncode, failures(p.stdout)
+def _no_result(why, out, bad):
+    """The error of a run that has no complete result: the last line of its output, and in .bad the failures seen before it ended."""
+    lines, cut = out.strip().splitlines() or ['no output'], WATCHDOG.search(out)
+    last = lines[-1].strip()
+    head = cut.group().strip()[:40] if cut else ''       # the last line after a watchdog is only a place in the code: name the timeout too
+    e = ValueError(f'no {"complete " * bool(bad)}test result ({why}): {last[:180]}' + f' [{head}]' * bool(head and head != last))
+    e.bad = bad
+    return e
 
 
-def bombs(cmd, cwd, shifts=SHIFT_DAYS):
-    """First with the real clock, then shifted. What fails today is not counted: main is broken then. -> {id: {shift_days, text}}"""
-    _, real = run_suite(cmd, cwd, 0)
-    found = {}
-    for days in shifts:
-        _, bad = run_suite(cmd, cwd, days * 86400)
+def run_suite(cmd, cwd, seconds, timeout=RUN_S):
+    """-> (exit code, failures). A run without a complete result raises ValueError (see _no_result)."""
+    with tempfile.TemporaryDirectory(prefix='clockshift-', ignore_cleanup_errors=True) as d:
+        try:
+            p = subprocess.run(cmd, cwd=cwd, env=shim_env(seconds, shim_dir=d), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            out = e.output or ''
+            out = out.decode(errors='replace') if isinstance(out, bytes) else out    # bytes, also with text=True
+            raise _no_result(f'stopped after {timeout} s', out, failures(out)) from None
+    bad = failures(p.stdout)
+    # run.sh ends with the code of the last batch that failed: a batch that was killed before it shows only as a missing 'Ran' line.
+    parts = sum(os.path.isdir(os.path.join(cwd, d)) for d in PARTS) if cmd[0] == SUITE else 1
+    # It did not start, or a batch broke off (also after failures in an earlier batch): the tests that did not run have not passed.
+    # A finished run ends with 0, or with 1 and at least one failure.
+    if WATCHDOG.search(p.stdout) or p.returncode not in (0, 1) or (p.returncode and not bad) or len(RAN.findall(p.stdout)) < max(parts, 1):
+        raise _no_result(f'exit {p.returncode}', p.stdout, bad)
+    return p.returncode, bad
+
+
+def bombs(cmd, cwd, shifts=SHIFT_DAYS, slot=None, errors=None):
+    """First with the real clock, then shifted. What fails today is not counted: main is broken then. slot() takes a test slot for one run
+    (fd, or None: this run and the later ones are skipped). A run without a result raises; with a list `errors` its text goes there instead
+    and the search stops with what was found so far; tests that failed today before the run broke off are still named.
+    -> (failures today, {id: {shift_days, text}}, days of the runs without a result)"""
+    real, found, plan = {}, {}, (0, *shifts)
+    for i, days in enumerate(plan):
+        fd = slot() if slot else None
+        if slot and fd is None:
+            return real, found, list(plan[i:])
+        try:
+            _, bad = run_suite(cmd, cwd, days * 86400)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            if errors is None:
+                raise
+            real = real if days else getattr(e, 'bad', {})
+            errors.append(f'{f"+{days}d" if days else "today"}: {type(e).__name__}: {e}'[:300])
+            return real, found, list(plan[i:])
+        finally:
+            fd is None or os.close(fd)           # waiting cards go before the next run
+        real = real if days else bad
         for tid, text in bad.items():
             if tid not in real and tid not in found:
                 found[tid] = {'shift_days': days, 'text': text}
-    return real, found
+    return real, found, []
 
 
 def _test_file(tid, root):
@@ -191,11 +236,12 @@ def open_cards(found, root, backlog=None, state_dir=None, now=None):
 
 
 def take_slot(limit, wait=WAIT_SLOT, poll=POLL, sleep=time.sleep):
-    """Take one of the scheduler's test slots (same lock files as cards); None when none was free for wait seconds."""
+    """Take one of the scheduler's test slots (same lock files as cards) when nobody else waits for one; None after wait seconds without."""
     end = time.monotonic() + wait
     while True:
-        fd = qr.cpu_take(limit)
+        fd = qr.cpu_take(limit) if cpu_queue.may_take('clock-shift') and (wait <= 0 or time.monotonic() < end) else None   # wait 0: one try
         if fd is not None or time.monotonic() >= end:
+            fd is None and qr.test_loops.drop()  # out of the queue
             return fd
         sleep(poll)
 
@@ -207,7 +253,8 @@ def _report(result, now):
         json.dump(result, f, ensure_ascii=False, indent=1)
     os.replace(p + '.tmp', p)
     n = len(result.get('bombs') or {})
-    why = result['status'] if result['status'] != 'ok' else f'{n} time-bomb test(s), {len(result["opened"])} card(s) opened'
+    why = f'{n} time-bomb test(s), {len(result["opened"])} card(s) opened'
+    why = why if result['status'] == 'ok' else result['status'] + f'; {why}' * bool(n)
     scheduler._append(os.path.join(paths.STATE, 'scheduler-actions.jsonl'),
                       {'ts': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(now)), 'id': 'clock-shift',
                        'action': 'clock-shift', 'step': 'nightly', 'reason': why})
@@ -215,22 +262,29 @@ def _report(result, now):
 
 def run(cmd=None, cwd=None, limit=None, wait=WAIT_SLOT, backlog=None, state_dir=None, sleep=time.sleep):
     cwd = cwd or paths.CORE
-    cmd = cmd or ['tests/run.sh']
+    cmd = cmd or [SUITE]
     now = time.time()
     limit = limit or qr.cpu_limit(scheduler.load_config())
-    slot = take_slot(limit, wait, sleep=sleep)
-    result = {'at': int(now), 'shifts': list(SHIFT_DAYS), 'bombs': {}, 'opened': [], 'real_failures': 0}
-    if slot is None:
-        result['status'] = f'skipped: CPU slot busy for {wait // 60} min'
-    else:
-        try:
-            real, found = bombs(cmd, cwd)
-            result.update(status='ok', real_failures=len(real), bombs={k: v['shift_days'] for k, v in found.items()},
-                          opened=[b for t, b, new in open_cards(found, cwd, backlog, state_dir, now) if new])
-        except (OSError, ValueError, subprocess.SubprocessError) as e:   # timeout or no card opened: note it, try tomorrow
-            result['status'] = f'error: {type(e).__name__}: {e}'[:300]
-        finally:
-            os.close(slot)
+    last = time.monotonic() + START_S
+    slot = lambda: take_slot(limit, min(wait, last - time.monotonic()), sleep=sleep) if time.monotonic() < last else None  # noqa: E731
+    result = {'at': int(now), 'shifts': [], 'skipped': [], 'bombs': {}, 'opened': [], 'real_failures': 0, 'real': []}
+    st = {'id': 'clock-shift', 'repo': cwd}
+    try:
+        copy, err = qr.main_copy(st, 'HEAD')     # one commit for all runs of the night: main can move in between
+        if err:
+            raise OSError(err)
+        errors = []
+        real, found, skipped = bombs(cmd, copy, slot=slot, errors=errors)
+        names = ', '.join(f'+{d}d' if d else 'today' for d in skipped)
+        status = f'error: {errors[0]}' if errors else f'skipped: {names} (no test slot in time)' if skipped else 'ok'
+        result.update(status=status, skipped=skipped, real=sorted(real)[:REAL_NAMES],
+                      shifts=[d for d in SHIFT_DAYS if d not in skipped], real_failures=len(real),
+                      bombs={k: v['shift_days'] for k, v in found.items()})
+        result['opened'] = [b for t, b, new in open_cards(found, copy, backlog, state_dir, now) if new]
+    except (OSError, ValueError, subprocess.SubprocessError) as e:   # timeout or no card opened: note it, try tomorrow
+        result['status'] = f'error: {type(e).__name__}: {e}'[:300]
+    finally:
+        qr.drop_main_copy(st)
     _report(result, now)
     return result
 

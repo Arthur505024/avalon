@@ -6,6 +6,7 @@
     "test": "tests/run.sh",
     "test_timeout_s": "auto",
     "test_runners": ["local"],
+    "test_sandbox": {"env": ["PYTHONDONTWRITEBYTECODE"]},
     "build": "python3 hub-web/build.py",
     "build_outputs": ["hub-web/index.html", "hub-web/talk.html", "hub-web/tasks.html"],
     "deploy": "hub-web/deploy.sh",

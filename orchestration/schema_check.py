@@ -3,7 +3,7 @@
 Known: type, properties, patternProperties, required, additionalProperties, enum, const, items,
 minimum, maximum, minLength, pattern, $ref (same file, #/$defs/...). Other keywords are ignored.
 Errors: [{path, message, hint}]. Run directly, it checks the settings repository and the defaults of the engine; exit 1 on an error."""
-import contextlib, datetime, difflib, functools, glob, json, logging, os, re, sys
+import datetime, difflib, fcntl, functools, glob, json, logging, os, re, sys
 
 import paths
 from jsonio import rjson
@@ -104,17 +104,24 @@ def describe(errs):
     return '; '.join(f"{e['path']}: {e['message']}" + (f" ({e['hint']})" if e['hint'] else '') for e in errs)
 
 
-def warn_once(name, errs, today=None):
-    """Log a warning when a settings file is not valid and the default is used: once per file and day. Returns whether it was logged."""
+def warn_once(name, errs, today=None, using='the default'):
+    """Log a warning when a settings file is not valid, and what is used instead: once per file and day, also when several
+    readers see it at once (the note is checked and written under a lock). Returns whether it was logged."""
     today, marker = today or datetime.date.today().isoformat(), os.path.join(paths.STATE, 'settings-schema-warnings.json')
-    seen = s if isinstance(s := rjson(marker, {}), dict) else {}
-    if seen.get(name) == today:
+    noted = lambda: s if isinstance(s := rjson(marker, {}), dict) else {}
+    if noted().get(name) == today:
         return False
-    logging.getLogger('avalon.settings').warning('%s is invalid, falling back to the default: %s', name, describe(errs))
-    with contextlib.suppress(OSError):
+    try:
         os.makedirs(paths.STATE, exist_ok=True)
-        with open(marker, 'w') as f:
-            json.dump(dict(seen, **{name: today}), f)
+        with open(os.open(marker + '.lock', os.O_WRONLY | os.O_CREAT, 0o600)) as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if (seen := noted()).get(name) == today:        # another reader was first
+                return False
+            with open(marker, 'w') as f:
+                json.dump(dict(seen, **{name: today}), f)
+    except OSError:
+        pass                     # state folder not writable: rather log twice than never
+    logging.getLogger('avalon.settings').warning('%s is invalid, using %s: %s', name, using, describe(errs))
     return True
 
 

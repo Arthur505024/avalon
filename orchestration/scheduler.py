@@ -23,12 +23,14 @@ The snapshot:
 import calendar, contextlib, fcntl, fnmatch, json, os, re, subprocess, sys, time
 from pathlib import Path
 
+sys.dont_write_bytecode |= __name__ == '__main__'     # a stop on the next lines writes nothing
 import paths
+__name__ == '__main__' and paths.stop_if_broken('scheduler')      # before the other imports: they may read the paths too
 import pipelines
-import owner_wait
-from rules import resume
+import owner_wait, sleep_gap
+from rules import queued, resume, tick_log
 from rules.outside import quiet_window
-from rules.start import load_wait, no_psi, quota_wait
+from rules.start import adopt_locked, after_text, halted, load_wait, no_psi, not_halted, quota_wait, stale_over, still_stale, waits_on
 from steps.procs import host_pressure, psi
 from projects import DEFAULT as DEFAULT_PROJECT
 
@@ -256,7 +258,7 @@ def _gate(head, chain, snap, cfg, by_id, slots_used, running_ids, running_chains
         return f'chain {chain} is already running in a slot (one card at a time)'
     for a in _list(head.get('after')):             # say first that the predecessor is parked or not merged; "no slot" would hide it
         if (st := _after_state(a, snap, by_id)) not in (None, 'queued', *MERGED) and (a not in running_ids or resume.idle((snap.get('steps') or {}).get(a))):
-            return f'waiting on {a} to merge (now {st})'
+            return after_text(a, st)
     if pri >= 2 and snap.get('unmerged_count', 0) >= cfg.get('drain_at', 3):
         why = f'drain mode: {snap["unmerged_count"]} unmerged branches >= {cfg.get("drain_at", 3)}; P2/P3 wait'
         return why + (f' ({drain_text(snap)})' if snap.get('unmerged_excluded') else '')     # the same text as in the rule engine
@@ -266,7 +268,7 @@ def _gate(head, chain, snap, cfg, by_id, slots_used, running_ids, running_chains
     for a in _list(head.get('after')):
         st = _after_state(a, snap, by_id)
         if st not in MERGED:
-            return f'waiting on {a} to merge (now {st or "unknown"})'
+            return after_text(a, st)
     excl = set(_list(head.get('excl')))
     for rid in running_ids:
         if rid in excl or head['id'] in set(_list((by_id.get(rid) or {}).get('excl'))):
@@ -384,10 +386,12 @@ def _quest_state(task):
 
 
 def _quests(tasks):
+    tasks = list(tasks)
+    cards = {t['id']: t for t in tasks if t.get('id')}
     return [{'id': t['id'], 'priority': t.get('priority') or 'P2', 'grade': t.get('grade') or 'dev',
              'state': _quest_state(t),
              'order': t.get('order'), 'order_pinned': bool(t.get('order_pinned')),
-             'after': _list(t.get('after')), 'excl': _list(t.get('excl')), 'chain': t.get('chain'),
+             'after': waits_on(t, cards), 'excl': _list(t.get('excl')), 'chain': t.get('chain'),
              'source': t.get('source'), 'added': t.get('added'), 'status': t.get('status'), 'added_by': t.get('added_by'),
              'needs_arthur': bool(t.get('needs_arthur')), 'paused': is_paused(t), 'paused_reason': t.get('paused_reason'),
              'paused_by': t.get('paused_by'),
@@ -408,21 +412,21 @@ def _state(name):
 def quota(path=None):
     """Read roster.json only: `dispatch who` would rewrite it and the quota history. Returns ({vendor: may work}, some quota goes to waste,
     checked_at). waste comes from decide.outlook(), which only reads too; when it fails: no waste."""
-    ok, waste, at = {}, False, None
+    ok, waste, at, now = {}, False, None, time.time()
     try:
+        sys.dont_write_bytecode = True           # not even __pycache__
+        sys.path.insert(0, HERE)
+        import decide as dmod
         with open(path or _state('roster.json')) as f:
             roster = json.load(f)
         at = roster.get('checked_at')
         for a in roster.get('agents', []):
             ws = [w for w in ((a.get('quota') or {}).get('windows') or []) if w.get('name') in ('week', '5h')]
-            full = any((w.get('used_pct') or 0) >= 100 for w in ws)
+            full = any((dmod._fresh(w, now).get('used_pct') or 0) >= 100 for w in ws)      # reset since the reading: 0%
             seen = [t for t in [w.get('checked_at') for w in ws] + [(a.get('quota') or {}).get('checked_at')] if t]
             # Compared with the time of the roster, which is checked for age elsewhere. Vendors without a quota window (local, free) always pass
             fresh = not ws or (at or 0) - (max(seen) if seen else (at or 0)) <= QUOTA_STALE_S
-            ok[a.get('agent')] = bool(a.get('ready')) and not full and bool(fresh)
-        sys.dont_write_bytecode = True           # not even __pycache__
-        sys.path.insert(0, HERE)
-        import decide as dmod
+            ok[a.get('agent')] = dmod.ready_now(a, now) and not full and bool(fresh) and not dmod.pause_reason(a.get('agent'), now)
         waste = any(r.get('level') == 'waste' for r in dmod.outlook())
     except Exception:
         pass
@@ -602,12 +606,12 @@ def build_snapshot(now=None):
 
 
 def load_config(path=None, check=None):
-    """Read scheduler.json. check (default: yes for the real file) looks at timeouts_min: a grade without a limit, or with less than a lower
-    grade. A new problem is logged once as config-warning; the list is also in LAST_CONFIG_PROBLEMS for the status output."""
-    with open(path or f'{HERE}/scheduler.json') as f:
-        cfg = json.load(f)
+    """Read scheduler.json; what cannot be used comes from the committed file (scheduler_config.read). check (default: yes for the real file) also
+    looks at timeouts_min. A new problem is logged once as config-warning; the list is also in LAST_CONFIG_PROBLEMS for the status output."""
+    import scheduler_config
+    cfg, bad = scheduler_config.read(path or f'{HERE}/scheduler.json')
     if check if check is not None else path is None:
-        config_problems(cfg, log=True)
+        config_problems(cfg, log=True, bad=bad)
     return cfg if path else __import__('model_matrix').ready_defaults(cfg)     # default vendor not connected: use one that is
 
 
@@ -654,23 +658,23 @@ def _warn_once(mark, probs, now=None):
         quest_runner._log_action(None, 'config-warning', f'scheduler.json: {text}', now)
 
 
-def config_problems(cfg, log=False, now=None):
+def config_problems(cfg, log=False, now=None, bad=()):
     """Problems in timeouts_min (empty = none): missing, not positive, or shorter than dev (all from quest_runner), or shorter than a lower grade.
     log=True logs each problem once, under a lock. The basic check shares its marker file with quest_runner.advance_all, so a text is not
-    logged twice; the check of the order has its own, so that the two do not overwrite each other."""
+    logged twice; the order and bad (values that scheduler_config.read replaced) have their own, so that they do not overwrite each other."""
     sys.path.insert(0, HERE)
     import quest_runner
     try:
         base = quest_runner.timeout_problems(cfg)
         extra = order_problems(cfg, base)
-        probs = base + extra
+        probs = [*bad, *base, *extra]
     except Exception as e:                       # a broken check must not stop the settings
         probs, log = [f'config check failed: {type(e).__name__}: {e}'], False
     LAST_CONFIG_PROBLEMS[:] = probs
     if log:
         try:                                     # state folder not writable: return the problems anyway
-            _warn_once('config-warning.txt', base, now)
-            _warn_once('config-warning-order.txt', extra, now)
+            for mark, found in (('-values', bad), ('', base), ('-order', extra)):
+                _warn_once(f'config-warning{mark}.txt', found, now)
         except OSError:
             pass
     return probs
@@ -752,9 +756,9 @@ FINAL_STEPS = ('final', CPU_FINAL)
 
 
 def slot_step(run):
-    """The step that counts for slots: BLOCKED_STEP when blocked or waiting for a fix of main, CPU_FINAL for a check by command."""
+    """The step that counts for slots: BLOCKED_STEP when blocked or waiting for a fix of main or the project's folder, CPU_FINAL for a check by command."""
     run = run or {}
-    step = resume.BLOCKED_STEP if run.get('blocked_by') or run.get('refresh_wait') else owner_wait.step(run)
+    step = resume.BLOCKED_STEP if run.get('blocked_by') or run.get('refresh_wait') or run.get('folder_wait', 0) == run.get('step') else owner_wait.step(run)
     return CPU_FINAL if step == 'final' and run.get('final_mode') == 'cmd' else step
 
 
@@ -863,7 +867,7 @@ def _stale_mark(vendor, windows, now):
     except (OSError, ValueError):
         d = {}
     new = {k: v for k, v in d.items() if not k.startswith(f'{vendor} ')}
-    new.update({f'{vendor} {w}': d.get(f'{vendor} {w}') or {'since': now} for w in windows})
+    new.update({k: {**(v if (v := d.get(k)) and not stale_over(v, now) else {'since': now}), 'seen': now} for k in (f'{vendor} {w}' for w in windows)})
     if new != d:
         _write_json(path, new)
 
@@ -884,9 +888,10 @@ def stale_watch(now, deliver=None):
     path, acts, deliver = _state('quota-stale.json'), [], deliver or notify_owner
     try:
         with open(path) as f:
-            d = json.load(f)
+            old = json.load(f)
+        d = still_stale(old)
         for k, v in d.items():
-            if v.get('noted') or now - v['since'] <= STALE_NOTE_S or now - (v.get('tried') or 0) < REFRESH_EVERY_S:
+            if v.get('noted') or stale_over(v, now) or now - v['since'] <= STALE_NOTE_S or now - (v.get('tried') or 0) < REFRESH_EVERY_S:
                 continue
             text = (f'Nothing can start on {k}: its quota reading has been too old for {int(now - v["since"]) // 60} min '
                     f'and the on-demand refresh did not fix it. Check the usage reader for this vendor.')
@@ -896,7 +901,7 @@ def stale_watch(now, deliver=None):
                 v['noted'] = now
             acts.append({'id': None, 'action': 'owner_note', 'step': 'quota-stale',
                          'reason': f'{text} ({"sent to the owner" if ok else f"not delivered: {why}; retrying"})'})
-        acts and _write_json(path, d)
+        (acts or d != old) and _write_json(path, d)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return acts
@@ -991,7 +996,7 @@ def queue_reasons(snap, cfg, tasks, held=None):
 
 
 def adoptable(tasks, busy, rows=None, states=None):
-    """Finished branches in dispatch.jsonl to adopt: [(task, wt, to, model)]. Not those done, with a state file, or with nothing new for main."""
+    """Finished branches in dispatch.jsonl to adopt: [(task, wt, to, model)]. Not those done or paused, with a state file, or with nothing new for main."""
     import quest_runner
     if rows is None:
         try:
@@ -1008,9 +1013,9 @@ def adoptable(tasks, busy, rows=None, states=None):
             continue
         wt, qid = r.get('worktree'), r.get('request')
         if (r.get('from') != 'avalon-request' or r.get('mode') != 'work' or r.get('exit') != 0 or not wt or qid not in tasks
-                or qid in seen or qid in busy or tasks[qid].get('status') == 'done' or quest_runner.seen(qid)):
+                or qid in seen or qid in busy or halted(tasks[qid]) or quest_runner.seen(qid)):
             continue
-        if states is not None and any(states.get(a) not in MERGED for a in _list(tasks[qid].get('after'))):
+        if states is not None and any(states.get(a) not in MERGED for a in waits_on(tasks[qid], tasks)):
             continue                                # the card before is not merged: wait, as for a start
         ahead = quest_runner._git('rev-list', '--count', f'main..avalon/{wt}')
         if ahead and ahead.strip().isdigit() and int(ahead) > 0:
@@ -1255,7 +1260,7 @@ def _check_resumed_scope(runner, tasks, now):
             why, files = runner.scope_check(st, [allowed] if isinstance(allowed, str) else allowed)
         else:
             why, files = 'no worktree to check', []
-        if why or runner._locked(files):
+        if why or runner._locked(files, st, tasks[qid]):
             acts.append(runner.park(st, 'scope check failed: ' + (why or 'files in a locked area'), now, cause='guard'))
     return acts
 
@@ -1263,15 +1268,17 @@ def _check_resumed_scope(runner, tasks, now):
 def tick(now=None):
     """One tick: move the running cards on, then start one card if decide and the gates allow it. Returns the actions; none with scheduler.off."""
     if os.path.exists(_state('scheduler.off')):
-        return []
+        return sleep_gap.paused(now or time.time())
     os.makedirs(_state(''), exist_ok=True)
-    with open(_state('scheduler.lock'), 'a') as lk:
+    with open(_state('scheduler.lock'), 'a') as lk, tick_log.TickLog(_state('scheduler-actions.jsonl'), _append) as log:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return []                               # the last tick still runs
         sys.path.insert(0, HERE)
         import quest_runner
+        from steps.chain import remember
+        tick_log.load_late()                        # before a merge or revert of this tick changes the files
         try:
             sys.path.insert(0, f'{CORE}/skills/dispatch')
             import activity
@@ -1284,7 +1291,7 @@ def tick(now=None):
         except (OSError, ValueError) as e:
             print(f'could not reconcile reopened cards: {e}', file=sys.stderr)
         snap = build_snapshot(now)
-        acts = _check_resumed_scope(quest_runner, tasks, snap['now'])
+        acts = log.begin(sleep_gap.tick(snap['now']) + _check_resumed_scope(quest_runner, tasks, snap['now']), snap['now'])
         with resume.rooms(quest_runner, snap, cfg, tasks):    # blocked cards return only to a free slot
             acts += quest_runner.advance_all(tasks, cfg, snap['quota_ok'], snap['now'])
         acts += __import__('site_restart').tick(quest_runner, cfg, snap['now'])   # before the chain step: a failed restart takes merges back
@@ -1341,10 +1348,12 @@ def tick(now=None):
                 q['state'] = 'running'
         states = {q['id']: q['state'] for q in _quests(tasks.values())}
         states.update({q['id']: q['state'] for q in snap['quests']})
-        for t, wt, to, model in adoptable(tasks, busy, states=states):          # finished branches need a slot too
+        for t, wt, to, model in not_halted(adoptable(tasks, busy, states=states), tasks, snap):     # finished branches need a slot too
             if live_slots(snap['running'], steps, tasks, joining=t) >= slot_cap(cfg, t.get('priority') or 'P2', 'wip_live'):
                 continue                            # no slot; a later one may share the slot of its chain
-            acts.append(quest_runner.adopt(t, wt, cfg, snap['now'], agent=to, model=model))
+            if not (act := adopt_locked((t, wt, to, model), tasks, snap, cfg)):
+                continue                            # paused or closed a moment ago
+            acts.append(act)
             busy = busy | {t['id']}
             snap['running'].append({'id': t['id'], 'chain': t.get('chain')})
             for q in snap['quests']:
@@ -1367,7 +1376,7 @@ def tick(now=None):
             goals_plan.tick(tasks.values(), snap['now'], backlog=BACKLOG)
         except Exception as e:
             print(f'goal tick failed: {e}', file=sys.stderr)
-        dual = _dual(cfg, snap['now'])              # only writes down differences
+        log.dual = dual = _dual(cfg, snap['now'])   # only writes down differences
         for _ in range(len(by_id) + 1):   # each pass skips or ends one card, or ends the search
             d = decide(snap, cfg)
             qid = d['quest_id']
@@ -1401,6 +1410,7 @@ def tick(now=None):
                     if fb := FALLBACK.pop(qid, None):      # a stand-in for this start only
                         t = quest_runner.card_for_start(t, fb)
                     acts.append(quest_runner.start(t, cfg, snap['now']))
+                    remember(qid, tasks)
                     if fb:
                         acts[-1]['reason'] = f'{acts[-1].get("reason") or "started"}; built by {fb[0]} because {fb[2]}'
                     started.append((qid, acts[-1].get('step') or 'build'))
@@ -1422,9 +1432,9 @@ def tick(now=None):
                                                              and q['id'] not in started_ids | gone]), cfg, tasks, verdicts))
         except Exception as e:
             print(f'queue reasons failed: {e}', file=sys.stderr)
-        from rules import queued                    # blocked_by of the queued cards (docs/blocked-queue.md)
+        # blocked_by of the queued cards (docs/blocked-queue.md); cards started by hand are in running too
         active = {i for i, _ in started} | {q['id'] for q in snap['quests'] if q['state'] in ('running', 'merged', 'children')}
-        queued.tick_marks(verdicts, active, snap['now'], snap['running'], _state(''))   # cards started by hand are in running too
+        queued.tick_marks(verdicts, active, snap['now'], snap['running'], _state(''))
         try:
             log_blocked(verdicts, snap['now'])
         except OSError as e:
@@ -1440,17 +1450,7 @@ def tick(now=None):
             acts += __import__('observability').warnings(snap['now'])
         except Exception as e:
             print(f'observability check failed: {e}', file=sys.stderr)
-        ts = time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(snap['now']))
-        phash = dual.policy_hash() if dual else 'unknown'
-        for a in acts:
-            if a.get('action') in quest_runner.CAUSED_ACTIONS and a.get('cause') not in quest_runner.CAUSES:
-                a['cause'], a['summary'] = quest_runner.failure_cause(a.get('reason'))   # rescues and late reviews get a cause too
-            _append(_state('scheduler-actions.jsonl'), {'ts': ts, 'id': a.get('id'), 'action': a.get('action'),
-                                                        'step': a.get('step'), 'reason': a.get('reason'),
-                                                        'policy_hash': phash,
-                                                        **{k: a[k] for k in ('actor', 'why', 'option', 'children') if a.get(k)},
-                                                        **({'cause': a['cause'], 'summary': a.get('summary')}
-                                                           if 'cause' in a else {})})
+        log.write()
         try:                                        # metrics (off by default): written as one file at the end of the tick
             obs = __import__('observability')
             if obs.metrics_enabled():

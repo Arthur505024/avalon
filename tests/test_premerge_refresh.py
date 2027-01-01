@@ -21,6 +21,7 @@ def git(cwd, *args):
 
 class Refresh(unittest.TestCase):
     def setUp(self):
+        _util.hub_folder(self)
         shutil.rmtree(os.path.expanduser(paths.DEFAULTS['STATE']), ignore_errors=True)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
@@ -41,7 +42,8 @@ class Refresh(unittest.TestCase):
         def run(cmd, **kw):
             if cmd[0] == qr.DISPATCH:                # stand-in for `dispatch wt merge`: merges the branch into main
                 self.merges += 1
-                return real_run(['git', '-C', self.repo, 'merge', '-q', '--no-ff', '-m', f'Merge avalon/{WT}', f'avalon/{WT}'], **kw)
+                branch = f'avalon/{WT}'
+                return real_run(['git', '-C', self.repo, 'merge', '-q', '--no-ff', '-m', f"Merge branch '{branch}'", branch], **kw)
             return real_run(cmd, **kw)
 
         def popen(args, **kw):
@@ -96,6 +98,7 @@ class Refresh(unittest.TestCase):
         a = self.step()
         self.assertEqual((a['action'], a['step']), ('merge', 'verify'))
         self.assertEqual(self.merges, 1)
+        self.assertEqual(qr.load('t1')['merge_sha'], git(self.repo, 'rev-parse', 'HEAD'))
         self.assertTrue(os.path.exists(os.path.join(self.repo, 'b.txt')))
 
     def test_second_lag_in_same_round_merges_directly(self):

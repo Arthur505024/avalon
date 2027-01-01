@@ -26,7 +26,7 @@ The column "Shipped" is the value in the file that comes with Avalon. If you del
 | `live_priorities` | not there | `["P0", "P1"]` | Priorities that start. Add `"P2"` to let `P2` cards start |
 | `live_grades` | `["simple", "dev", "heavy"]` | `["simple"]` | Grades that start |
 | `cpu_slots` | `"auto"` | `"auto"` | Test suites at once on this machine. `"auto"` is the number of CPU cores minus one, at least 1 ([Test slot](../test-slot.md)) |
-| `cpu_starve_min` | 30 | 30 | After this many minutes, a waiting test run goes to the front of the queue |
+| `cpu_starve_min` | 30 | 30 | After this many minutes, a waiting test run goes before the other test runs, but never before a merge or the tests on `main` ([Who is first](../test-slot.md#who-is-first)) |
 | `psi_cpu_max` | 20 | 20 | No card starts while work waits for the CPU at least this many percent of the time (Linux pressure reading, 10-second average) |
 | `psi_mem_max` | 10 | 10 | The same for memory |
 | `load_per_cpu_max` | not there | 1.0 | Used instead of the two above where the system has no pressure reading, such as macOS: the 1-minute load for each CPU core |
@@ -73,7 +73,7 @@ Section `gate`. The meaning of each value: [Quota gate](../quota-gate.md).
 | `gate.est_5h` | `simple` 2, `dev` 6, `heavy` 15, `long` 30 | the same | First guess of what a card costs, in percent of the 5-hour window |
 | `gate.min_samples` | 5 | 5 | Measurements needed before the measured cost replaces the guess |
 | `gate.quantile` | 0.8 | 0.8 | Which measured cost is used: 0.8 means that 80 percent of the cards cost less |
-| `gate.fixed_floor_week` | not there | none | A fixed share of one vendor's week that is kept until a date |
+| `gate.fixed_floor_week` | not there | none | A fixed share of one vendor's week that is kept until a date: `{"claude": {"pct": 25, "until": "2030-01-01T00:00+00:00"}}`. `until` needs the offset from UTC |
 | `gate.fresh_s` | not there | 1800 seconds | How old a quota reading may be |
 
 ## Review
@@ -111,4 +111,7 @@ Section `gate`. The meaning of each value: [Quota gate](../quota-gate.md).
 | `k.*` | | Values for the estimate of how much quota an amount of work uses. The code is `orchestration/quest_k.py` |
 | `auto_close_h`, `wait_on_owner_h`, `tick_s` | 24, 12, 30 | **No effect.** No program reads them. The timer runs the scheduler once a minute |
 
-If the file is not valid JSON, the scheduler stops with an error on every tick until you correct it.
+## When something in the file is wrong
+
+The scheduler goes on. For a value of the wrong type, such as `"wip": "3"`, it uses the value of the committed file (`git show HEAD:orchestration/scheduler.json`), or the value in the column "Without the key" when there is none. If the file is not valid JSON, it uses
+the whole committed file. The log gets one `config-warning` that names the key, and `avalon doctor` shows the same text until you correct the file.

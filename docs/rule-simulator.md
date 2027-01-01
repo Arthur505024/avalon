@@ -16,6 +16,39 @@ python3 -m sim calibrate
 This plays the last week with the present rules and compares it with what really happened. `calibrated` means that three numbers are within 20 percent: merged cards a day, the median time from start to end, and parks for each start. If it says `not calibrated`, do not believe the other commands.
 `--explain` shows, card by card, where the simulation lost time.
 
+## Replay whole weeks
+
+```sh
+python3 -m sim weeks                                            # every whole week of your records
+python3 -m sim weeks --weeks 2026-12-08,2026-12-10 --seeds 5    # weeks that start on these days
+python3 -m sim weeks --weeks 2026-12-10 --off resync            # the same week without one step
+python3 -m sim weeks --weeks 2026-12-10 --set wip_live=3 --set wip=3
+```
+
+`calibrate`, `compare` and `ablate` only play build, test, review and deploy. `weeks` plays every step: also the test that is repeated after `main` was synced into the branch, the merge and the check on `main`, parked cards that a rescue brings back, and the hours until the owner answers.
+
+For each week you see the real and the simulated number of finished quests, the difference in percent, and a verdict.
+
+**The limits.** A week is `calibrated` only when all five numbers, averaged over the repeats, are within 20 percent of what happened:
+
+| Number | What it is |
+|---|---|
+| `finished` | Quests completed inside the 7 days, including reports and quests closed after a manual merge |
+| `merged_per_day` | Merge events inside the 7 days, divided by 7. A quest can merge more than once |
+| `run_p50_s` | The median time from start to merge |
+| `live_mean` | Running slots in use, on average |
+| `test_busy` | The share of the test slots' time that a suite used. Counted with the slots of that day. A check that reused a result, or ran on GitHub, uses none |
+
+Every other week says `OUTSIDE THE LIMITS, not a forecast`. Use it to compare two rules, never to say how many cards the next week will finish. A run with `--off`, `--set` or `--test-slots` is a what-if and gets no verdict. Waiting times are shown but not judged. If they are off, the output says so.
+
+[Rule proposals](settings/rules.md) never use these weeks: `weeks` writes no result file, and a proposal needs one to pass. The command only reads: it does not even create or migrate your settings.
+
+- **What comes from the week itself:** the cards, their priority and files, when they were released, the working seconds of each step, and a quota reset that the owner pressed early.
+- **A quest that is still open in your records** never finishes in the simulation. If it was parked and never came back, it stays parked.
+- **What comes only from before the week:** how long rescues and answers take, merge time, the quota at the start, and how much quota the owner uses outside the cards.
+- **Which rules apply:** the ones of that time, from `design/proposals/rule-engine/rule-history.json` or `--history FILE`. Without that file the command says so and uses today's rules. If the file ends with other values than your `scheduler.json`, the command names them. Add a row when a change alters who may start, who holds a slot, or how many tests run at once.
+- **The largest known error** is the owner's own use of the quota, which changes much from week to week.
+
 ## Compare
 
 ```sh

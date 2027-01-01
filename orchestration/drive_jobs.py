@@ -2,7 +2,7 @@
 """avalon/jobs and results on Google Drive: write work orders for the Gemini web app and take in the replies as data.
 A reply is only stored and hashed, and its card gets a pointer (drive_results); the text never reaches a shell, a model or eval.
 Commands: new research --question-file F --context system,live [--card ID] | poll | list | tick"""
-import argparse, contextlib, datetime, fcntl, hashlib, json, os, re, sys, time
+import argparse, contextlib, datetime, fcntl, hashlib, importlib, json, os, re, sys, time
 
 import drive, drive_context, secretscan, spend_origin
 import paths
@@ -250,13 +250,15 @@ def tick(now=None):
     now = now or time.time()
     if os.path.exists(OFF_FILE) or not drive.available()[0]:
         return {'ran': False}
-    import drive_model_weekly
     drive_context.push(now)
     poll(now)
     mw = None
     if datetime.datetime.fromtimestamp(now, TZ).weekday() == 0:
         try:
-            mw = drive_model_weekly.create(now)
+            mw = importlib.import_module('drive_model_weekly').create(now)
+        except ModuleNotFoundError as e:                # 公開版沒有每週模型工作單:其他兩步照常
+            if e.name != 'drive_model_weekly':          # 模組在、它要用的東西缺了:照樣報錯
+                raise
         except PermissionError as e:                    # the spending gate said no; it is in drive.log
             mw = {'refused': str(e)}
     return {'ran': True, 'mw': mw}

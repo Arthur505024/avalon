@@ -25,8 +25,9 @@ SITE_PLUGIN = 'web-ui'      # the site itself; serving it at all means it is ena
 ROUTES = [('/#map', 'hub-web/index.html'),      # the hand-drawn host Map on the home page
           ('/vault*', 'hub-web/vault.html'), ('/api/vault', 'hub-web/avalon/vault_glue.py'), ('/screen*', 'hub-web/screen.html'),
           ('/design*', 'design/preview'),       # prototypes are read straight from design/
-          ('/talk*', 'hub-web/talk.html'), ('/grail*', 'hub-web/goals.html'), ('/quests*', 'hub-web/quest.html'), ('/api/v1/*', 'hub-web/avalon/api_v1.py')] + [
-          (r, 'backlog/tasks.json') for r in ('/api/quest-board', '/api/quest/*', '/api/quest-sky', '/api/quest-request/*', '/api/rule-engine')]
+          ('/talk*', 'hub-web/talk.html'), ('/grail*', 'hub-web/goals.html'), ('/quests*', 'hub-web/quest.html'), ('/api/v1/*', 'hub-web/avalon/api_v1.py'),
+          ('/next/*', 'hub-web/avalon/ui_routes.py')] + [
+          (r, 'backlog/tasks.json') for r in ('/api/quest-board', '/api/quest/*', '/api/quest-sky', '/api/quest-request/*', '/api/rule-engine', '/api/ui/*')]
 ACTION_FILES = {'vault': 'hub-web/avalon/vault_glue.py', 'screen': 'hub-web/screen.html', 'improve': 'orchestration/improve.py'}
 OPTIONAL_STATE = {'improve': 'orchestration/improve.py', 'reboot': 'orchestration/reboot.py'}     # /api/state part → module; left out when the tree has no such file
 # Home page parts that are private: placeholders shown instead in the public edition (others are just removed)
@@ -64,9 +65,15 @@ HAS_NOTIFY = present('skills/notify/notify')
 INSTALLED = PUBLIC and not present('hub-web/index.html')
 
 
+def runs_background(port, test_mode):
+    """Only the real site sweeps in the background (log rotation, idle goal talks, alerts), never a second copy started for a test or the demo.
+    The maintainer's own site is on 8790; an installed copy may use any port (install.sh --port)."""
+    return not test_mode and not DEMO and (port == 8790 or INSTALLED)
+
+
 def board_hidden(user):
-    """The board needs a sign-in. An installed public site has none yet, so there the holder of the local token (a file only the installer
-    can read) may read it; every write stays refused."""
+    """The board needs a sign-in (`avalon open`). At an installed public site the holder of the local token (a file only the installer can read)
+    may read it too, without one; every write stays refused."""
     return user == 'local' and not INSTALLED
 
 
@@ -194,8 +201,11 @@ _groups = None  # (is default, class, compiled patterns) per group of file-owner
 
 
 def file_class(rel):
-    """Class of a repo path, same rules as tests/test_file_owners.py (explicit groups first, then defaults)."""
+    """Class of a repo path: explicit groups first, then defaults. A path that is not in this tree is private: the list in the public
+    repository has only the public groups, so the path of a file that was left out can match a default one."""
     global _groups
+    if not present(rel):
+        return 'private'
     if _groups is None:
         with open(os.path.join(SRC, 'orchestration', 'file-owners.json'), encoding='utf-8') as f:
             _groups = [(bool(g.get('default')), g['class'], [_glob_re(p) for p in g['patterns']]) for g in json.load(f)['groups']]
@@ -279,7 +289,7 @@ def doc_ok(doc_id):
 
 
 _MARK = re.compile(r'(?:<!--|/\*)private:(\w*)(?:-->|\*/).*?(?:<!--|/\*)/private:\1(?:-->|\*/)', re.S)
-_LINK = re.compile(r'<a\b[^>]*\bhref="([/#][^"?]*)"[^>]*>.*?</a>', re.S)
+_LINK = re.compile(r'<a\b[^>]*\bhref="(/[^"?]*|#(?!goal/)[^"?]+)"[^>]*>.*?</a>', re.S)      # "#" and "#goal/…" stay: places on the Grail page itself
 
 
 def page(body):

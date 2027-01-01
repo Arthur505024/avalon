@@ -1,6 +1,6 @@
 # Use with a team
 
-Status: **planned**. Avalon is made for one person on one machine today. There are no accounts for several people, no roles, and no browser sign-in for a local install.
+Status: **planned**. Avalon is made for one person on one machine today. There are no accounts for several people, and no roles. [`avalon open`](install.md#good-to-know) signs in one owner on the same machine.
 
 This page says what is meant to be allowed, and what Avalon already refuses.
 

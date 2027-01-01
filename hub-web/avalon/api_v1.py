@@ -4,6 +4,7 @@ import hashlib, json, os, re
 
 from avalon import api_tokens
 from avalon.config import BACKLOG, STATE_DIR
+import board_view
 import config_store
 import goals as goal_store
 import goals_files as goal_files
@@ -16,7 +17,7 @@ import secretscan
 
 FIELDS = quest_submit.CARD_FIELDS         # the same dicts requests.submit and the CLI use (name -> (type, who)); never a copy
 CONTRACT = quest_submit.CONTRACT_FIELDS
-_err = lambda path, message, hint: {'path': path, 'message': message, 'hint': hint}  # noqa: E731
+_err = lambda path, message, hint, values=None: {'path': path, 'message': message, 'hint': hint, **({'values': values} if values else {})}  # noqa: E731
 
 
 def _check(body):
@@ -37,7 +38,7 @@ def _check(body):
     if c is not None:
         mdl = c.get('max_diff_lines', 1)
         rules += [(not isinstance(c.get('done_when'), str) or not c['done_when'].strip(), 'contract.done_when', 'is required', 'Write checkable sentence(s) a reviewer can judge the work against.'),
-                  (c.get('verify') not in tests, 'contract.verify', "must be the project's configured test command", f'Use one of: {", ".join(map(str, tests))}'),
+                  (c.get('verify') not in tests, 'contract.verify', "must be the project's configured test command", f'Use one of: {", ".join(map(str, tests))}', [t for t in tests if t]),
                   (type(mdl) is not int or mdl < 1, 'contract.max_diff_lines', 'must be a positive integer', 'Leave it out for the default by grade.')]
         rules += [(CONTRACT[k][1] == 'owner', f'contract.{k}', 'cannot be requested through the API', 'Remove it; the owner sets it.') for k in c if k in CONTRACT]
         rules += [(CONTRACT[k][1] != 'owner' and not quest_submit.type_ok(CONTRACT[k][0], v), f'contract.{k}', f'must be a JSON {CONTRACT[k][0]}',
@@ -64,19 +65,25 @@ def create(ctx, body, token, dry=False):
     """dry: ?dry_run=1 runs every check and limit below, then stops before writing or counting anything."""
     if not isinstance(body, dict):
         return 400, {'error': 'malformed_json', 'message': 'Send a JSON object (at most 64 KB).'}
+    # A client cannot ask which projects its token has, so the answers it gets before anything is created name them (the client kit picks from these).
+    own = {'projects': sorted(token['projects'])} if token else {}
+    unnamed = {} if body.get('project') else own
+    # Before the rules: their hints name the test command of the project, and whether it exists. Without paths, refusal() judges the project only.
+    if why := api_tokens.refusal({'project': str(body.get('project') or projects.DEFAULT), 'contract': {'allowed_paths': []}}, token):
+        return 403, {'error': 'not_allowed', 'message': why, **own}
     if errs := _check(body):
-        return 422, {'error': 'invalid_request', 'message': 'The quest breaks a rule; fix each path and send again.', 'errors': errs}
+        return 422, {'error': 'invalid_request', 'message': 'The quest breaks a rule; fix each path and send again.', 'errors': errs, **unnamed}
     if why := api_tokens.refusal(body, token):
-        return 403, {'error': 'not_allowed', 'message': why}
+        return 403, {'error': 'not_allowed', 'message': why, **own}
     c, digest = body['contract'], hashlib.sha256(json.dumps([body, token and token['id']], sort_keys=True).encode()).hexdigest()
     with api_tokens.creating(ctx.get('tokens', api_tokens.STORE)):      # check, write and count as one step: the server is threaded
         old = quest_submit._read(quest_submit._path(body['request_id'], ctx.get('requests_dir')))
         if old is not None and (old.get('api') or {}).get('digest') != digest:
-            return 409, {'error': 'request_id_conflict', 'message': 'This request_id was used with different content; pick a new one.'}
+            return 409, {'error': 'request_id_conflict', 'message': 'This request_id was used with different content; pick a new one.', **unnamed}
         if token and old is None and api_tokens.quests_today(token['id'], ctx.get('tokens', api_tokens.STORE)) >= token['per_day']:
-            return 429, {'error': 'daily_cap', 'message': f'At most {token["per_day"]} quests a day per token.'}
+            return 429, {'error': 'daily_cap', 'message': f'At most {token["per_day"]} quests a day per token.', **unnamed}
         if dry:
-            return 200, {'dry_run': True, 'would_create': {'title': body['title'].strip(), 'status': 'queued'}}
+            return 200, {'dry_run': True, 'would_create': {'title': body['title'].strip(), 'status': 'queued'}, **(unnamed if token and len(token['projects']) > 1 else {})}
         api = {'source': 'api', 'token': token['id'] if token else None, 'trust': 'outside' if token else 'owner', 'digest': digest}
         try:                                                            # a rule submit() alone enforces is still a 422, never a 500
             rec = quest_submit.submit(body['request_id'], body['title'].strip(), body.get('note') or '', f'api:{api["token"] or "owner"}', state_dir=ctx.get('requests_dir'),
@@ -119,6 +126,8 @@ def _waiting(run, task, status):
         return BLOCKED['quota']
     if run.get('refresh_wait'):
         return 'Waiting for the main branch to be fixed'
+    if run.get('folder_wait') and run['folder_wait'] == run.get('step'):
+        return "Waiting for the project's folder: its target branch must be checked out, without uncommitted changes"
     if not run.get('pid') and (run.get('cpu_wait') is not None or run.get('tt_wait') is not None):
         return 'Waiting for the test slot'
     return 'Waiting for its turn in the queue' if status == 'queued' else None
@@ -167,8 +176,6 @@ ASK = {'deploy': 'This change is merged and tested. Should it go live?', 'live':
        'owner': 'This work waits for your confirmation. Is it done?', 'paused': 'This card is paused. Should it continue?',
        'review': 'The second review still asks for changes. Merge now, do one more round, or park it?',
        'child': 'A child of this card was cancelled. How should the card go on?', 'approval': 'This card needs your approval. What should happen next?', 'parked': 'This card is parked and waits for you. What should happen next?'}
-REVIEW_CHOICES = (('merge', 'merges_with_followups'), ('round', 'one_more_round'), ('park', 'parks_card'))   # steps/review.py OWNER_CHOICES; no answer = round
-APPROVAL = {'hand_to_system': 'finds_alternative', 'snooze': 'asks_again_tomorrow', 'dismiss': 'card_closed'}   # decisions.py: the site's decision card
 
 
 def _question(task, wait, options):
@@ -181,43 +188,17 @@ def _question(task, wait, options):
     return f'{ASK[kind]} Reason: {said}' if said else ASK[kind]
 
 
-def _approval(task, deferrals, now):
-    """Options of the site's decision card for a card that needs the owner's approval (needs_arthur); [] when there is none or it is snoozed."""
-    import quest_board
-    from avalon import decisions
-    card = next(iter(decisions.build([], [task], [], deferrals, now)), None)
-    if not card and not quest_board._owner_decision(task, deferrals, now):
-        return []
-    codes = [o['act'] for o in (card or {}).get('options') or []] or list(APPROVAL)       # no written card yet: its fallback choices
-    best = codes[card['recommended']['index']] if card and card.get('recommended') else 'snooze'
-    return [{'id': c, 'code': c, 'consequence': APPROVAL.get(c, 'marks_confirmed'), 'default': c == best} for c in codes]
-
-
 def owner_decisions(ctx):
     """GET /api/v1/owner-decisions: the cards waiting for the owner, with the options the site offers. Read only: answers go through the site."""
     import time
-    import quest_board, quest_options, quest_runner, scheduler  # noqa: E401,F401  (quest_runner before steps.review: they import each other)
-    from steps import review
-    state, now, out = ctx.get('state_dir', STATE_DIR), ctx.get('now') or time.time(), []
-    data, deferrals = (quest_detail._read_json(p) or {} for p in (ctx.get('backlog', BACKLOG), os.path.join(state, 'decision-deferrals.json')))
-    tasks, cfg = {t['id']: t for t in data.get('tasks') or [] if isinstance(t, dict) and t.get('id')}, quest_options._cfg()
-    for qid, task in tasks.items():
-        if task.get('status') == 'done' and scheduler._quest_state(task) != 'awaiting_confirmation':
-            continue                      # finished cards still offer Confirm on their own page, but nothing waits for it
-        run, offered = quest_detail._run(state, qid)[1] or {}, quest_options.for_card(qid, state, task, tasks, cfg)
-        wait, opts = offered['waiting_for'], offered['options']
-        if wait and wait['kind'] == 'owner':          # open exactly as long as review.answer_owner takes an answer
-            if review._owner_answer(qid, state) or now - (run.get('owner_since') or 0) >= review._owner_default_hours(cfg) * 3600:
-                continue
-            opts = [{'id': c, 'code': c, 'consequence': why, 'default': c == 'round'} for c, why in REVIEW_CHOICES]
-        elif not wait:
-            wait, opts = {'kind': 'approval'}, _approval(task, deferrals, now)
-        elif not (wait['kind'] == 'confirm' or wait['kind'] == 'paused' and task.get('paused_by') or quest_board._owner_wait(task, run)):
-            continue                      # parked for the system to pick up
-        if opts:
-            out.append({'id': qid, 'title': task.get('title') or qid, 'question': _question(task, wait, opts),
-                        'options': [{k: o[k] for k in ('id', 'code', 'consequence')} for o in opts],
-                        'recommended': next((o['id'] for o in opts if o['default']), None), 'links': {'self': f'/api/v1/quests/{qid}'}})
+    import quest_runner, owner_questions  # noqa: E401,F401  (quest_runner before steps.review: they import each other)
+    from steps import review  # noqa: F401  owner_questions needs it; named here so that the site loads it before it serves (preload.py)
+    from avalon import decisions
+    tasks = board_view.tasks_of(ctx.get('backlog', BACKLOG))
+    out = [{'id': qid, 'title': task.get('title') or qid, 'question': _question(task, wait, opts),
+            'options': [{k: o[k] for k in ('id', 'code', 'consequence')} for o in opts],
+            'recommended': next((o['id'] for o in opts if o['default']), None), 'links': {'self': f'/api/v1/quests/{qid}'}}
+           for qid, task, _, wait, opts in owner_questions.waiting(ctx.get('state_dir', STATE_DIR), tasks, ctx.get('now') or time.time(), decisions.build)]
     return 200, {'decisions': out, 'total': len(out)}
 
 
@@ -260,11 +241,12 @@ def goals_create(ctx, body, token):
 
 def goals_read(ctx, gid):
     try:
-        g, p = goal_store.read(gid)['goal'], _progress(ctx, gid)
+        whole, p = goal_store.read(gid), _progress(ctx, gid)
     except (KeyError, ValueError):
         return 404, {'error': 'not_found', 'message': f'No goal {gid}.'}
-    return 200, dict(_goal(g), progress={'done': p['done'], 'total': p['total']}, waiting=p['waiting'],
-                     milestones=p['milestones'], unassigned=p['unassigned'], switch=goal_store.switch_state(g))
+    g = whole['goal']
+    return 200, dict(_goal(g), progress={'done': p['done'], 'total': p['total']}, waiting=p['waiting'], milestones=p['milestones'],
+                     unassigned=p['unassigned'], switch=goal_store.switch_state(g), **_memory(whole), instructions=whole['instructions'], rev=_revs(whole))
 
 
 def _goal_write(gid, body, token, keys, fn, code=200):
@@ -281,7 +263,8 @@ def _goal_write(gid, body, token, keys, fn, code=200):
     except KeyError:
         return 404, {'error': 'not_found', 'message': f'No goal {gid}.'}
     except config_store.SettingsError as e:
-        errs = [_err(x.get('path') or '(root)', x.get('message') or 'breaks a rule', x.get('hint') or 'See docs/api/goals.md.') for x in e.errors]
+        errs = [dict(_err(x.get('path') or '(root)', x.get('message') or 'breaks a rule', x.get('hint') or 'See docs/api/goals.md.'),
+                     **({'over_budget': x['over_budget']} if 'over_budget' in x else {})) for x in e.errors]
     except ValueError as e:
         errs = [_err('(root)', str(e), 'Rephrase it without secrets.')]
     if errs:
@@ -298,9 +281,41 @@ def _miles(gid):
     return {'milestones': goal_store.read(gid)['milestones']}
 
 
-def _memory(gid):
-    m = goal_store.read(gid)['memory']
+def _memory(whole):
+    m = whole['memory'] if isinstance(whole, dict) else goal_store.read(whole)['memory']     # a goal as read, or its id
     return {k: [dict(e, entry=f'{k}-{i}') for i, e in enumerate(m.get(k, []))] for k in goal_store.MEMORY_KINDS}
+
+
+def _revs(whole):
+    """One mark for each part of a goal that a person edits; it changes with every change of that part, so also when positions moved."""
+    parts = {**{k: whole['memory'].get(k, []) for k in goal_store.MEMORY_KINDS}, 'instructions': whole['instructions']}
+    return {k: hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()[:16] for k, v in parts.items()}
+
+
+def _unchanged(gid, part, b, write):
+    """write(fn, *args) runs a goals.py writer. With `rev` in the body: only while that part is still as it was read, checked and written
+    under the one lock all writers of a goal take. That lock does not nest, so the writer runs without its own."""
+    if 'rev' not in b:
+        return write(lambda fn, *a: fn(*a))
+
+    def run():
+        if _revs(goal_store.read(gid)).get(part) != b['rev']:
+            raise config_store.SettingsError(gid, [_err('rev', 'is not the present one: this was changed after it was read', 'Read the goal again and send its new rev.')])
+        return write(lambda fn, *a: fn.__wrapped__(*a))
+    return goal_store._serial(run)()
+
+
+def _edit_memory(gid, entry, b, who):
+    kind, i = _entry(entry)
+    fields = {k: v for k, v in b.items() if k != 'rev'}
+    undo = _unchanged(gid, kind, b, lambda call: call(goal_store.edit_memory, gid, kind, i, fields, who, f'edit memory {entry}'))
+    return dict(undo=undo, **_memory(gid))
+
+
+def _remove_memory(gid, entry, b, who):
+    kind, i = _entry(entry)
+    undo = _unchanged(gid, kind, b, lambda call: call(goal_store.remove_memory, gid, kind, i, who, f'remove memory {entry}'))
+    return dict(undo=undo, **_memory(gid))
 
 
 def _order(gid, b, who):
@@ -311,8 +326,13 @@ def _order(gid, b, who):
     return _miles(gid)
 
 
-def _settings(gid, b, who):
-    goal_store.patch_settings(gid, b, who, 'change goal settings')
+def _week(ctx, gid, b):
+    """What the goal spent this week, read only for a request that switches it on, and before the writer takes the lock of the goals."""
+    return goal_store.this_week(gid, ctx.get('backlog', BACKLOG), ctx.get('state_dir', STATE_DIR), ctx.get('now')) if b.get('on') is True else None
+
+
+def _settings(ctx, gid, b, who):
+    goal_store.patch_settings(gid, b, who, 'change goal settings', week=_week(ctx, gid, b), now=ctx.get('now'))
     g = goal_store.read(gid)['goal']
     return dict(_goal(g), **{k: g.get(k) for k in goal_store.SETTINGS})
 
@@ -325,12 +345,12 @@ def _add_memory(gid, b, who):
 def _instructions(gid, b, who):
     if not isinstance(b.get('text'), str):
         raise config_store.SettingsError(gid, [_err('text', 'is required: a string', 'Send the whole instructions text; an empty string clears them.')])
-    goal_store.put_instructions(gid, b['text'], who, 'set goal instructions')
+    _unchanged(gid, 'instructions', b, lambda call: call(goal_store.put_instructions, gid, b['text'], who, 'set goal instructions'))
     return {'instructions': b['text'], 'tokens': goal_store.tokens(b['text'])}
 
 
-def _switch(gid, b, who):
-    goal_store.set_switch(gid, b.get('on'), who, b.get('why'))
+def _switch(ctx, gid, b, who):
+    goal_store.set_switch(gid, b.get('on'), who, b.get('why'), week=_week(ctx, gid, b), now=ctx.get('now'))
     return dict(id=gid, **goal_store.switch_state(goal_store.read(gid)['goal']))
 
 
@@ -353,11 +373,11 @@ def goals_switch_all(body, token):
 def _w(name, method, path, fn, keys=None, code=200):
     return {'method': method, 'path': '/api/v1/goals/{id}' + path, 'name': name, 'scope': 'goals:write',
             'fn': lambda ctx, m, b, t: _goal_write(m['id'], {} if b is None and method == 'DELETE' else b, t, keys,
-                                                   lambda body, who: fn(m, body, who), code)}
+                                                   lambda body, who: fn({**m, 'ctx': ctx}, body, who), code)}
 
 
 GOAL_WRITES = [
-    _w('goals.settings', 'PATCH', '', lambda m, b, who: _settings(m['id'], b, who)),
+    _w('goals.settings', 'PATCH', '', lambda m, b, who: _settings(m['ctx'], m['id'], b, who)),
     _w('goals.milestones.add', 'POST', '/milestones', lambda m, b, who: dict(
         index=goal_store.add_milestone(m['id'], b, who, 'add milestone'), **_miles(m['id'])), code=201),
     _w('goals.milestones.edit', 'PATCH', '/milestones/{n}', lambda m, b, who: (
@@ -365,13 +385,11 @@ GOAL_WRITES = [
     _w('goals.milestones.order', 'PUT', '/milestones/order', lambda m, b, who: _order(m['id'], b, who), keys={'order'}),
     _w('goals.memory.add', 'POST', '/memory', lambda m, b, who: _add_memory(m['id'], b, who),
        keys={'kind', 'title', 'words', 'source', 'date'}, code=201),
-    _w('goals.memory.edit', 'PATCH', '/memory/{entry}', lambda m, b, who: dict(
-        undo=goal_store.edit_memory(m['id'], *_entry(m['entry']), b, who, f'edit memory {m["entry"]}'), **_memory(m['id']))),
-    _w('goals.memory.remove', 'DELETE', '/memory/{entry}', lambda m, b, who: dict(
-        undo=goal_store.remove_memory(m['id'], *_entry(m['entry']), who, f'remove memory {m["entry"]}'), **_memory(m['id'])), keys=set()),
+    _w('goals.memory.edit', 'PATCH', '/memory/{entry}', lambda m, b, who: _edit_memory(m['id'], m['entry'], b, who)),
+    _w('goals.memory.remove', 'DELETE', '/memory/{entry}', lambda m, b, who: _remove_memory(m['id'], m['entry'], b, who), keys={'rev'}),
     _w('goals.memory.undo', 'POST', '/memory/undo', lambda m, b, who: (
         goal_store.undo_memory(m['id'], b.get('token'), who, 'undo memory change'), _memory(m['id']))[1], keys={'token'}),
-    _w('goals.instructions', 'PUT', '/instructions', lambda m, b, who: _instructions(m['id'], b, who), keys={'text'}),
+    _w('goals.instructions', 'PUT', '/instructions', lambda m, b, who: _instructions(m['id'], b, who), keys={'text', 'rev'}),
 ]
 
 
@@ -575,7 +593,7 @@ ENDPOINTS = [{'method': 'POST', 'path': '/api/v1/quests', 'name': 'quests.create
              {'method': 'POST', 'path': '/api/v1/goals', 'name': 'goals.create', 'scope': 'goals:write', 'fn': lambda ctx, m, b, t: goals_create(ctx, b, t)},
              {'method': 'PUT', 'path': '/api/v1/goals/switch', 'name': 'goals.switch_all', 'scope': 'goals:write', 'fn': lambda ctx, m, b, t: goals_switch_all(b, t)},
              {'method': 'GET', 'path': '/api/v1/goals/{id}', 'name': 'goals.read', 'scope': 'goals:read', 'fn': lambda ctx, m, b, t: goals_read(ctx, m['id'])}] + GOAL_WRITES + [
-    _w('goals.switch', 'PUT', '/switch', lambda m, b, who: _switch(m['id'], b, who), keys={'on', 'why'})] + FILE_ENDPOINTS + TALK_ENDPOINTS + PLAN_ENDPOINTS
+    _w('goals.switch', 'PUT', '/switch', lambda m, b, who: _switch(m['ctx'], m['id'], b, who), keys={'on', 'why'})] + FILE_ENDPOINTS + TALK_ENDPOINTS + PLAN_ENDPOINTS
 BODY_METHODS = ('POST', 'PATCH', 'PUT', 'DELETE')                       # JSON bodies; GET has none
 ERRORS = ('api_disabled', 'endpoint_disabled', 'not_found', 'malformed_json', 'invalid_request', 'not_allowed', 'request_id_conflict', 'unauthorized',
           'local_token_read_only', 'invalid_token', 'token_expired', 'token_revoked', 'remote_not_allowed', 'insufficient_scope', 'rate_limited', 'daily_cap',

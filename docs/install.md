@@ -10,9 +10,9 @@ The script `install.sh` writes only inside your home folder and never asks for a
 
 You need:
 
-- Linux, WSL2 or macOS. **On macOS no AI tool can write code yet** ([below](#what-works-on-macos)). WSL2 is not tested.
+- Linux, WSL2 or macOS. **On macOS only Claude can write code, in an experimental sandbox** ([below](#what-works-on-macos)). WSL2 is not tested.
 - Git, and Python 3.11 or newer.
-- On Linux: [Bubblewrap](https://github.com/containers/bubblewrap), the program `bwrap`. The script does not check for it. Without it no AI tool can build. If you are not sure that it works, see
+- On Linux: [Bubblewrap](https://github.com/containers/bubblewrap), the program `bwrap`. The script does not check for it. Without it no AI tool can build, and your tests run without a sandbox. If you are not sure that it works, see
   [Troubleshooting](troubleshooting.md#3-doctor-says-fail-sandbox-or-a-card-parks-with-bwrap-or-build-exited-1).
 - One AI tool, installed and signed in. Claude Code is the one that has been tested. The script never installs an AI tool.
 
@@ -37,9 +37,10 @@ Next: [First run](setup.md).
 | Option | Environment variable | Default | What it does |
 |---|---|---|---|
 | `--dry-run` | | off | Prints each action and changes nothing. `+` means "would do", `=` means "already done" |
-| `--dir DIR` | `AVALON_DIR` | `~/.local/share/avalon` | The install folder, called `<dir>` on this page |
-| `--port N` | `AVALON_PORT` | `8790` | Port of the local site. [Read this](#another-port) before you choose another one |
-| `--no-services` | | off | Does not install or start the background services. You [start them by hand](#start-by-hand) |
+| `--dir DIR` | `AVALON_DIR` | the folder of the earlier install, else `~/.local/share/avalon` | The install folder, called `<dir>` on this page |
+| `--port N` | `AVALON_PORT` | the port of the earlier install, else `8790` | Port of the local site. [Another port](#another-port) |
+| `--no-services` | | as in the earlier install, else off | Does not install or start the background services. You [start them by hand](#start-by-hand) |
+| `--services` | | | Installs them after all, when the earlier install has none |
 | `--edge` | | off | Takes the newest `main` instead of the newest release |
 | `--repo URL` | `AVALON_REPO` | the repository the script came from | Where to get the code. Needed when you run the script without a clone |
 | | `AVALON_STATE` | `<dir>/state` | The state folder |
@@ -57,7 +58,7 @@ Next: [First run](setup.md).
    | Service | What it does | How often |
    |---|---|---|
    | `avalon-scheduler` | Starts cards and moves them on | Every minute |
-   | `avalon-usage` | Reads the state and the quota of your AI tools. It does not call a model | Every 10 minutes |
+   | `avalon-usage` | Reads the state and the quota of your AI tools, and keeps the [lists of models](settings/model-matrix.md#first-get-the-list-of-models) up to date. It does not call a model. Once `avalon setup` has fetched the public list from models.dev, it fetches it again once a day | Every 10 minutes |
    | `avalon-quest-events` | The measuring job: records when a card changes its state, from files that Avalon already writes. It calls no model and does not use the network | Every 2 minutes |
    | `avalon-site` | The local site and the API | All the time |
 
@@ -66,11 +67,14 @@ Next: [First run](setup.md).
 
 ## Good to know
 
-- **The site shows `401 unauthorized` in a browser.** There is no browser sign-in for a local install yet. Use the `avalon` command. [Demo mode](demo-mode.md) shows what the board looks like.
-- **Linux: the scheduler looks for AI tools only in `~/.local/bin`, `~/.local/node/bin` and the system folders.** If `claude` is somewhere else, for example under `nvm`, give the service your `PATH`:
+- **See the board: `avalon open`.** It prints a link and, on a desktop, opens it. The link works once, for two minutes, and signs this browser in until you close it, for 30 days at most.
+  A browser that is not signed in gets a page that says the same. `avalon open --revoke` ends all sessions. [What protects this](security-model.md#the-site).
+- **You installed or moved an AI tool or another Python later, for example with a new Node version under `nvm`?** Run the script [again](#install-again-or-update). The services remember the folders where
+  it found your tools. In WSL, folders on a Windows disk (`/mnt/c`, or where `wsl.conf` puts it) are left out. If the scheduler still does not find `claude`:
   [Troubleshooting](troubleshooting.md#5-waiting-for-claude-quota-until--although-there-is-quota-left).
-- **You installed an AI tool later?** Run the script [again](#install-again-or-update). The usage service remembers the folders where it found your tools.
-- With another port, check it with `avalon doctor`, which reads the port from the service.
+- **macOS: the four services look for programs in the folders where your terminal found `python3`, `claude`, `codex`, `agy` and `node`**, in this order, and in Avalon's own Python environment last. A test such as `python3 -m pytest` so gets
+  the packages of the Python that your terminal uses. Run the script in a terminal in which `python3` is the one you want, not in one where the virtual environment of a single project is active.
+- With another port, check it with `avalon doctor`, which reads the port from the service, or from `~/.config/avalon/site-port` if you installed without services.
 
 ## Start by hand
 
@@ -83,12 +87,34 @@ while :; do HUB_WEB_PORT=8790 <dir>/venv/bin/python3 <dir>/core/orchestration/sc
 while :; do <dir>/venv/bin/python3 <dir>/core/orchestration/quest_events.py sync; sleep 120; done
 ```
 
-They are the site, the quota refresh, the scheduler and the measuring job. Cards need the second and the third. If you use another port, change both numbers and run `avalon doctor --port N`.
+They are the site, the quota refresh, the scheduler and the measuring job. Cards need the second and the third. If you use another port, change both numbers and give `--port N` to `avalon doctor` and `avalon open`.
 
 ## Another port
 
-**On any other port than 8790 the site does not do its background work.** The pages work, but nothing trims the log files of the site, removes old uploads, closes goal talks that were left idle, or
-repeats the hourly check of your sign-ins. The scheduler is not affected. Keep 8790 if it is free.
+An installed site does its background work, such as trimming its log files and closing goal talks that were left idle, on any port.
+If you start Avalon [by hand](#start-by-hand), change the port there too.
+
+## Company proxy or certificates on macOS
+
+macOS gives a background service none of the settings of your terminal. When the script runs in a terminal that has any of these variables, it writes them into the scheduler, usage and site services:
+
+- `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, also in lower case
+- `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CLAUDE_CODE_CERT_STORE`
+
+It prints their names, never their values, and only you can read the service files. Two kinds are left out, and the script says which: a proxy address with a user name or password in it, and a certificate file that does not exist.
+With a proxy, the script adds `127.0.0.1` and `localhost` to the `NO_PROXY` of the services when they are not in it, and says so. Calls inside your Mac, such as the health check of the site with its local token, then never go to the proxy.
+
+- **To change a value,** set it in the terminal and run the script [again](#install-again-or-update).
+- **A variable that is missing in that terminal is kept** as it was, and the script names it. So is a proxy address with a user name or password that you put into a service file by hand,
+  and a certificate file that is not there at the moment, for example on a disk that is not mounted.
+- **To remove one,** open a terminal without it, delete the three service files and run the script with your port:
+
+  ```sh
+  cd ~/Library/LaunchAgents && rm dev.avalon.scheduler.plist dev.avalon.usage.plist dev.avalon.site.plist
+  sh ~/.local/share/avalon/core/install.sh --services --port 8790
+  ```
+
+On Linux the script writes none of them.
 
 ## Install again, or update
 
@@ -96,8 +122,19 @@ repeats the hourly check of your sign-ins. The scheduler is not affected. Keep 8
 sh ~/.local/share/avalon/core/install.sh
 ```
 
-This moves to the newest release and changes only what is out of date. **If you used `--dir` or `--port` the first time, give them again.** Otherwise the services go back to the default port.
+This moves to the newest release and changes only what is out of date. You do not repeat `--dir`, `--port` or `--no-services`: the script finds the folder in `~/.config/avalon/paths.json` and the port in the site service or in `site-port`.
+An install without services stays without them until you give `--services`.
+With another `--dir` it stops before it changes anything, because your cards, your settings and the `avalon` command belong to the first folder. It also stops when `paths.json` cannot be read.
+It also restarts the site, so that the site runs the new code. If you started the site by hand, stop it and start it again yourself.
 [`avalon update`](update.md) also moves to the newest release, with a health check and a way back.
+
+### After a run that was cut off
+
+A run that was cut off (full disk, closed terminal, lost network) is repaired by the next one: the code is only put in place when it is
+whole, a copy that is not complete is written again, and a virtual environment whose Python was removed is made new. Without network the
+script says that it could not ask for a newer version and keeps the one that is there. On macOS a changed service is stopped first; the script waits up to
+10 seconds until it is gone and tries up to three times to start the new one. A run that was cut off before that is done leaves a note, and the next run restarts the service. When launchd still refuses it (usual over ssh), the script shows what
+`launchctl` said, goes on and prints how to start by hand; the service starts by itself at your next login on the screen.
 
 ### When the update stops
 
@@ -113,15 +150,23 @@ The script prints both lines with the right version in them.
 
 ## What works on macOS
 
-This was checked on an imitated Mac, not on a real one. `avalon` needs macOS 12.3 or newer.
+This was checked on an imitated Mac, not on a real one. Only the self-check of the sandbox has run on real ones: it blocked all it tried on GitHub's macOS 15 and 26 machines. No real Claude job has run in it on a Mac yet. `avalon` needs macOS 12.3 or newer.
 
 | Part | State |
 |---|---|
 | Install, update, services, demo page | Works |
 | `avalon setup`, quota readings | Works |
-| Cards of the kind [`report`](quest-kinds.md#the-report-pipeline), which only read | Work |
-| Cards in which an AI tool writes code | **Refused**, for every tool. There is no sandbox for macOS. The log says `bwrap not found`, no model is called, and the card is parked. `avalon doctor` fails its `sandbox` check |
+| Cards of the kind [`report`](quest-kinds.md#the-report-pipeline), which only read | Work. With Claude they need the same sandbox and token as below |
+| Cards in which Claude writes code | Run in the [macOS sandbox](macos.md). You make a token for them once, with `claude setup-token`. Without the token, or when the sandbox does not hold, no Claude job starts, no model is called, and `avalon doctor` fails its `sandbox` check. The network stays open |
+| Cards in which another AI tool writes code | **Refused** |
+| Your `test` command | Runs **without a sandbox**. The log and `avalon doctor` (`test-sandbox`) say so |
 | `avalon doctor` | Works, but it cannot see on which addresses the site listens. Check that by hand |
+
+**Sleep.** While a step of a card runs, Avalon keeps the Mac from falling asleep by itself (`caffeinate`). A closed lid still puts it to sleep, and the work goes on when it wakes: after more than 5 minutes without a round, the first
+one gives the running steps that time back, so the sleep does not count for their time limits, nor for a review that has written nothing yet. `<dir>/state/scheduler-actions.jsonl` gets one line `sleep-gap` that says how long it was.
+The pause with `scheduler.off` is not given back: a step that goes on during it uses up its time. No card starts while the Mac sleeps.
+
+**Letters of a folder.** macOS opens `~/Code/app` also when the folder is called `~/code/app`. Avalon uses the name on the disk, so a project typed in other letters works.
 
 macOS does not tell how long work waits for the CPU. Avalon uses the 1-minute load for each CPU core instead, and starts no card at 1.0 or more. The limit is `load_per_cpu_max` in [`scheduler.json`](settings/scheduler.md).
 
@@ -143,7 +188,7 @@ macOS does not tell how long work waits for the CPU. Avalon uses the 1-minute lo
 
 ### paths.json
 
-`~/.config/avalon/paths.json` tells every part of Avalon where things are. Restart the services after a change. Each key can also be given as an environment variable, `AVALON_<KEY>`, which wins.
+`~/.config/avalon/paths.json` tells every part of Avalon where things are. Restart the services after a change. Each key can also be given as an environment variable, `AVALON_<KEY>`, which wins. If the file is there but is not a valid JSON object, Avalon stops and names the file and the place in it; it does not go on with other folders.
 
 | Key | Written by the installer | What it is |
 |---|---|---|

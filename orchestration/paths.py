@@ -1,9 +1,10 @@
 """Where things are on this machine. Other modules take every path from here and write none themselves.
 Order: the environment variable AVALON_<NAME>, then ~/.config/avalon/paths.json (an object; may be missing), then the default.
+A file that is there but cannot be used raises PathsError: with the defaults Avalon would go on in another, empty state folder.
 Defaults are NEUTRAL, with HOST_DEFAULTS of paths_host.py on top when that private file exists.
 Every call reads again and expands ~, because tests change HOME and the environment. Use paths.STATE or paths.get('STATE').
 CORE is the live folder and is not derived from __file__: work copies and tests run from other folders."""
-import json, os, re, subprocess
+import fcntl, json, os, re, subprocess, sys
 
 NEUTRAL = {
     'CORE': '',                             # live checkout: branches, merges and deploys start from it; empty = <ROOT>/core
@@ -38,13 +39,42 @@ DEMO_LAYOUT = {'CORE': 'root/core', 'ROOT': 'root', 'STATUS': 'root/status', 'ST
                'PRIVATE': 'private', 'GOAL_DATA': 'goal-files'}
 
 
+class PathsError(RuntimeError):
+    """paths.json is there but cannot be used. Not a ValueError or OSError: many callers read those as "no value"."""
+
+
+def _one_line(kind, e, tb, before=sys.excepthook):
+    """A PathsError that no program caught (avalon setup, the site) ends it with the one line, not a traceback. The exit code stays 1."""
+    print(f'avalon: {e}', file=sys.stderr) if issubclass(kind, PathsError) else before(kind, e, tb)
+
+
+sys.excepthook = _one_line
+
+
 def _config():
+    p = os.path.expanduser(CONFIG)
     try:
-        with open(os.path.expanduser(CONFIG)) as f:
+        with open(p, encoding='utf-8') as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError):
         return {}
+    except (OSError, ValueError, RecursionError) as e:
+        why = e.strerror if isinstance(e, OSError) else e
+        raise PathsError(f'{p} cannot be read ({why}). Correct that file; until then Avalon does not know where your cards and settings are.') from None
+    if not isinstance(d, dict):
+        raise PathsError(f'{p} must hold a JSON object like {{"ROOT": "...", "STATE": "..."}}, but its top level (from line 1) is a {type(d).__name__}. Correct that file.')
+    return d
+
+
+def stop_if_broken(prefix, cache=True):
+    """For the start of a command: end with 1 and one line when paths.json cannot be used, also when AVALON_* variables name some of the paths.
+    A command sets sys.dont_write_bytecode before it imports this module, so that a stop leaves no __pycache__; cache=True allows it again."""
+    try:
+        os.environ.get('AVALON_DEMO') or _config()          # the demo does not use the file
+    except PathsError as e:
+        sys.exit(f'{prefix}: {e}')
+    if cache:
+        sys.dont_write_bytecode = bool(sys.flags.dont_write_bytecode)
 
 
 def get(name):
@@ -74,6 +104,25 @@ def short(p):
     home = os.path.expanduser('~')
     p = str(p)
     return '~' + p[len(home):] if home not in ('', '/') and (p == home or p.startswith(home + '/')) else p
+
+
+def on_mac():
+    return os.uname().sysname == 'Darwin'
+
+
+def true_folder(p):
+    """The path of an existing folder with the letters of the disk. macOS also opens ~/Code/app when the folder is ~/code/app; Python keeps the
+    letters as typed and git writes those of the disk, so the two would not match. Other systems, an error, no such folder: p as given."""
+    if not on_mac():
+        return p
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b'\0')[0]) or p
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, AttributeError):       # AttributeError: a Python without F_GETPATH
+        return p
 
 
 LOCAL_TOKEN_HEADER = 'X-Avalon-Local'     # header for direct reads of the site; other accounts cannot read the token file
@@ -157,7 +206,7 @@ def _lsof_uids(port):
 
 def _listen_uids(port):
     """Accounts (uid) that listen on this TCP port: on Linux from /proc/net/tcp, or else ss; on macOS from lsof. Empty = nobody listens."""
-    if os.uname().sysname == 'Darwin':
+    if on_mac():
         return _lsof_uids(port)
     found, saw = set(), False
     for path, v6 in (('/proc/net/tcp', False), ('/proc/net/tcp6', True)):
@@ -217,7 +266,6 @@ def __getattr__(name):
 
 
 if __name__ == '__main__':          # for shell scripts
-    import sys
     if sys.argv[1:] not in (['local-token'], ['local-token', 'create']):
         raise SystemExit('usage: paths.py local-token [create]')
     try:

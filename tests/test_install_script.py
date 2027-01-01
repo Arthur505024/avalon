@@ -1,6 +1,6 @@
 """install.sh: --dry-run lists every action and changes nothing; macOS and Linux (fake uname); no privilege command; a second run writes nothing."""
 import _util  # noqa: F401  replaces HOME first
-import os, shutil, subprocess, tempfile, unittest
+import os, shutil, subprocess, tempfile, unittest, unittest.mock
 
 SCRIPT = os.path.join(_util.CORE, 'install.sh')
 ELEVATE = 'su' + 'do'           # put together, not written out in full
@@ -129,6 +129,35 @@ class InstallScript(unittest.TestCase):
         with open(os.path.join(self.home, '.config/avalon/paths.json')) as f:
             self.assertEqual(json.load(f)['ROOT'], d)
 
+    def test_install_again_restarts_the_site_so_it_runs_the_new_code(self):
+        for system, want in (('Linux', 'systemctl --user try-restart avalon-site.service'), ('Darwin', f'launchctl kickstart -k gui/{os.getuid()}/dev.avalon.site')):
+            with self.subTest(system=system):
+                shutil.rmtree(self.home), os.makedirs(self.home)
+                _stub(self.bin, 'launchctl', f'echo "launchctl $*" >> "{self.log}"; [ "$1" != print ]')
+                self.run_install(system)
+                self.assertNotIn(want, self.calls())
+                _stub(self.bin, 'launchctl', f'echo "launchctl $*" >> "{self.log}"')     # print returns zero = loaded now
+                out = self.run_install(system)
+                self.assertNotIn('+ write', out)               # same port, same unit
+                self.assertEqual(self.calls().splitlines().count(want), 1)
+                self.assertNotIn('kickstart -k ' + f'gui/{os.getuid()}/dev.avalon.scheduler', self.calls())
+
+    def test_port_without_services_is_remembered(self):
+        import doctor
+        port_file = os.path.join(self.home, '.config/avalon/site-port')
+        env = {k: v for k, v in os.environ.items() if k != 'HUB_WEB_PORT'}
+
+        def port():
+            with unittest.mock.patch.dict(os.environ, {**env, 'HOME': self.home}, clear=True):
+                return doctor.probe_site_port()
+        self.run_install('Linux', '--port', '8792')
+        self.assertEqual((os.path.exists(port_file), port()), (False, 8792))
+        out = self.run_install('Linux', '--no-services', '--port', '8791')
+        self.assertIn(' open --port 8791 ', out.splitlines()[-1])
+        self.assertEqual(port(), 8791)
+        self.run_install('Linux', '--services', '--port', '8793')            # services again: the unit file names the port
+        self.assertEqual((os.path.exists(port_file), port()), (False, 8793))
+
     def test_port_change_restarts_running_site(self):
         self.run_install('Linux')
         self.assertNotIn('try-restart', self.calls())         # first time: the units are new, so enable --now starts them
@@ -138,9 +167,6 @@ class InstallScript(unittest.TestCase):
         calls = self.calls().splitlines()
         self.assertIn('systemctl --user try-restart avalon-site.service', calls)
         self.assertLess(calls.index('systemctl --user daemon-reload'), calls.index('systemctl --user try-restart avalon-site.service'))
-        open(self.log, 'w').close()
-        self.run_install('Linux', '--port', '8791')            # nothing changed: no restart
-        self.assertNotIn('try-restart', self.calls())
 
     def test_relative_dir_becomes_absolute_and_task_list_exists(self):
         work = os.path.join(self.tmp, 'work')
@@ -175,13 +201,15 @@ class InstallScript(unittest.TestCase):
             self.assertNotIn('usage', ' '.join(self.files()))
             self.assertNotIn('usage', run('--no-services'))
             self.assertNotIn('usage', ' '.join(self.files()))
-            run(), self.assertNotIn('+ write', run())
+            run('--services'), self.assertNotIn('+ write', run())
             if system == 'Linux':
                 read = lambda n: open(os.path.join(self.home, '.config/systemd/user', n)).read().splitlines()
                 unit = read('avalon-usage.service')
                 self.assertIn(f'ExecStart="{py}" "{script}" who --due', unit)
                 self.assertIn('Environment=AVALON_AUTOMATION=usage', unit)
                 path = [l for l in unit if l.startswith('Environment="PATH=')][0][len('Environment="PATH='):-1]
+                self.assertIn(f'Environment="PATH={path}"', read('avalon-scheduler.service'))     # the cards it starts need the same CLIs
+                self.assertTrue(path.endswith(':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/sbin:/usr/games:/usr/local/games:/snap/bin'), path)
                 self.assertIn('OnUnitActiveSec=10min', read('avalon-usage.timer'))
                 self.assertIn('enable --now avalon-scheduler.timer avalon-usage.timer', self.calls())
             else:
@@ -191,13 +219,76 @@ class InstallScript(unittest.TestCase):
                 self.assertEqual(pl['StartInterval'], 600)
                 self.assertEqual(pl['EnvironmentVariables']['AVALON_AUTOMATION'], 'usage')
                 path = pl['EnvironmentVariables']['PATH']
-                self.assertEqual(list(load('site')['EnvironmentVariables']), ['HUB_WEB_PORT'])
-                self.assertEqual(load('scheduler')['EnvironmentVariables']['PATH'].split(':')[:4], [os.path.join(root, 'venv/bin'), *dirs])
+                self.assertEqual(list(load('site')['EnvironmentVariables']), ['HUB_WEB_PORT', 'PATH'])
+                self.assertEqual({load(n)['EnvironmentVariables']['PATH'] for n in ('scheduler', 'quest-events', 'site')}, {path})
+                self.assertEqual(path.split(':')[0], os.path.dirname(shutil.which('python3', path=env['PATH'])))
                 self.assertIn('dev.avalon.usage.plist', self.calls())
                 stand_in = os.path.join(path.split(':')[-1], 'timeout')     # macOS has no timeout: the stand-in passes the exit code, or 124
                 for args, code in ((['60', 'sh', '-c', 'exit 7'], 7), (['0.1', 'tail', '-f', '/dev/null'], 124)):
                     self.assertEqual(subprocess.run([stand_in, *args], timeout=60).returncode, code)
-            self.assertEqual(path.split(':')[:3], dirs)
+            first = 1 if system == 'Darwin' else 0          # macOS: after the folder of python3
+            self.assertEqual(path.split(':')[first:first + 3], dirs)
+
+    def test_linux_services_keep_the_path_of_the_session_without_windows_disks(self):
+        mine = os.path.join(self.home, 'my tools')
+        _stub(self.bin, 'systemctl', f'[ "$2" != show-environment ] || echo "PATH=/mnt/c/Windows:{mine}:/usr/bin:/mnt/d:relative:/snap/bin"')
+        for _ in range(2):
+            out = self.run_install('Linux')
+            for name in ('scheduler', 'usage'):
+                with open(os.path.join(self.home, f'.config/systemd/user/avalon-{name}.service')) as f:
+                    path = [l for l in f.read().splitlines() if l.startswith('Environment="PATH=')][0][len('Environment="PATH='):-1].split(':')
+                self.assertEqual([path.count(p) for p in (mine, '/usr/bin', '/snap/bin', 'relative')], [1, 1, 1, 0], path)
+                self.assertLess(path.index(mine), path.index('/usr/local/bin'))
+                self.assertEqual([p for p in path if p.startswith('/mnt/')], [])
+        self.assertNotIn('+ write', out)
+
+    def service_path(self, name):
+        with open(os.path.join(self.home, f'.config/systemd/user/avalon-{name}.service')) as f:
+            line, = [l for l in f.read().splitlines() if l.startswith('Environment="PATH=')]
+        return line[len('Environment="PATH='):-1].split(':')
+
+    def session_path(self, value):
+        """The PATH line of `systemctl --user show-environment`, exactly as systemd prints it."""
+        with open(os.path.join(self.tmp, 'environment'), 'w') as f:
+            f.write(f'LANG=C\nPATH={value}\nXPATH=/wrong\n')
+        _stub(self.bin, 'systemctl', f'[ "$2" != show-environment ] || cat "{self.tmp}/environment"')
+
+    def test_linux_services_read_a_path_that_systemd_escaped(self):
+        home = self.home
+        self.session_path(rf"$'{home}/.cargo/bin:/mnt/c/Program Files/nodejs:{home}/it\'s mine:{home}/tab\there:{home}/bell\001:{home}/a\\b:/usr/bin'")
+        self.run_install('Linux')
+        for name in ('scheduler', 'usage'):
+            mine = [p for p in self.service_path(name) if p.startswith((home + '/', '/mnt/'))]
+            self.assertEqual(mine, [f'{home}/.cargo/bin', f"{home}/it's mine", home + r'/a\\b'])  # a unit escapes the backslash
+
+    def test_linux_services_leave_out_windows_disks_mounted_elsewhere(self):
+        _stub(self.bin, 'mount', """cat <<'E'
+/dev/sda1 on / type ext4 (rw,relatime)
+C:\\ on /win/c type 9p (rw,noatime,aname=drvfs;path=C:\\;uid=1000,trans=fd)
+D: on /win/my disk type drvfs (rw,noatime)
+E""")
+        user_bin = os.path.join(self.home, 'bin')
+        self.session_path(f"$'/win/c/Windows/System32:/win/my disk/bin:/win/c:/win/cargo/bin:{user_bin}'")
+        self.run_install('Linux')
+        for name in ('scheduler', 'usage'):
+            path = self.service_path(name)
+            self.assertEqual([p for p in path if p.startswith(('/win/', self.home + '/'))], ['/win/cargo/bin', user_bin], path)
+
+    def test_linux_services_keep_a_system_folder_with_a_cli_at_the_end(self):
+        """`npm install -g` as administrator puts codex in /usr/local/bin: that must not move it before the folders of the user."""
+        user_bin = os.path.join(self.home, 'bin')
+        self.session_path(f'/usr/local/bin:{user_bin}')
+        with open(SCRIPT) as f:
+            text = f.read()
+        fake = os.path.join(self.tmp, 'install.sh')
+        with open(fake, 'w') as f:           # the test cannot write to /usr/local/bin: only the lookup of codex is replaced
+            f.write(text.replace('p="$(command -v "$cli" || true)"', 'p="$(command -v "$cli" || true)"; [ "$cli" != codex ] || p=/usr/local/bin/codex'))
+        self.assertNotEqual(text, open(fake).read())
+        self.run_install('Linux', script=fake)
+        for name in ('scheduler', 'usage'):
+            path = self.service_path(name)
+            self.assertEqual(path.count('/usr/local/bin'), 1, path)
+            self.assertLess(path.index(user_bin), path.index('/usr/local/bin'))
 
     def test_macos_services_find_node_outside_the_codex_folder(self):
         """Codex starts through `env node`: with only the PATH in the plist it must still run."""
@@ -206,6 +297,7 @@ class InstallScript(unittest.TestCase):
         os.makedirs(cli), os.makedirs(node)
         _stub(node, 'node', 'echo "node ran $1"')
         _stub(cli, 'claude', 'exit 0'), _stub(cli, 'agy', 'exit 0')      # this host's own folders must not come first
+        _stub(cli, 'python3', f'exec {shutil.which("python3")} "$@"')
         with open(os.path.join(cli, 'codex'), 'w') as f:
             f.write('#!/usr/bin/env node\n')
         os.chmod(os.path.join(cli, 'codex'), 0o755)
@@ -222,10 +314,50 @@ class InstallScript(unittest.TestCase):
                     r = subprocess.run(['codex'], env={'PATH': path}, capture_output=True, text=True, timeout=60)
                     self.assertEqual((r.returncode, r.stdout.split()[:2]), (0, ['node', 'ran']), r.stderr)
 
-    def run_raw(self, *args, path=(), system='Linux'):
+    def run_raw(self, *args, path=(), system='Linux', cwd=None, **more):
         _stub(self.bin, 'uname', f'echo {system}')
-        env = {'HOME': self.home, 'PATH': os.pathsep.join([self.bin, *path, os.environ['PATH']]), 'LANG': 'C'}
-        return subprocess.run(['sh', SCRIPT, '--repo', self.repo(), *args], env=env, capture_output=True, text=True, timeout=120)
+        env = {'HOME': self.home, 'PATH': os.pathsep.join([self.bin, *path, os.environ['PATH']]), 'LANG': 'C', **more}
+        return subprocess.run(['sh', SCRIPT, '--repo', self.repo(), *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=120)
+
+    def plists(self):
+        import plistlib
+        out = {}
+        for name in ('scheduler', 'usage', 'quest-events', 'site'):
+            with open(os.path.join(self.home, f'Library/LaunchAgents/dev.avalon.{name}.plist'), 'rb') as f:
+                out[name] = plistlib.load(f)['EnvironmentVariables']
+        return out
+
+    def test_macos_services_use_the_packages_of_the_python3_in_the_terminal(self):
+        mine = os.path.join(self.tmp, 'my python')
+        subprocess.run(['python3', '-m', 'venv', '--without-pip', mine], check=True, timeout=120)
+        site = subprocess.run([mine + '/bin/python3', '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'], check=True, capture_output=True, text=True).stdout.strip()
+        with open(os.path.join(site, 'only_in_mine.py'), 'w') as f:
+            f.write('found = 1\n')
+        for path, cwd in ((['bin'], mine), ([''], mine + '/bin'), ([mine + '/bin'], None)):       # as in PATH=.venv/bin:$PATH
+            r = self.run_raw(system='Darwin', path=path, cwd=cwd, CDPATH=mine)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual({e['PATH'].split(':')[0] for e in self.plists().values()}, {mine + '/bin'})
+        own = os.path.join(self.home, '.local/share/avalon/venv/bin')
+        test = ['python3', '-c', 'import only_in_mine']
+        self.assertNotEqual(subprocess.run([own + '/python3', *test[1:]], capture_output=True).returncode, 0)
+        for name, env in self.plists().items():
+            with self.subTest(service=name):
+                dirs = env['PATH'].split(':')
+                self.assertEqual((dirs[0], dirs[-1], dirs.count(own)), (mine + '/bin', own, 1))
+                r = subprocess.run(['/usr/bin/env', *test], env={'PATH': env['PATH']}, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_linux_units_are_byte_for_byte_the_ones_before_the_macos_changes(self):
+        """The sum was taken from the script of 2026-12-31, when the scheduler and the usage service got the PATH of the user. A wanted change of a Linux unit changes it here too."""
+        import hashlib
+        for cli in ('claude', 'codex', 'agy'):
+            _stub(self.bin, cli, 'exit 0')
+        r = self.run_raw(HTTPS_PROXY='http://proxy.example.invalid:3128', SSL_CERT_FILE='/nowhere.pem')
+        self.assertEqual((r.returncode, 'HTTPS_PROXY' in r.stdout, 'SSL_CERT_FILE' in r.stdout), (0, False, False), r.stderr)
+        units = os.path.join(self.home, '.config/systemd/user')
+        self.assertEqual(len(os.listdir(units)), 7)
+        text = ''.join(f'== {n}\n' + open(os.path.join(units, n)).read() for n in sorted(os.listdir(units))).replace(self.tmp, '/T')
+        self.assertEqual(hashlib.sha256(text.encode()).hexdigest(), '8f9d4ca50c5c54f691bc3707ad89c7494113488d7c8ba1021c6faf848bab19a2', text)
 
     def test_no_user_bus_skips_services_and_prints_manual_start(self):
         _stub(self.bin, 'systemctl', f'echo "systemctl $*" >> "{self.log}"; echo "Failed to connect to bus: No medium found" >&2; exit 1')
@@ -239,6 +371,7 @@ class InstallScript(unittest.TestCase):
         steps = [l.strip() for l in r.stdout.splitlines() if 'HUB_WEB_PORT=8791' in l or 'who --due' in l]
         self.assertEqual(len(steps), 4, r.stdout)              # site, quota, scheduler, and setup
         self.assertIn(' doctor --port 8791', r.stdout)
+        self.assertIn(' open --port 8791 ', r.stdout.splitlines()[-1])
         out = subprocess.run(['sh', '-c', steps[0].replace('HUB_WEB_PORT=8791 ', 'printf "%s\\n" ')], capture_output=True, text=True).stdout
         self.assertEqual(out.splitlines(), [d + '/venv/bin/python3', d + '/core/hub-web/server.py'])     # paths stay complete in a pasted command
 

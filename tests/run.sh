@@ -6,11 +6,41 @@
 #   tests/run.sh tests/test_a.py orchestration/tests/test_b.py
 #                                only these files (paths from the repository root; an argument that ends in .py is a file).
 #                                A side with no listed file is skipped, not failed; a missing file is an error. Works with -k
+#   AVALON_TEST_PART=2/3 tests/run.sh
+#                                the second of three parts of everything, about equal in work; every file is in exactly one part.
+#                                With --list it only prints the files. Named files are not split
+#   AVALON_TEST_LIST_SKIPS=1 tests/run.sh
+#                                before each count of the tests: a line `FILE: <path>` for each test file that was loaded, and a line
+#                                `SKIP: <path> : <test>` for each skipped test (test_loops.skipped_files reads them in the log of GitHub)
 set -uo pipefail
+PART="${AVALON_TEST_PART:-1/1}"
+[[ "$PART" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] || { echo "AVALON_TEST_PART must be like 2/3: $PART" >&2; exit 2; }
+# The files of this part, one path from the repository root per line. The parts are pieces of one list in the order of a full run, about equal in
+# bytes, so that every test has the same files before it as there, except those before the cut: some tests read what an earlier file left behind.
+# A file that starts a browser ("launch" below) counts 100,000 bytes more, because it takes far longer than its size says.
+part_files() {
+  python3 - "$PART" "$(dirname "$0")/.." <<'PY'
+import glob, os, sys
+part, parts = map(int, sys.argv[1].split('/'))
+os.chdir(sys.argv[2])
+files = [p for d in ('tests', 'orchestration/tests') for p in sorted(glob.glob(d + '/test_*.py'))]
+size = [os.path.getsize(p) + 100000 * (b'mium.launch(' in open(p, 'rb').read()) for p in files]
+total, before = sum(size), 0
+for p, n in zip(files, size):          # the middle of the file decides
+    if min(parts - 1, (2 * before + n) * parts // (2 * total or 1)) == part - 1:
+        print(p)
+    before += n
+PY
+}
+[ "${1:-}" != --list ] || { part_files; exit; }
 # Take a test slot first (see docs/test-slot.md): wait when busy, later run only the selected tests; a call that already has a slot goes on.
 W="$(dirname "$0")/../orchestration/test_select.py"
 [ "${AVALON_TEST_SLOT_PID:-}" = "$$" ] || [ ! -f "$W" ] || exec python3 "$W" run "$0" "$@"
+TODO=""
+[ "$PART" = 1/1 ] || TODO=$(part_files) || exit 1
 cd "$(dirname "$0")"
+LIST_SKIPS="${AVALON_TEST_LIST_SKIPS:-}"
+unset AVALON_TEST_PART AVALON_TEST_LIST_SKIPS      # a run.sh that a test starts is not split and lists nothing
 # RUN is this run's temporary folder. HOME and TMPDIR are inside it, so everything from tempfile lands there and goes away at the end.
 # Without it, tests fill /tmp with leftovers. Only RUN is deleted, nothing outside it.
 RUN=$(mktemp -d -t avalon-tests-XXXXXX) || exit 1
@@ -40,6 +70,7 @@ if fd is not None:
 shutil.rmtree(run, ignore_errors=True)
 PY
 export TMPDIR="$RUN/tmp"
+unset XDG_CONFIG_HOME                  # git would read the caller's settings there instead of the ones in the temporary HOME
 export AVALON_TESTS_RUNNING=1          # "Unit tests" in checks.py sees this and does not run the tests inside the tests
 rc=0
 LIM="${AVALON_TEST_TIMEOUT_S:-900}"
@@ -112,6 +143,47 @@ sys.exit(rc if rc >= 0 else 128 - rc)
 ' "$@"
 }
 
+# unittest itself, which also lists the test files and the skipped tests. A skipped test counts for each file that loads its class.
+UNITTEST=(-m unittest)
+[ -z "$LIST_SKIPS" ] || UNITTEST=(-c '
+import os, re, sys, unittest
+
+sys.argv[0], sys.path[0] = "python3 -m unittest", os.getcwd()      # as with -m
+root, files, where = os.path.realpath(".."), [], {}
+
+class Loader(unittest.TestLoader):
+    def loadTestsFromModule(self, module, *args, **kwargs):
+        suite = super().loadTestsFromModule(module, *args, **kwargs)
+        path = os.path.relpath(os.path.realpath(module.__file__), root)
+        files.append(path)
+        todo = [suite]
+        for item in todo:                         # grows while it is read
+            if isinstance(item, unittest.BaseTestSuite):
+                todo += item
+            else:
+                for name in (type(item).__module__, unittest.util.strclass(type(item))):
+                    where.setdefault(name, set()).add(path)
+        return suite
+
+class Result(unittest.TextTestResult):
+    def printErrors(self):
+        super().printErrors()
+        for path in files:
+            self.stream.writeln("FILE: " + path)
+        for test, _ in self.skipped:
+            test = getattr(test, "test_case", test)                  # a subtest
+            if isinstance(test, unittest.TestCase):
+                name = unittest.util.strclass(type(test))
+            else:                                                   # "setUpClass (module.Class)" or "setUpModule (module)"
+                name = (re.findall(r"\(([\w.]+)\)", str(test)) or [""])[-1]
+            self.stream.writeln("SKIP: %s : %s" % (" ".join(sorted(where.get(name, "?"))), " ".join(test.id().split())))
+
+class Runner(unittest.TextTestRunner):
+    resultclass = Result
+
+unittest.main(module=None, testLoader=Loader(), testRunner=Runner)
+')
+
 run_one() {
   local py_dir="$1"; shift
   local -a pyenv=()
@@ -120,7 +192,7 @@ run_one() {
   [ "$left" -gt 0 ] || { echo "Timeout: test limit ${LIM} s used up; skipped the rest" >&2; rc=124; return 1; }
   # The watchdog may end unittest first. The outer process adopts and cleans up what is left, whatever timeout's exit code is.
   HOME="$T" AVALON_TEST_TIMEOUT_S="$left" test_batch \
-    timeout -k 10 "$left" ${pyenv[@]+"${pyenv[@]}"} python3 -W ignore::ResourceWarning -m unittest "$@" ${PASS[@]+"${PASS[@]}"}
+    timeout -k 10 "$left" ${pyenv[@]+"${pyenv[@]}"} python3 -W ignore::ResourceWarning "${UNITTEST[@]}" "$@" ${PASS[@]+"${PASS[@]}"}
   r=$?
   [ "$r" -eq 5 ] && [ "${#PASS[@]}" -gt 0 ] && r=0
   [ "$r" -ne 0 ] && rc=$r
@@ -148,7 +220,16 @@ if [ "${#FILES[@]}" -gt 0 ]; then
 else
   for d in . ../orchestration/tests; do
     [ -d "$d" ] || continue
-    run_one "" discover -s "$d" -t "$d" -p 'test_*.py' || break
+    if [ "$PART" = 1/1 ]; then
+      run_one "" discover -s "$d" -t "$d" -p 'test_*.py' || break
+      continue
+    fi
+    targets=(); side=tests; py_dir=""   # by module name, all in one process, as discover does; python adds the current folder (tests) itself
+    [ "$d" = . ] || { side="${d#../}"; py_dir="$d"; }
+    while read -r p; do
+      [ "${p%/*}" != "$side" ] || targets+=("$(basename "$p" .py)")
+    done <<< "$TODO"
+    [ "${#targets[@]}" -eq 0 ] || run_one "$py_dir" "${targets[@]}" || break
   done
 fi
 exit $rc

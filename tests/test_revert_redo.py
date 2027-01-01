@@ -322,7 +322,7 @@ class RevertRedoTests(unittest.TestCase):
             act = quest_runner._step_verify(self.st, {'id': 'q1'}, {}, None, NOW)
             self.assertEqual((act['action'], self.st['verify_phase']), ('verify', 'rerun'))
             self.assertIn('environment', act['reason'])
-            self.assertEqual(launch.call_args.kwargs['cwd'], self.repo)
+            self.assertEqual(launch.call_args.kwargs['cwd'], os.path.join(quest_runner.paths.WORKTREES, 'main-q1'))
             self.assertIn('verify-env-retry', [h['event'] for h in self.st['history']])
             act = quest_runner._step_verify(self.st, {'id': 'q1'}, {}, None, NOW + 1)
         self.assertEqual(launch.call_count, 1)

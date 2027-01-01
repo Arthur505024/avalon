@@ -11,6 +11,7 @@ Avalon's own test suite is large. So the branch of a card runs only the tests th
 | Changed file | Tests |
 |---|---|
 | A test file | That test |
+| Any changed program file (`.py`) or English string table | Also `tests/test_english_install.py`: it reads every public program file, which no import shows (`WHOLE_TREE`) |
 | A Python file in the map | All tests that reach it, also through other modules, and tests that name the file in a string |
 | `orchestration/*.json`, a schema, a page or script of the site | All tests that reach a file which names it |
 | Under `docs/` or `design/`, or `.md`, `.txt`, images, `.pdf` | None |

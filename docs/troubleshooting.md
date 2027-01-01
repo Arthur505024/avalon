@@ -5,9 +5,9 @@ Status: **experimental**. The problems you are most likely to meet on the first 
 Start with these three. They change nothing:
 
 ```sh
-avalon doctor                     # is this machine ready?
-avalon get blocked                # why is my card waiting?
-avalon get events --since 1h      # what did the scheduler do, and why?
+avalon doctor                           # is this machine ready?
+avalon get blocked                      # why is my card waiting?
+avalon -o wide get events --since 1h     # what did the scheduler do, and why?
 ```
 
 If `avalon` is not found, see [1](#1-avalon-command-not-found). Commands below that use `~/.local/share/avalon` assume the default install folder.
@@ -22,15 +22,15 @@ export PATH="$HOME/.local/bin:$PATH"                  # add this line to your sh
 ln -s ~/.local/share/avalon/core/bin/avalon ~/.local/bin/avalon
 ```
 
-## 2. The browser shows `unauthorized`
+## 2. The browser says that it is not signed in
 
-**Cause.** Expected. A local install has no browser sign-in yet. The site answers only calls that carry the local token.
+**Cause.** You opened the address yourself, or the sign-in has ended.
 
-Use the commands instead, for example `avalon get quests`. To see the board with sample data, use [demo mode](demo-mode.md).
+Run `avalon open` in a terminal on the same machine. It prints a link that works once, for two minutes ([Install](install.md#good-to-know)). To see the board with sample data, use [demo mode](demo-mode.md).
 
 ## 3. Doctor says `FAIL sandbox`, or a card parks with `bwrap` or `build exited 1`
 
-**Cause.** Builds need Bubblewrap (`bwrap`), whichever AI tool does them. Without it Avalon refuses them and calls no model. On macOS there is no fix today.
+**Cause.** On Linux, builds need Bubblewrap (`bwrap`), whichever AI tool does them. Without it Avalon refuses them and calls no model. On macOS the reasons are different: see [When a job is refused](macos.md#when-a-job-is-refused).
 
 ```sh
 sudo apt-get install -y bubblewrap        # Debian, Ubuntu; use your system's package manager elsewhere
@@ -135,7 +135,7 @@ update` while it is changed ([Costs and quota](costs-and-quota.md#how-to-cap-it)
 
 ## 8. `unknown project`
 
-**Cause.** The name in the card is not in `projects.json`, or the file is invalid and Avalon uses its defaults instead.
+**Cause.** The name in the card is not in `projects.json`, for example because [the project was removed](your-project.md#remove-a-project), or the file is invalid, and Avalon goes on with an older version of it.
 
 ```sh
 python3 ~/.local/share/avalon/core/orchestration/schema_check.py
@@ -146,30 +146,37 @@ Every line must start with `ok`. Then compare the name in the card with the file
 
 ## 9. Tests pass in my folder and fail in Avalon
 
-**Cause.** Avalon tests a new git worktree. Files that git ignores are missing there: `node_modules`, `.venv`, `.env`, generated files. Another common
-cause is shell syntax such as `&&` in the test command: it works on the branch and not after the merge.
+**Cause.** Avalon tests a new git worktree. Files that git ignores are missing there: `node_modules`, `.venv`, `.env`, generated files. On Linux the tests also have no network by default, so a test
+command that downloads something, such as `npm ci`, fails.
 
 ```sh
 avalon logs ID --fail                                              # the failed tests, for unittest output
 ls -t ~/.local/share/avalon/state/quest-runs/logs/ | head          # all logs, newest first
 ```
 
-Check the command in a clean worktree as shown in [Your project](your-project.md#2-check-the-test-command-the-way-avalon-runs-it), and move the steps into a script.
+Check the command in a clean worktree as shown in [Your project](your-project.md#2-check-the-test-command-the-way-avalon-runs-it), and download packages with `test_sandbox.fetch`.
 
-## 10. `merge failed`
+## 10. `project shop waits: …`, or `merge failed`
 
-**Cause.** The registered folder has uncommitted changes in a file that the card changes, or there is a conflict. Your changes are kept. The card's branch is
-kept too, but the build and the review have already been paid for.
+**`project shop waits: …`.** The registered folder is on another branch than the project's `default_branch`, has uncommitted changes in files that Git tracks, or
+has no branch with that name. Avalon starts no model and merges nothing until that is over, and leaves the folder as it is.
 
 ```sh
-cd ~/avalon-projects/shop && git status --short
-git stash                                                          # or commit
-avalon resume ID scope --cause other --why "cleaned the folder"
+cd ~/avalon-projects/shop && git status --short --branch
 ```
 
-`resume ID scope` runs the tests and the review again, without a new build. To avoid the problem, register a clone nobody works in.
+Commit or stash your changes, check out the default branch, or correct `default_branch` in the [project settings](settings/projects.md#integration-modes). The card
+then goes on by itself. To avoid the wait, register a clone nobody works in.
 
-If a change ended up on the wrong branch: Avalon merges into the branch that is checked out in that folder. Keep it on the default branch.
+**`merge failed`.** Usually a conflict with a change that was merged in the meantime, or a new file in the folder that Git does not know and the card also adds. The
+card's branch is kept. For a conflict, merge your default branch into the card's work copy (`git worktree list` shows its folder), solve it and commit. Move an
+unknown file away. Then:
+
+```sh
+avalon resume ID scope --cause other --why "solved the conflict"
+```
+
+`resume ID scope` runs the tests and the review again, without a new build.
 
 ## Also worth knowing
 
@@ -182,8 +189,8 @@ If a change ended up on the wrong branch: Avalon merges into the branch that is 
 | `寫死數增加:` and a file name | The change adds a path such as `/home/<name>/…` to a `.py` or `.sh` file. Avalon's guard for its own code also stops this in your project. The builder gets the finding and tries again. If the path has to stay, put it in a settings file of another type |
 | `file over its size limit` | Your project has a [size budget](settings/projects.md#file-size-budget), and the change makes a file longer than it allows |
 | `-` in the column `vendor` of `avalon get quota` | A known fault: the name of the vendor is missing. `~/.local/share/avalon/core/skills/dispatch/dispatch quota` shows it |
-| A commit that undoes a merge, then the same merge again | The [rescue](rescue.md#a-change-that-was-undone) tried the change again after another commit reached `main` |
-| `git diff main...avalon/wt-… failed` | Your default branch is not `main`. Add `"default_branch": "master"` (or its name) to the project |
+| A commit that undoes a merge, then the same merge again | The [rescue](rescue.md#a-change-that-was-undone) tried the change again after another commit reached the project's `default_branch` |
+| `git diff main...avalon/wt-… failed` | The project has no branch with the name in `default_branch` (`main` if you left it out). Add `"default_branch": "master"` (or its name) to the project |
 | `not updated: … commit(s) that are not in the public version` | [When the update stops](install.md#when-the-update-stops) |
 | `waiting_for: {"kind": "confirm", …}` at a finished card | It is finished. The board only offers to mark it as confirmed. You need not do anything |
 | `quest-board.json not published yet` | The scheduler has not run yet. Wait a minute, or [start it](install.md#start-by-hand) |

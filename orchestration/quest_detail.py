@@ -192,9 +192,15 @@ def _rounds(history):
     return [{'round': number, 'events': rounds[number]} for number in sorted(rounds)]
 
 
+def _open_blockers(run):
+    """What the last review left open: after a second rejection only its own points, as long as they belong to the list the card has now."""
+    listed, later = run.get('blockers') or [], run.get('still_open')
+    return later.get('blockers') or listed if listed and isinstance(later, dict) and later.get('of') == listed else listed
+
+
 def _review(run, history):
     blockers = [_line(b, DETAIL_MAX) if b.lstrip().startswith('BLOCKER:') else 'review gave no verdict'
-                for b in (run.get('blockers') or [])[:LIST_MAX] if isinstance(b, str)]   # raw review text never goes out
+                for b in _open_blockers(run)[:LIST_MAX] if isinstance(b, str)]   # raw review text never goes out
     accepted = any(isinstance(e, dict) and e.get('event') == 'accepted' for e in history)
     reviewed = accepted or bool(blockers) or any(isinstance(e, dict) and e.get('step') == 'review' for e in history)
     return {'verdict': 'ACCEPT' if accepted else 'REJECT' if blockers else None, 'blockers': blockers, 'reviewed': reviewed,

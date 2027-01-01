@@ -316,6 +316,44 @@ class TestQuota(StateCase):
         vague = lambda: subprocess.CompletedProcess([], 0, json.dumps({'plan': 'premium', 'remaining': 'some', 'limit': 4}), '')
         self.assertFalse(vendors.grok_quota(refresh=True, runner=vague, rpc=lambda _: {})['visible'])
 
+    def test_one_failed_read_keeps_the_last_reading(self):
+        """A timeout right after a good reading must not turn 'used 97%' into 'not visible'."""
+        now = 1_900_000_000
+        good = lambda _: {0: {'result': {'rateLimits': {'primary': {'usedPercent': 97, 'windowDurationMins': 300, 'resetsAt': now + 9000}}}}}
+        fail = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', ''))
+        weekly = {'config': {'creditUsagePercent': 97, 'currentPeriod': {'type': 'USAGE_PERIOD_TYPE_WEEKLY', 'end': '2033-05-18T03:33:20Z'}}}
+        reads = {'codex': (vendors.codex_quota, good, {}), 'grok': (vendors.grok_quota, lambda _: {0: {'result': weekly}}, {'runner': fail})}
+        with mock.patch.dict(os.environ, {'CODEX_HOME': f'{self.d}/none'}):
+            for name, (read, ok, kw) in reads.items():
+                with self.subTest(name):
+                    read(refresh=True, rpc=ok, now=now, **kw)
+                    q = read(refresh=True, rpc=lambda _: {}, now=now + 300, **kw)
+                    self.assertEqual((q['visible'], [w['used_pct'] for w in q['windows']], q['checked_at']), (True, [97.0], now))
+                    self.assertEqual(read(rpc=lambda _: self.fail('asked again'), now=now + 400, **kw)['checked_at'], now)
+                    late = read(refresh=True, rpc=lambda _: {}, now=now + 1900, **kw)       # older than the start gate accepts: say so
+                    self.assertEqual((late['visible'], late['windows']), (False, []))
+                    self.assertEqual(read(refresh=True, rpc=ok, now=now + 2000, **kw)['checked_at'], now + 2000)
+
+    def test_a_slow_read_never_replaces_a_newer_reading_of_another_process(self):
+        now = 1_900_000_000
+        codex = lambda pct: {0: {'result': {'rateLimits': {'primary': {'usedPercent': pct, 'windowDurationMins': 300, 'resetsAt': now + 9000}}}}}
+        grok = lambda pct: {0: {'result': {'config': {'creditUsagePercent': pct, 'currentPeriod': {'type': 'USAGE_PERIOD_TYPE_WEEKLY', 'end': '2033-05-18T03:33:20Z'}}}}}
+        fail = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', ''))
+        with mock.patch.dict(os.environ, {'CODEX_HOME': f'{self.d}/none'}):
+            for read, good, kw in ((vendors.codex_quota, codex, {}), (vendors.grok_quota, grok, {'runner': fail})):
+                for first in (True, False):                          # with and without a reading before both
+                    for answer in ({}, good(12)):                    # the slow one gets nothing, or an answer from before
+                        with self.subTest(read.__name__, first=first, answer=bool(answer)):
+                            shutil.rmtree(vendors.USAGE_DIR, True)
+                            if first:
+                                read(refresh=True, rpc=lambda _: good(12), now=now - 60, **kw)
+
+                            def slow(_):
+                                read(refresh=True, rpc=lambda _: good(97), now=now + 20, **kw)
+                                return answer
+                            for q in (read(refresh=True, rpc=slow, now=now, **kw), read(now=now + 30, **kw)):
+                                self.assertEqual(([w['used_pct'] for w in q['windows']], q['checked_at']), ([97.0], now + 20))
+
     def test_grok_quota_explicit_percent(self):
         j = {'limits': [{'name': 'weekly', 'used_percent': 12, 'resets_at': '2033-05-18T03:33:20Z'}]}
         ok = lambda: subprocess.CompletedProcess([], 0, json.dumps(j), '')
@@ -460,6 +498,8 @@ class TestDispatchCommands(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn('暫停', self.boxed_ask('codex')[0]['reply'])
         self.assertTrue(self.ask('codex')[0]['ok'])                    # read still starts
+        rg = f'{self.home}/{paths.DEFAULTS["STATE"][2:]}/dispatch-runtime/read-guard.json'   # whole seconds: a pause from this same second stays
+        json.dump({k: {'failed_at': v['failed_at'] - 1} for k, v in json.load(open(rg)).items()}, open(rg, 'w'))
         self.assertTrue(self.boxed_ask('codex', '--verifying')[0]['ok'])
         self.assertTrue(self.boxed_ask('codex')[0]['ok'])              # it opens in the check: the pause is lifted
 

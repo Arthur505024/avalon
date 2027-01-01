@@ -2,8 +2,9 @@
 The secret comes from the output of the vault tool only; it is never in arguments, logs, errors or git.
 GET /repos/{owner}/{repo}/actions/workflows/{id}/runs?head_sha={sha}.
 Failed tests, failed steps and their last lines come from the failed jobs (only with parse). is_private: anything but a clear yes is False.
+Without a token (anonymous) only a public repository answers, without logs; steps/test.py spaces those questions.
 304 means unchanged, not finished, and is free in the primary rate limit. One request at a time per process. forge.get stays as it is."""
-import http.client, json, os, re, subprocess, threading, urllib.parse
+import contextlib, http.client, json, os, re, subprocess, threading, urllib.parse
 
 import paths
 from . import ci
@@ -11,7 +12,7 @@ from . import ci
 poll_lock = threading.Lock()
 _API = 'https://api.github.com'
 _NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
-_STAMP = re.compile(r'^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ', re.M)      # time at the start of each line of an Actions log
+_STAMP = re.compile(r'^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?', re.M)     # time at the start of each line of an Actions log
 TAIL_LINES = 30
 _PREFIXES = ('https://github.com/', 'https://www.github.com/', 'ssh://git@github.com/',
              'git://github.com/', 'git@github.com:')
@@ -131,6 +132,8 @@ def _match(body, sha):
 def _headers(secret, etag):
     headers = {'Accept': 'application/vnd.github+json', 'Authorization': 'Bearer ' + secret,
                'User-Agent': 'avalon-forge'}
+    if not secret:
+        del headers['Authorization']
     if etag:
         headers['If-None-Match'] = etag
     return headers
@@ -222,20 +225,27 @@ def _failure(base, jobs, secret, transport, parse):
     steps = [s['name'] for j in jobs for s in j.get('steps') or []
              if isinstance(s, dict) and s.get('conclusion') == 'failure' and isinstance(s.get('name'), str)]
     names, tail, trace = [], [], []
-    for text in _logs(base, jobs, secret, transport):
+    for text in _logs(base, jobs, secret, transport) if secret else []:       # GitHub gives logs only to a signed-in reader
         names += parse(text)
         tail, trace = tail or _last_lines(text), trace or _trace(text)
     return {'failed_tests': list(dict.fromkeys(names)), 'failed_steps': steps, 'log_tail': tail, 'trace': trace}
 
 
 def _with_jobs(base, run, secret, transport, parse, skips):
-    """What the jobs of a finished run add to it: was it refused, why it failed, how many tests were skipped."""
+    """What the jobs of a finished run add to it: was it refused, why it failed, which or how many tests were skipped. A pass is still a pass
+    when the log of one of its jobs cannot be read, not even at a second try: then skips gets an empty text."""
     verdict = ci.from_run(run)['verdict']
     if verdict is None or verdict == 'success' and not skips:
         return {}
-    jobs = _jobs(base, run, secret, transport)
     if verdict == 'success':
-        return {'skipped': skips('\n'.join(_logs(base, jobs or [], secret, transport)))}
+        for _ in range(2 if secret else 0):      # GitHub gives logs only to a signed-in reader
+            with contextlib.suppress(PollError):
+                jobs = _jobs(base, run, secret, transport) or []
+                logs = _logs(base, jobs, secret, transport)
+                if len(logs) >= sum(j.get('conclusion') == 'success' for j in jobs):
+                    return {'skipped': skips('\n'.join(logs))}
+        return {'skipped': skips('')}
+    jobs = _jobs(base, run, secret, transport)
     if _refused(jobs):
         return {'refused': 'no_runner' if jobs else 'no_jobs'}
     return _failure(base, jobs, secret, transport, parse) if parse else {}
@@ -243,13 +253,13 @@ def _with_jobs(base, run, secret, transport, parse, skips):
 
 def _poll(caller, sha, vault_name, workflow, remote, transport, read_vault, parse, skips):
     url = _runs_url(remote, workflow, sha)
-    secret = _secret(read_vault, vault_name)
+    secret = _secret(read_vault, vault_name) if vault_name else ''
     got = _get(transport, url, _headers(secret, _etag_of(caller)), secret)
     status, run, why = got[0], None, {}
     if status == 200:
         run = _match(got[2], sha)
         if why := _with_jobs(_repo_url(remote), run, secret, transport, parse, skips):
-            run = dict(run, **{k: why.pop(k) for k in ('failed_tests', 'refused', 'skipped') if k in why})
+            run = dict(run, **{k: why.pop(k) for k in ('failed_tests', 'refused') if k in why})
     # Keep the etag only after the names are read: after a broken connection the next tick must get the result again, not a 304
     _keep_etag(caller, _header(got[1], 'etag'), secret)
     # 304 does not count for the primary rate limit and does not mean finished
@@ -263,11 +273,11 @@ def _poll(caller, sha, vault_name, workflow, remote, transport, read_vault, pars
     return out
 
 
-def poll(caller, sha, vault_name=None, workflow=None, remote=None, *, transport=None, read_vault=None, parse=None, skips=None):
-    """skips(log text) -> number of skipped tests of a passed run; not given = not read.
-    No vault name: nothing is read. parse(log text) -> names of failed tests; not given: no log is read. One request at a time."""
+def poll(caller, sha, vault_name=None, workflow=None, remote=None, *, transport=None, read_vault=None, parse=None, skips=None, anonymous=False):
+    """skips(log text) -> `skipped`, what the logs of a passed run say of skipped tests (test_loops.skips, skipped_files); not given = not read.
+    anonymous: ask without a vault name too, else nothing is read. parse(log text) -> names of failed tests; not given: no log is read. One request at a time."""
     vault_name, workflow, remote, sha = _text(vault_name), _text(workflow), _text(remote), _text(sha)
-    if not (vault_name and workflow and remote and sha):
+    if not ((vault_name or anonymous) and workflow and remote and sha):
         return _stopped()
     if not poll_lock.acquire(blocking=False):
         return _stopped(in_flight=True)

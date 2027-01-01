@@ -87,7 +87,8 @@ def _step_check(st, task, cfg, quota_ok, now):
     """The check runs in its own process and does not hold the scheduler lock. It gets its test slot before: a busy slot is a wait, not a finding."""
     if not st.get('pid'):
         def go(slot):
-            R.launch(st, [sys.executable, CHECKER, draft_path(st), R._repo(st)], cwd=R._repo(st), now=now, slot=slot)
+            R.launch(st, [sys.executable, CHECKER, draft_path(st), R._repo(st)], cwd=R._repo(st), now=now, slot=slot,
+                     read=[draft_path(st), os.path.dirname(os.path.dirname(CHECKER))])      # both can lie in a hidden folder
             R.save(st)
             return R._act(st, 'advance', 'check-report: re-running scripts')
         return R._with_cpu(st, cfg, now, go)

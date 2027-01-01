@@ -21,11 +21,13 @@ _HOME_STATE = STATE
 GOALS = ('quality', 'balanced', 'saver')     # goals of Auto: quality first, balanced (default), save quota
 
 
-def _choice(entry):
+def _choice(entry, raw=False):
     if entry is None:
         return None, None
     if not isinstance(entry, dict):
         raise ValueError('A matrix entry must be an object or null')
+    if 'meanwhile' in entry:
+        _choice(entry['meanwhile'])
     effort = entry.get('effort')
     if effort is not None and not isinstance(effort, str):
         raise ValueError('An effort must be a string or null')
@@ -33,8 +35,39 @@ def _choice(entry):
     if 'model' not in entry and role in model_catalogue.ROLES:
         return role, effort
     if 'role' not in entry and isinstance(model, str) and model:
-        return {'model': model}, effort
+        return {'model': model if raw else _offered(model)}, effort
     raise ValueError('A matrix entry must specify one valid role or model')
+
+
+def stand_in(vendor, model, catalogue=None):
+    """None while the vendor offers the model. When it is gone: (the role it had, the model that has this role now, or None)."""
+    if not model_roster.is_gone(vendor, model):
+        return None
+    ms, base = model_roster.load()['agents'][vendor]['models'], lambda n: model_catalogue.split_effort(n)[0]
+    role = next((e['role'] for n, e in ms.items() if e.get('role') and base(n) == base(model)), 'strong')
+    roles = ((catalogue or model_catalogue.resolve())['vendors'].get(vendor) or {}).get('roles') or {}
+    names = [roles[r] for r in model_catalogue.ROLES if roles.get(r)] or model_catalogue.role_tiers().get(vendor)
+    if not names:                               # no catalogue, and nothing left in policy: the vendor's own list, each model with its top effort
+        effort = lambda n: model_catalogue.EFFORT_SUFFIX.index(model_catalogue.split_effort(n)[1] or model_catalogue.EFFORT_SUFFIX[0])
+        names = list({base(n): n for n in sorted(_own_names(vendor)[0], key=effort)}.values())
+    return role, _at(names, role)
+
+
+def usable(vendor, model):
+    """(vendor, model), with the stand-in for a model that is gone; None = the default of the tool, named only when that one is gone.
+    Cannot tell (a file that is broken or not readable) = keep the name, as _matrix_crew does: a gate must not stop for it."""
+    try:
+        got = stand_in(vendor, model or model_roster.tool_default(vendor))
+    except Exception:
+        got = None
+    return vendor, got[1] if got else model
+
+
+def _offered(model):
+    """The model, or the one that stands in for it when it is gone, for callers that name no vendor (rules/review_pick.py)."""
+    base = lambda n: model_catalogue.split_effort(n)[0]
+    new = [stand_in(v, model) for v, x in ((model_roster.load() or {}).get('agents') or {}).items() if base(model) in map(base, x['models'])]
+    return new[0][1] or model if new and all(new) else model
 
 
 def _read(path, optional=False, notes=None):
@@ -87,9 +120,15 @@ def _label(entry):
     return f"{value}/{entry['effort']}" if entry.get('effort') else value
 
 
-def matrix(notes=None):
+def _has_model(entry, roles):
+    return not entry or 'role' not in entry or bool(roles.get(entry['role']))
+
+
+def matrix(notes=None, chosen=False, used=False):
     """Return grade → vendor → cell, with the winning layer and current model.
-    notes (a list) collects why a layer or the catalogue was ignored."""
+    notes (a list) collects why a layer or the catalogue was ignored. A role of mine or tuned that has no model yet changes nothing: what
+    counted before it does (`meanwhile` of the cell, see set_cell, else, while there is no catalogue, the layer below). chosen: show that role all
+    the same, with the reason. used: the layer below counts also when the catalogue was read and has no such role."""
     shipped = _read(SHIPPED)
     layers = {layer: _read(_state_path(layer), optional=True, notes=notes) for layer in ('tuned', 'mine')}
     if layers['tuned'] and _tuned_by_auto() and not auto_settings()['auto']:
@@ -103,15 +142,22 @@ def matrix(notes=None):
         for vendor, entry in vendors.items():
             layer = 'shipped'
             for name, overrides in layers.items():
-                if vendor in overrides.get(grade, {}):
-                    entry, layer = overrides[grade][vendor], name
-            value, effort = _choice(entry)
+                if vendor not in overrides.get(grade, {}):
+                    continue
+                over, roles = overrides[grade][vendor], (catalogue['vendors'].get(vendor) or {}).get('roles') or {}
+                if not chosen and not _has_model(over, roles) and 'meanwhile' in over:
+                    over = over['meanwhile']
+                if chosen or _has_model(over, roles) or not (used or catalogue.get('note')):
+                    entry, layer = over, name
+            value, effort = _choice(entry, raw=True)
             cell_data = dict(value=value, effort=effort, layer=layer, resolved_model=None)
             if isinstance(value, dict):
                 cell_data['resolved_model'] = value['model']
+                if got := stand_in(vendor, value['model'], catalogue):
+                    cell_data.update(resolved_model=_listed(vendor, got[1], effort), reason=f'{vendor} no longer offers {value["model"]}; role {got[0]} is used instead: {got[1] or "no model"}')
             elif value is not None:
                 info = catalogue['vendors'].get(vendor, {})
-                cell_data['resolved_model'] = info.get('roles', {}).get(value)
+                cell_data['resolved_model'] = _listed(vendor, info.get('roles', {}).get(value), effort)
                 if cell_data['resolved_model'] is None:
                     cell_data['reason'] = catalogue.get('note') or f'{vendor} has no model for role {value}'
             result[grade][vendor] = cell_data
@@ -174,15 +220,24 @@ def _light(roles, unranked):
     return [m for m in unranked if m.startswith(f'{roles[0]}-') and LIGHT & set(m[len(roles[0]):].split('-'))]
 
 
+def _listed(vendor, model, effort=None):
+    """The name of a role as the vendor lists it. A list with only x-high and x-low has no x: the one with this effort, else the strongest."""
+    own = _own_names(vendor)[0] if model else []
+    tails = {e: n for n in own for b, e in [model_catalogue.split_effort(n)] if e and b == model}
+    if model in own or not tails:
+        return model
+    return tails.get(effort) or tails[max(tails, key=model_catalogue.EFFORT_SUFFIX.index)]
+
+
 def _strength(vendor, row, catalogue):
     """Models of a vendor, strongest first: by role (one alone is followed by its light version), else those of policy it still lists, else its
     list."""
     info = catalogue['vendors'].get(vendor) or {}
     roles = info.get('roles') or {}
     if ranked := [roles[r] for r in model_catalogue.ROLES if roles.get(r)]:
-        return ranked if len(ranked) > 1 else ranked + _light(ranked, info.get('unranked') or [])
+        return [_listed(vendor, m) for m in (ranked if len(ranked) > 1 else ranked + _light(ranked, info.get('unranked') or []))]
     veto = model_catalogue._lst(model_roster.cfg()['vetoed'], vendor)
-    ids = [m['id'] for m in row.get('models') or [] if isinstance(m, dict) and m.get('id') and m['id'] not in veto]
+    ids = [m['id'] for m in row.get('models') or [] if isinstance(m, dict) and m.get('id') and m['id'] not in veto and not model_roster.is_gone(vendor, m['id'])]
     own = [i for i in ids if i.startswith(f'{vendor}-')] or ids      # agy lists models of other vendors too
     seeds = model_catalogue.role_tiers().get(vendor) or []
     return [m for m in seeds if m in ids] or own or seeds
@@ -215,7 +270,7 @@ def ready_defaults(cfg):
         crew, ladder = cfg.get('crew_default') or {}, cfg.get('ladder') or {}
         if not usable or not any(c[0] in gone for c in crew.values()):
             return cfg
-        cells, catalogue, vendors = matrix(), model_catalogue.resolve(), list(ladder.get('vendors') or ['claude', 'codex'])
+        cells, catalogue, vendors = matrix(used=True), model_catalogue.resolve(), list(ladder.get('vendors') or ['claude', 'codex'])
         names = {v: _strength(v, info, catalogue) for v, info in usable.items()}
         shared, crew = _shared_login(), dict(crew)
         order = sorted(usable, key=lambda v: (not usable[v].get('ready'), v not in vendors, v in shared, vendors.index(v) if v in vendors else 0))
@@ -224,7 +279,7 @@ def ready_defaults(cfg):
             pick = next((v for v in order if (row.get(v) or {}).get('value') is not None), None)
             if vendor in gone and pick:
                 value = row[pick]['value']
-                crew[grade] = [pick, value['model'] if isinstance(value, dict) else _at(names[pick], value)]
+                crew[grade] = [pick, row[pick]['resolved_model'] if isinstance(value, dict) else _at(names[pick], value)]
         vendors += [v for v in dict.fromkeys(c[0] for c in crew.values()) if v in usable and v not in vendors]
         models = {**{v: n[::-1] for v, n in names.items() if n}, **(ladder.get('models') or {})}
         return dict(cfg, crew_default=crew, _configured_crew_default=cfg['crew_default'], ladder=dict(ladder, models=models, vendors=vendors))
@@ -241,7 +296,8 @@ def _check_cell(grades, grade, vendor):
 
 
 def cell(grade, vendor):
-    cells = matrix()
+    """The cell as it was chosen, also when its role has no model yet."""
+    cells = matrix(chosen=True)
     _check_cell(cells, grade, vendor)
     return cells[grade][vendor]
 
@@ -343,8 +399,13 @@ def _own_names(vendor):
     """(names on the vendor's own list, exactly as listed; names it must not use)."""
     roster = ((model_roster.load() or {}).get('agents', {}).get(vendor) or {}).get('models', {})
     rules = model_roster.cfg()
-    gone = {n for n, e in roster.items() if (e or {}).get('status') == 'retired'} | set(model_roster._lst(rules['vetoed'], vendor))
-    return [n for n in dict.fromkeys([*roster, *model_roster._lst(rules['pinned'], vendor)]) if n not in gone], gone
+    gone = {n for n, e in roster.items() if (e or {}).get('status') == 'retired' or model_catalogue.never_listed(e or {})}
+    gone = (gone - set(model_roster._lst(rules['pinned'], vendor))) | set(model_roster._lst(rules['vetoed'], vendor))
+    # the roster leaves out an exact name that its alias covers (claude-opus-5-6 next to opus); the tool reports it, so it can be chosen
+    exact = [n for n in model_roster.discover_claude('') if model_roster.parse_name(n)[1]] if vendor == 'claude' and roster else []
+    names = [*roster, *exact, *model_roster._lst(rules['pinned'], vendor)]
+    gone |= {n for n in names if model_roster.is_gone(vendor, n)}      # refused by the vendor: a pin does not bring it back
+    return [n for n in dict.fromkeys(names) if n not in gone], gone
 
 
 def versions(vendor, info, per_family=2):
@@ -352,9 +413,11 @@ def versions(vendor, info, per_family=2):
     An alias on the vendor's list opens its family in the catalogue; a vendor listing exact names offers only those, as listed:
     claude-opus-5-5-high keeps its tail ('effort'), because the bare claude-opus-5-5 is not on that list."""
     prefix = _alias_prefix(vendor)
-    if not prefix:
-        return []
     own, gone = _own_names(vendor)
+    if not prefix:                  # no families to follow: only the names that exist with an effort tail alone (gemini-4-carbon-high)
+        tailed = [(n, *model_catalogue.split_effort(n)) for n in own]
+        return [{'id': n, 'alias': base.split('-', 1)[0], 'version': base.split('-', 1)[1], 'effort': effort}
+                for n, base, effort in tailed if effort and '-' in base and base not in own]
     details = info.get('models') or {}
     pool = [(name, (details.get(model_catalogue.split_effort(name)[0]) or {}).get('release_date')) for name in own]
     if named := aliases(vendor, info):
@@ -362,7 +425,7 @@ def versions(vendor, info, per_family=2):
         data, _ = model_catalogue._read(model_catalogue.CATALOGUE)
         providers = data.get('providers') if isinstance(data, dict) else None
         listed = (providers.get(provider) if isinstance(providers, dict) else None) or {}
-        pool += [(m.get('id'), m.get('release_date')) for m in listed.values() if m.get('family') in {prefix + n for n in named}]
+        pool = [(m.get('id'), m.get('release_date')) for m in listed.values() if m.get('family') in {prefix + n for n in named}] + pool
     found = {}
     for name, date in sorted(pool, key=lambda x: len(x[0] or '')):          # the undated id wins over its dated copy
         base, effort = model_catalogue.split_effort(name)
@@ -389,7 +452,7 @@ def _known_model(vendor, model, info):
         raise ValueError(f'Invalid model ID {model!r} for {vendor}')
     details = info.get('models', {})
     own, _ = _own_names(vendor)
-    if _alias_prefix(vendor) and model not in own and any(model_catalogue.split_effort(n)[0] == model for n in own):
+    if model not in own and any(model_catalogue.split_effort(n)[0] == model for n in own):
         raise ValueError(f'Unknown model {model!r} for {vendor}: its list only has this version with an effort tail')
     if model in details or any(entry.get('id') == model for entry in details.values()):
         return model
@@ -399,15 +462,13 @@ def _known_model(vendor, model, info):
         return model
     # The catalogue can collapse distinct roster IDs when it splits off effort.
     if model not in own:
-        raise ValueError(f'Unknown model {model!r} for {vendor}')
+        raise ValueError(f'Unknown model {model!r} for {vendor}' + ('' if own else ': there is no list of its models yet; run `avalon setup` once'))
     return model
 
 
 def set_cell(grade, vendor, value, effort=None, who='owner'):
     _check_cell(_read(SHIPPED), grade, vendor)
     info = model_catalogue.resolve()['vendors'].get(vendor, {})
-    if effort is not None and effort not in info.get('efforts', []):
-        raise ValueError(f'Unsupported effort {effort!r} for {vendor}')
     if value is None:
         if effort is not None:
             raise ValueError('A disabled cell cannot have an effort')
@@ -418,8 +479,20 @@ def set_cell(grade, vendor, value, effort=None, who='owner'):
         entry = {'role': value, 'effort': effort}
     else:
         raise ValueError(f'Invalid model choice {value!r}; use a role ({", ".join(model_catalogue.ROLES)}), a model, or null')
+    # without the public list the efforts of a vendor are not known: take those in its own names, else any usual one
+    tails = {e for n in _own_names(vendor)[0] if (e := model_catalogue.split_effort(n)[1])} if not info else ()
+    if effort is not None and effort not in (info.get('efforts', []) if info else tails or model_catalogue.EFFORT_SUFFIX):
+        raise ValueError(f'Unsupported effort {effort!r} for {vendor}')
+    roles = info.get('roles') or {}
     with _edit_mine() as (path, grades):
-        grades.setdefault(grade, {})[vendor] = entry
+        row = grades.setdefault(grade, {})
+        if vendor in row and not _has_model(entry, roles):          # not usable yet: keep what counts until it is
+            old = row[vendor]
+            if _has_model(old, roles):
+                entry['meanwhile'] = old and {k: v for k, v in old.items() if k != 'meanwhile'}
+            elif 'meanwhile' in old:
+                entry['meanwhile'] = old['meanwhile']
+        row[vendor] = entry
         _save(path, {'grades': grades}, who, f'set {grade}/{vendor} to {_label(entry)}')
 
 
@@ -455,10 +528,11 @@ def main(argv=None):
     set_parser.add_argument('--effort')
     commands.add_parser('reset')
     args = parser.parse_args(argv)
+    who = f"{os.environ.get('AVALON_ACTOR') or os.environ.get('USER') or 'owner'} via cli"
 
     try:
         if args.command == 'show':
-            cells = matrix()
+            cells = matrix(chosen=True)
             if args.json:
                 print(json.dumps(cells, ensure_ascii=False, indent=2))
             else:
@@ -469,11 +543,14 @@ def main(argv=None):
                 value = None
             elif value.startswith('model:'):
                 value = {'model': value.removeprefix('model:')}
-            set_cell(args.grade, args.vendor, value, args.effort, who='owner via cli')
+            set_cell(args.grade, args.vendor, value, args.effort, who=who)
+            if (c := cell(args.grade, args.vendor))['value'] is not None and not c['resolved_model']:
+                hint = '' if os.path.exists(model_catalogue.CATALOGUE) else ' (run `avalon setup` once to fetch the list of models)'
+                print(f'saved, but not used yet: {c.get("reason") or "no model"}{hint}')
         elif args.command == 'clear':
-            clear_cell(args.grade, args.vendor, who='owner via cli')
+            clear_cell(args.grade, args.vendor, who=who)
         else:
-            print(f"Cleared {reset_mine(who='owner via cli')} cell(s)")
+            print(f"Cleared {reset_mine(who=who)} cell(s)")
     except (OSError, ValueError) as e:
         parser.error(str(e))
 

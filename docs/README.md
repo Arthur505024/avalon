@@ -22,6 +22,7 @@ Find your question, open the page. Most pages say at the top whether their part 
 | check my AI tools and run a first card | [First run](setup.md) |
 | check that this machine is ready | [Doctor](doctor.md) |
 | run it on my own repository | [Your project](your-project.md) |
+| let Claude write code on a Mac | [Sandbox on macOS](macos.md) |
 | fix a problem | [Troubleshooting](troubleshooting.md) |
 | update to a newer version | [Update](update.md) |
 
@@ -58,6 +59,7 @@ Find your question, open the page. Most pages say at the top whether their part 
 | add a project, or work with pull requests | [Projects](settings/projects.md) |
 | run more cards at once, or change time limits | [Scheduler](settings/scheduler.md) |
 | choose which model does which work | [Model matrix](settings/model-matrix.md), [Model tuning](settings/model-tuning.md) |
+| open the board in my browser | [`avalon open`](install.md#good-to-know) |
 | choose the languages | [Languages](settings/language.md) |
 | tell Avalon which plans I pay for | [Plans](settings/plans.md) |
 | set hours without new work | [Environments and quiet hours](settings/environments.md) |
@@ -71,6 +73,7 @@ Find your question, open the page. Most pages say at the top whether their part 
 |---|---|
 | open cards from a script | [HTTP API](api/README.md) |
 | use it from Claude Code, Codex or Gemini CLI | [Client kit](client-kit.md) |
+| see traces in Tempo or another tool | [Tracing](tracing.md) |
 | use it with a team | [Use with a team](team-use.md) |
 | know how the sign-in at the vendors works | [AI account sign-in](signin.md) |
 
@@ -86,6 +89,7 @@ Find your question, open the page. Most pages say at the top whether their part 
 | check the bookkeeping | [Conservation checks](conservation.md) |
 | start an AI tool without a card, or connect a new one | [dispatch](../skills/dispatch/README.md), [Vendors](../skills/dispatch/vendors.md) |
 | record the terminal demo | [Terminal recordings](demo/recording.md) |
+| build or change one of the redesigned pages | [New pages](new-pages.md) |
 | add a language to a page | [Interface languages](i18n.md) |
 | write a report that can be checked | [Report format](report-format.md) |
 

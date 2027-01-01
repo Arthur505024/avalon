@@ -2,11 +2,12 @@
 """The model list: finds new models, retires those that no longer answer, applies pinned and vetoed. It calls no model and costs no quota.
 List: model-roster.json in the state folder (mode 600), with the states listed and retired; for their order see model_catalogue.role_tiers().
 Retired = "no such model" retire_after_failures times in 7 days, or missing_checks times not in a complete list. A pinned one gets a warning
-instead.
+instead. Not picked even before that: model_catalogue.gone().
   model_roster.py tick    every hour ("Model roster" in checks.py)"""
 import contextlib, fcntl, json, os, re, subprocess, sys, time
 
 import conductor_ledgers
+import model_catalogue
 import paths
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,7 +17,7 @@ DISPATCH, CLAUDE_BIN = f'{os.path.dirname(HERE)}/skills/dispatch/dispatch', f'{p
 CLAUDE_CFG, VENDOR_LISTS = os.path.expanduser('~/.claude.json'), ('codex', 'grok')
 CLAUDE_ALIASES = ('fable', 'opus', 'sonnet', 'haiku')       # claude --help:「Use an alias for the latest model (e.g. 'fable', 'opus', or 'sonnet')」
 NOT_FOUND = re.compile(r"issue with the selected model|not_found_error|unrecognized_model|is not recognized as a known model|invalid model selection|"
-                       r"model_not_found|does not exist or you do not have access|"
+                       r"model[ _]not[ _]found|not recognized as a known model|does not exist or you do not have access|"
                        r"model[^\n]{0,60}(has been |is )?(deprecated|retired|no longer (available|supported))|unknown model", re.I)
 DEFAULTS = {'retire_after_failures': 2, 'missing_checks': 2, 'pinned': {}, 'vetoed': {}}
 EFFORT = {'xhigh': 4, 'high': 3, 'medium': 2, 'low': 1}
@@ -64,6 +65,15 @@ def _hist(r, agent, model, change, reason, now):
     r['history'] = (r.get('history') or [])[-199:] + [{'ts': int(now), 'agent': agent, 'model': model, 'change': change, 'reason': reason}]
 def _alert(r, key, text, level='warn'):
     r['alerts'] = ([x for x in r.setdefault('alerts', []) if x.get('key') != key] + [{'key': key, 'level': level, 'text': text}])[-20:]
+def is_gone(agent, model): return bool(model) and model_catalogue.gone(((load() or {}).get('agents') or {}).get(agent) or {}, model)
+def tool_default(agent):
+    """The model that the tool takes when a call names none: default_model of providers.json, else the one in the settings of Codex. None = not known."""
+    folder = os.path.dirname(DISPATCH)
+    p = (rjson(f'{folder}/providers.json') or {}).get(agent) or {}
+    if p.get('default_model') or p.get('output') != 'codex_jsonl':
+        return p.get('default_model')
+    folder in sys.path or sys.path.insert(0, folder)
+    return __import__('vendors').codex_config_model()
 def _live(x): return [m for m, e in x['models'].items() if (e or {}).get('status') != 'retired']
 
 # -- Parts of a name: family, version, effort (only to drop old versions and doubles, not to judge strength) --
@@ -173,12 +183,13 @@ def scan_failures(r, pol, now, log=None):
             continue
         newest = max(newest, ts)
         a, m = row.get('to'), row['model']
-        if not NOT_FOUND.search(str(row.get('reply') or '')) or a not in r['agents']:
+        if not (NOT_FOUND.search(str(row.get('reply') or '')) or row.get('error') == 'not_found' and not row.get('tokens')) or a not in r['agents']:
             continue
         e = r['agents'][a]['models'].setdefault(m, {'status': 'listed', 'since': int(now), 'source': 'used', 'first_seen': int(now)})
         e['not_found'] = [t for t in (e.get('not_found') or []) if now - t < 7 * 86400] + [ts]
         changed = True
         if len(e['not_found']) >= c['retire_after_failures'] and e.get('status') != 'retired':
+            e['refused'] = int(now)
             retire(r, a, m, f'calls failed with "model not found" {len(e["not_found"])} times in 7 days', pol, now)
     if newest != since:
         r['scan_ts'], changed = newest, True
@@ -205,20 +216,57 @@ def enforce_rules(r, pol, now):
         changed |= bool(stale)
     return changed
 
-def tick(now=None, discover=True, help_text=None, refresh=True):
-    """Hourly: new models, failures, rules. Calls no model. Returns one line."""
+def mark_gone(r, now):
+    """Entries that are gone for the first time get gone and the role they had, by the files before this change. Returns [(agent, model, role)],
+    one per model without its efforts. A refusal ends after a day unless the model retired."""
+    out, before = [], model_catalogue.resolve()['vendors']
+    for a, x in r['agents'].items():
+        base = lambda m: model_catalogue.split_effort(m)[0]
+        name = lambda m: base(m) if model_catalogue.gone(x, base(m)) else m      # one effort may be gone alone
+        for e in x['models'].values():
+            if e.get('status') != 'retired' and now - e.get('refused', now) > 86400:
+                del e['refused']
+        known = {name(m) for m, e in x['models'].items() if e.get('gone')}
+        for m, e in x['models'].items():
+            if not model_catalogue.gone(x, m):
+                e.pop('gone', None)
+            elif not e.get('gone'):
+                v = before.get(a) or {}
+                e.update(gone=int(now), role=next((k for k, n in (v.get('roles') or {}).items() if base(m) in (base(n), (v['models'].get(base(n)) or {}).get('id'))), None))
+                if name(m) not in known and (e.get('refused') or e.get('status') != 'retired'):       # old retired names are no news
+                    out.append((a, name(m), e['role']))
+                known.add(name(m))
+    return out
+def log_gone(news, now):
+    """One line per model in the log of the scheduler."""
+    after = model_catalogue.resolve()['vendors'] if news else {}
+    for a, m, role in news:
+        text = f'{a} no longer offers {m}' + (f'; role {role} goes to {((after.get(a) or {}).get("roles") or {}).get(role) or "no model"}' if role else '')
+        with open(f'{STATE}/scheduler-actions.jsonl', 'a') as f:
+            f.write(json.dumps({'ts': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(now)), 'id': None, 'action': 'model-gone', 'step': a, 'reason': text}) + '\n')
+
+def tick(now=None, discover=True, help_text=None, refresh=True, refused=None):
+    """Hourly: new models, failures, rules. Calls no model. Returns one line. refused = (agent, model): a call just failed with "no such model"."""
     now, pol = int(now or time.time()), policy()
     with locked():
         r = load() or seed(pol, now)
+        was = json.dumps(r['agents'])
         changed = enforce_rules(r, pol, now) | (not os.path.exists(ROSTER))
         d = r.setdefault('discovery', {})
+        if refused:
+            ms = r['agents'].setdefault(refused[0], {'tiers': [], 'models': {}})['models']
+            ms.setdefault(refused[1], {'status': 'listed', 'since': now, 'source': 'used', 'first_seen': now})['refused'] = now
         if discover:
             ag, fresh, t = discover_antigravity(now, refresh)
             if t and t != (d.get('antigravity') or {}).get('list_ts'):
                 for a in ('gemini', 'agclaude'):
                     if a in r['agents'] or ag[a]:
                         apply_discovery(r, a, ag[a], fresh, pol, now)
+                        r['agents'][a].update({'offered': ag[a]} if fresh else {})
                 d['antigravity'], changed = {'ts': now, 'list_ts': t, 'count': len(ag['gemini']) + len(ag['agclaude']), 'complete': fresh}, True
+            for a in ('gemini', 'agclaude') if fresh else ():       # a list that an older version has read: it did not keep offered
+                if a in r['agents']:
+                    r['agents'][a].setdefault('offered', ag[a])
             if now - (d.get('claude') or {}).get('ts', 0) > 20 * 3600:
                 ids = discover_claude(help_text)
                 apply_discovery(r, 'claude', ids, False, pol, now)
@@ -228,11 +276,16 @@ def tick(now=None, discover=True, help_text=None, refresh=True):
                 ids = [m.get('id') for m in j.get('models', []) if isinstance(m, dict) and isinstance(m.get('id'), str)]
                 if j.get('t') and ids and j['t'] != (d.get(a) or {}).get('list_ts'):
                     apply_discovery(r, a, ids, False, pol, now)
+                    r['agents'][a]['offered'] = ids
                     d[a], changed = {'ts': now, 'list_ts': j['t'], 'count': len(ids), 'complete': False}, True
+                elif ids and a in r['agents']:
+                    r['agents'][a].setdefault('offered', ids)
         changed |= scan_failures(r, pol, now)
-        if changed:
+        news = mark_gone(r, now)
+        if changed or was != json.dumps(r['agents']):
             r['ts'] = now
             wjson(ROSTER, r)
+        log_gone(news, now)
     n = [e.get('status') == 'retired' for x in r['agents'].values() for e in x['models'].values()]
     return f'{n.count(False)} listed across {len(r["agents"])} agents; {n.count(True)} retired'
 

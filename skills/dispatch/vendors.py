@@ -11,7 +11,7 @@ Standard library only. Nothing here returns or prints credentials: only whether 
          release_if_reset(): lifted earlier when a newer reading shows quota again.
   sign-in  local_login(provider): this account's own file, metadata only. parse_device_auth(): URL and one-time code on a sign-in screen.
 """
-import datetime, glob, json, math, os, re, signal, stat, subprocess, sys, threading, time
+import contextlib, datetime, fcntl, glob, json, math, os, re, signal, stat, subprocess, sys, threading, time
 
 _ORCH = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../orchestration'))
 if _ORCH not in sys.path:
@@ -174,12 +174,49 @@ def codex_session_quota(home=None, max_files=20):
     return None
 
 
+# The start gate accepts readings of up to 30 minutes (decide.GATE_STALE_S). After a failed read, do not ask again for 5 minutes
+KEEP_READING_S, RETRY_FAILED_S = 1800, 300
+
+
+def _cached(old, refresh, now, max_age):
+    """Use the cache without asking: the reading is new enough, or the last attempt failed just now."""
+    return bool(old and not refresh and (now - (old.get('checked_at') or 0) < max_age or 0 <= now - (old.get('read_failed_at') or 0) < RETRY_FAILED_S))
+
+
+def _keep_last(old, q, now):
+    """Nothing newer was read and the last reading is under 30 minutes old: keep it and note only the time of the failure."""
+    if not (old and old.get('visible') and old.get('windows')) or not 0 <= now - (old.get('checked_at') or 0) < KEEP_READING_S:
+        return q
+    return q if q.get('visible') and (q.get('checked_at') or 0) >= old['checked_at'] else dict(old, read_failed_at=int(now))
+
+
+def _store(path, old, q, now):
+    """Write a reading and return what counts now. Another process can have written a newer one while this one asked: never replace that."""
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        lock = os.open(os.path.dirname(path), os.O_RDONLY)      # closing it frees the lock
+    except OSError:
+        return _keep_last(old, q, now)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cur = _rjson(path)
+        if cur and cur != old and cur.get('visible') and cur.get('windows') and (cur.get('checked_at') or 0) >= max(int(now), q.get('checked_at') or 0):
+            return cur
+        q = _keep_last(cur or old, q, now)
+        _wjson(path, q)
+    except OSError:
+        pass
+    finally:
+        os.close(lock)
+    return q
+
+
 def codex_quota(refresh=False, rpc=None, now=None, max_age=1500):
     """Codex quota, cached in usage/codex.json for 25 minutes; refresh=True really asks. Common format; visible: False when there is no reading."""
     now = now or _now()
     path = f'{USAGE_DIR}/codex.json'
     old = _rjson(path)
-    if old and not refresh and now - (old.get('checked_at') or 0) < max_age:
+    if _cached(old, refresh, now, max_age):
         return old
     res = (rpc or app_server_rpc)([{'method': 'account/rateLimits/read', 'params': {'excludeResetCreditDetails': True}}])
     r0 = (res.get(0) or {}).get('result') or {}
@@ -199,11 +236,7 @@ def codex_quota(refresh=False, rpc=None, now=None, max_age=1500):
         err = (res.get(0) or {}).get('error') or {}
         q = {'windows': [], 'checked_at': int(now), 'visible': False,
              'note': 'not visible yet' + (f' ({str(err.get("message"))[:80]})' if err.get('message') else '')}
-    try:
-        _wjson(path, q)
-    except OSError:
-        pass
-    return q
+    return _store(path, old, q, now)
 
 
 _METRIC_WINDOWS = {'5h': 'five_hour', 'week': 'seven_day', 'fable_week': 'fable_week'}
@@ -350,7 +383,7 @@ def grok_quota(refresh=False, runner=None, now=None, max_age=1500, rpc=None):
     now = now or _now()
     path = f'{USAGE_DIR}/grok.json'
     old = _rjson(path)
-    if old and not refresh and now - (old.get('checked_at') or 0) < max_age:
+    if _cached(old, refresh, now, max_age):
         return old
     res = (rpc or grok_acp_rpc)([{'method': '_x.ai/billing', 'params': {}}])
     result = (res.get(0) or {}).get('result')
@@ -373,11 +406,7 @@ def grok_quota(refresh=False, runner=None, now=None, max_age=1500, rpc=None):
         q = ({'windows': w, 'checked_at': int(now), 'visible': True, 'source': 'grok usage', 'note': 'xAI 方案的用量(grok usage)'} if w else
              {'windows': [], 'checked_at': int(now), 'visible': False,
               'note': 'not visible yet: no xAI plan quota reading; learning from tokens and quota errors'})
-    try:
-        _wjson(path, q)
-    except OSError:
-        pass
-    return q
+    return _store(path, old, q, now)
 
 
 def parse_grok_models(text):
@@ -395,7 +424,7 @@ def parse_codex_jsonl(stdout):
     """codex exec --json, one event per line: thread.started → conversation id; item.completed (agent_message) → reply;
     turn.completed.usage → tokens; turn.failed / error → error. Returns dict(reply, conversation, usage, error, ok)."""
     reply, conv, usage, err, done, model = [], None, None, None, False, None
-    for line in (stdout or '').splitlines():
+    for line in (stdout or '').split('\n'):      # not splitlines: a JSON string may contain U+2028 / U+0085
         try:
             ev = json.loads(line)
         except ValueError:
@@ -451,7 +480,7 @@ def parse_grok_json(stdout):
     """grok -p --output-format json: one object on success (text, stopReason, sessionId, usage), {"type":"error","message":…} on failure."""
     s = (stdout or '').strip()
     j = None
-    for cand in (s, s.splitlines()[-1] if s else ''):
+    for cand in (s, s.split('\n')[-1]):
         try:
             j = json.loads(cand)
             break
@@ -542,14 +571,36 @@ def _exhaustion(path):
     return current or {}
 
 
+@contextlib.contextmanager
+def file_lock(p):
+    """One writer of the file p at a time (lock file p.lock)."""
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(f'{p}.lock', os.O_WRONLY | os.O_CREAT, 0o600), 'w') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        yield
+
+
+def _exhausted_lock(path=None):
+    """For exhausted.json: a release must not delete a pause that another job writes in the same moment."""
+    return file_lock(path or EXHAUSTED)
+
+
 def mark_exhausted(agent, until=None, now=None, path=None):
-    """Quota used up: no jobs until `until` (if unknown: next midnight, UTC+8). Stores only the vendor id and times."""
+    """Quota used up: no jobs until `until` (if unknown: next midnight, UTC+8). Stores only the vendor id and times. A newer pause, written while
+    this job waited for the lock, stays as it is: an older `since` would let a reading from before that pause lift it. If a reading from after this
+    error has already lifted a pause meanwhile, nothing is written. Returns the end that holds, or None when there is no pause."""
     now = now or _now()
     until = int(until) if until and until > now else next_midnight_taipei(now)
     p = path or EXHAUSTED
-    d = _exhaustion(path)
-    d[agent] = {'until': until, 'since': int(now)}
-    _wjson(p, d)
+    with _exhausted_lock(path):
+        d = _exhaustion(path)
+        old = d.get(agent) or {}
+        if (old.get('since') or 0) > int(now) and (old.get('until') or 0) > now:
+            return old['until']
+        if int(now) < (((d.get('_released') or {}).get(agent) or {}).get('clears_before') or 0):
+            return None                      # the reading behind that release is newer than this error too
+        d[agent] = {'until': until, 'since': int(now)}
+        _wjson(p, d)
     return until
 
 
@@ -559,6 +610,11 @@ def exhausted_until(agent, now=None, path=None):
     return v if isinstance(v, (int, float)) and v > now else None
 
 
+def _deciding(q):
+    """The windows of a reading that can block all jobs of a vendor: not `other`, not of one model."""
+    return [w for w in (q or {}).get('windows') or [] if isinstance(w, dict) and w.get('group', 'main') != 'other' and not w.get('model')]
+
+
 def reading_clears(agent, q, blocked, now=None, path=None, since=None):
     """Did the vendor reset the quota early? True only if every window that can block jobs (not `other`, not of one model) was read after
     `since` (default: the pause in exhausted.json), has used_pct and is not blocked(w). An older reading or none → False."""
@@ -566,12 +622,12 @@ def reading_clears(agent, q, blocked, now=None, path=None, since=None):
     if since is None:
         e = _exhaustion(path).get(agent) or {}
         since = e.get('since') if isinstance(e.get('until'), (int, float)) and e['until'] > now else None
-    ws = [w for w in (q or {}).get('windows') or [] if isinstance(w, dict) and w.get('group', 'main') != 'other' and not w.get('model')]
+    ws = _deciding(q)
     if not isinstance(since, (int, float)) or not ws:
         return False
     for w in ws:
         t = w.get('checked_at') or q.get('checked_at')
-        if not isinstance(t, (int, float)) or t <= since or not isinstance(w.get('used_pct'), (int, float)) or blocked(w):
+        if not isinstance(t, (int, float)) or int(t) <= since or not isinstance(w.get('used_pct'), (int, float)) or blocked(w):
             return False
     return True
 
@@ -581,12 +637,42 @@ def release_if_reset(agent, q, blocked, now=None, path=None):
     now = now or _now()
     if not reading_clears(agent, q, blocked, now, path):
         return None
-    d = _exhaustion(path)
-    rec = {'note': '提前重置,解除停派', 'at': int(now), 'paused': d.pop(agent, None), 'reading_at': q.get('checked_at'),
-           'windows': [{k: w.get(k) for k in ('name', 'used_pct', 'resets_at', 'checked_at')} for w in q.get('windows') or [] if isinstance(w, dict)]}
-    d.setdefault('_released', {})[agent] = rec
-    _wjson(path or EXHAUSTED, d)
+    with _exhausted_lock(path):
+        d = _exhaustion(path)
+        since = (d.get(agent) or {}).get('since')
+        if since is None or not reading_clears(agent, q, blocked, now, since=since):
+            return None                      # the pause was removed or replaced by a newer one
+        rec = {'note': '提前重置,解除停派', 'at': int(now), 'paused': d.pop(agent), 'reading_at': q.get('checked_at'),
+               'clears_before': min(int(w.get('checked_at') or q['checked_at']) for w in _deciding(q)),      # an error from before this is settled
+               'windows': [{k: w.get(k) for k in ('name', 'used_pct', 'resets_at', 'checked_at')} for w in q.get('windows') or [] if isinstance(w, dict)]}
+        d.setdefault('_released', {})[agent] = rec
+        _wjson(path or EXHAUSTED, d)
     return rec
+
+
+def newer_entries(mine, disk, began, now=None):
+    """Roster entries to save: `mine`, but for each vendor the entry on disk when another run judged it after `began` (the start of this run) and
+    knows more: the newer quota reading, or with the same reading the later judgement. The later one also holds if it found the vendor
+    not installed, signed out or not verified, whatever the readings."""
+    now = now or _now()
+    num = lambda v: v if isinstance(v, (int, float)) else 0
+    judged = lambda x: num(x.get('judged_at'))
+
+    def read(x):
+        q = x.get('quota') or {}
+        return max([num(q.get('checked_at'))] + [num(w.get('checked_at')) for w in _deciding(q)])
+
+    def barred(x):
+        return not x.get('installed') or x.get('logged_in') is False or bool(x.get('ready_unverified') and not x.get('ready'))
+    other = {x.get('agent'): x for x in disk or [] if isinstance(x, dict) and judged(x) and began <= judged(x) <= now}
+    out = []
+    for m in mine:
+        o = other.get(m.get('agent'))
+        if o and (judged(m) or read(m)):     # a legacy entry can still have a reading; the free local ones have neither time
+            late, early = (o, m) if judged(o) > judged(m) else (m, o)
+            m = late if barred(late) or read(late) >= read(early) else early
+        out.append(m)
+    return out
 
 
 _RESETS_IN = re.compile(r'Resets in (?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?', re.I)
@@ -676,7 +762,7 @@ def parse_device_auth(pane):
 
 
 # Sandbox kinds, the same set as sandboxes.KINDS (a test compares them). In providers.json: "sandbox": {"read": kind, "work": kind}.
-SANDBOX_KINDS = ('none', 'bwrap', 'vendor_native', 'landlock_verified')
+SANDBOX_KINDS = ('none', 'bwrap', 'seatbelt', 'vendor_native', 'landlock_verified')
 
 
 def sandbox_kinds(p):

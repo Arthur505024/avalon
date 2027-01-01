@@ -1,7 +1,7 @@
 """Subprocess stdio JSON-RPC tests for orchestration/avalon_mcp.py against a fake local HTTP API."""
 import _util  # noqa: F401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json, os, selectors, shutil, subprocess, sys, tempfile, threading, unittest
+import hashlib, json, os, selectors, shutil, subprocess, sys, tempfile, threading, unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -369,6 +369,63 @@ class OpenQuestOnTheRealApi(real_api.Base):
         self.assertEqual(self.open(what='顯示版本')['id'], first['id'])
         self.assertEqual(sorted(os.listdir(self.ctx['requests_dir'])), saved)
         self.assertNotEqual(self.open(what='顯示版本', done_when='Something else')['id'], first['id'])
+
+    def test_project_is_the_tokens_only_one_or_has_to_be_named(self):
+        projects = real_api.api_v1.projects
+        core = projects.get('core')
+        known = {'core': core, 'shop': dict(core, test='make check'), 'blog': core}
+        token = lambda *names: real_api.tk.create('t', ['quests:create'], {n: ['hub-web/'] for n in names}, path=self.ctx['tokens'])[1]     # noqa: E731
+        saved = lambda made: real_api.requests._read(real_api.requests._path(made['request_id'], self.ctx['requests_dir']))                 # noqa: E731
+        with patch.object(projects, 'load', lambda *a: known):
+            made = saved(self.open(token('shop'), what='顯示版本'))
+            self.assertEqual((made['project'], made['contract']['verify']), ('shop', 'make check'))
+            self.assertEqual(saved(self.open(token('shop', 'blog'), project='blog', title='A blog page', what='顯示版本'))['project'], 'blog')
+            for names in (('shop', 'blog'), ('core', 'shop')):                                 # with core too: it is never picked silently
+                before = sorted(os.listdir(self.ctx['requests_dir']))
+                with self.assertRaises(avalon_mcp.ToolError) as caught:
+                    self.open(token(*names), title='Which one', what='顯示版本')
+                err = caught.exception.payload
+                self.assertEqual((err['error'], err['projects'], err['created']), ('project_required', sorted(names), False))
+                self.assertIn(', '.join(sorted(names)), err['message'])
+                self.assertEqual(sorted(os.listdir(self.ctx['requests_dir'])), before)
+            full = real_api.tk.create('t', ['quests:create'], {n: ['hub-web/'] for n in ('core', 'shop')}, per_day=1, path=self.ctx['tokens'])[1]
+            self.open(full, project='shop', title='The one of today', what='顯示版本')
+            with patch.object(briefs, '_interface_lang', lambda _: 'en'), self.assertRaises(avalon_mcp.ToolError) as caught:
+                self.open(full, title='One more', what='Show the version')                        # nothing else to correct: the cap is the first answer
+            self.assertEqual((caught.exception.payload['error'], caught.exception.payload['projects']), ('project_required', ['core', 'shop']))
+            with self.assertRaises(avalon_mcp.ToolError) as caught:
+                self.open(token('shop'), project='blog', what='顯示版本')
+            self.assertEqual((caught.exception.payload['error'], caught.exception.payload['projects']), ('not_allowed', ['shop']))
+        for bad in ('', '  ', 5):
+            with self.assertRaises(avalon_mcp.ToolError) as caught:
+                self.open(project=bad)
+            self.assertEqual(caught.exception.payload['error'], 'invalid_arguments')
+
+    def test_test_command_with_commas_is_sent_whole(self):
+        projects = real_api.api_v1.projects
+        command = "cd app && python3 -c 'print(1, 2)' && python3 -m unittest"
+        known = {'core': projects.get('core'), 'shop': dict(projects.get('core'), test=command, test_aliases=['make check'])}
+        with patch.object(projects, 'load', lambda *a: known):
+            token = real_api.tk.create('t', ['quests:create'], {'shop': ['hub-web/']}, path=self.ctx['tokens'])[1]
+            made = self.open(token, what='顯示版本')
+        self.assertEqual(real_api.requests._read(real_api.requests._path(made['request_id'], self.ctx['requests_dir']))['contract']['verify'], command)
+        old_server = {'errors': [{'path': 'contract.verify', 'message': 'x', 'hint': 'Use one of: make check, make test'}]}
+        self.assertEqual(avalon_mcp._install_wants(old_server, 'English', 'x'), ('English', 'make check'))
+
+    def test_project_has_to_be_named_also_when_another_token_opened_the_same_for_core(self):
+        self.open(what='顯示版本')
+        both = real_api.tk.create('b', ['quests:create'], {'core': ['hub-web/'], 'shop': ['hub-web/']}, path=self.ctx['tokens'])[1]
+        with self.assertRaises(avalon_mcp.ToolError) as caught:
+            self.open(both, what='顯示版本')
+        self.assertEqual((caught.exception.payload['error'], caught.exception.payload['projects']), ('project_required', ['core', 'shop']))
+
+    def test_quests_of_the_default_project_keep_their_request_id(self):
+        content = QUEST['title'], QUEST['what'], QUEST['scope'], QUEST['done_when']
+        old = avalon_mcp.build_quest(*content)
+        self.assertEqual(old['request_id'], 'mcp-' + hashlib.sha256(json.dumps(list(content)).encode()).hexdigest()[:24])
+        self.assertNotIn('project', old)
+        self.assertEqual(avalon_mcp.build_quest(*content, project='core'), old)
+        self.assertNotEqual(avalon_mcp.build_quest(*content, project='shop')['request_id'], old['request_id'])
 
     def test_another_token_gets_the_conflict_as_an_error_with_the_quest_id(self):
         first = self.open(what='顯示版本')

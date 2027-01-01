@@ -27,15 +27,15 @@ def work_copy(text):
 
 CARRY = ('rescuer_why', 'review_blockers')   # kept until the next build ends: written by a resume (rescue.resume)
 
-# Prompts in work_language; the result block names interface_language. 14 parts, from the opening to the size limit
+# Prompts in work_language; the result block names interface_language. 13 parts, from the opening to the size limit
 _PACK = {
-    'en': ('You are implementing QUEST {id} in its own work copy (scheduler dispatch, not a request the owner typed in person).', 'Task:', 'Explanation:', 'Contract:', '(none)', 'Only change files inside allowed_paths, and stay within max_diff_lines. Do not deploy or edit backlog/tasks.json.', 'Commit with git add and git commit (one line on what changed).', 'If the fix must change a file outside allowed_paths, do not guess or edit it: ask for every file you need now, one line each as NEEDS_SCOPE: <path> — <why>, then stop.', 'End with a result block in plain {lang} (no file or function names): RESULT_BEGIN on its own line; done: what you did (2-3 lines, one each); check: where the owner can see it (one line); RESULT_END on its own line.', '## Rescuer instructions (instructions from the rescuer; follow them, they outrank your judgment):', '## Blockers the last review left (still to fix):', 'This is repair round {n}. The last round failed because:', 'Handle this first (the card was sent back after merge and re-applying it conflicts):', 'Size limit: {f} has {n} lines left before its limit; put new code in a new module, not in this file.'),
-    'zh-TW': ('你在一份獨立的工作副本裡實作 QUEST {id}(排程器派工,不是主人親自交辦)。', '任務:', '說明:', '合約:', '(無)', '只改 allowed_paths 內的檔案,增刪合計不超過 max_diff_lines。不要上線、不要改 backlog/tasks.json。', '做完用 git add 與 git commit 提交(訊息一行,寫清楚做了什麼)。', '若修好必須改 allowed_paths 以外的檔:不要猜、不要改它,需要的檔一次全列,每行一個 NEEDS_SCOPE: <路徑> — <為什麼>,然後停下。', '回覆最後附上結果區塊(白話{lang},不寫檔名或函式名):RESULT_BEGIN 一行;done: 做了什麼(2-3 行,每行一件);check: 主人可以去哪裡看到什麼(一行);RESULT_END 一行。', '## 救援者的指示(instructions from the rescuer;人工續跑時寫的診斷,照做,優先於你自己的判斷):', '## 最近一次審查留下的 blocker(續跑前的審查退件;仍要修):', '這是第 {n} 輪重修。上一輪沒過的原因:', '先處理這件(卡片合併後被退回,改動放回分支時和主線衝突):', '檔案大小上限:{f} 離上限只剩 {n} 行;新程式碼放進新的模組,不要加在這個檔。'),
-    'zh-CN': ('你在一份独立的工作副本里实现 QUEST {id}（调度器派工，不是主人亲自交办）。', '任务:', '说明:', '合约:', '(无)', '只改 allowed_paths 内的文件，增删合计不超过 max_diff_lines。不要上线，不要改 backlog/tasks.json。', '做完用 git add 与 git commit 提交（消息一行，写清楚做了什么）。', '若修好必须改 allowed_paths 以外的文件：不要猜，不要改它，需要的文件一次全列，每行一个 NEEDS_SCOPE: <路径> — <为什么>，然后停下。', '回复最后附上结果区块（白话{lang}，不写文件名或函数名）: RESULT_BEGIN 一行; done: 做了什么（2-3 行，每行一件）; check: 主人可以去哪里看到什么（一行）; RESULT_END 一行。', '## 救援者的指示(instructions from the rescuer; 人工续跑时写的诊断，照做，优先于你自己的判断):', '## 最近一次审查留下的 blocker（续跑前的审查退件；仍要修）:', '这是第 {n} 轮重修。上一轮没过的原因:', '先处理这件（卡片合并后被退回，改动放回分支时和主线冲突）:', '文件大小上限：{f} 离上限只剩 {n} 行；新代码放进新的模块，不要加在这个文件。'),
-    'ja': ('独立した作業コピーで QUEST {id} を実装する（スケジューラの派工であり、オーナー本人が直接頼んだ仕事ではない）。', '仕事:', '説明:', '契約:', '(なし)', '変えてよいのは allowed_paths の中だけで、増減は max_diff_lines 以内。リリースしない。backlog/tasks.json は変えない。', '終わったら git add と git commit で提出する（何をしたか一行で）。', '直すのに allowed_paths の外が要るなら、推測も変更もせず、必要なファイルを一度に全部、一行ずつ NEEDS_SCOPE: <path> — <why> と書いて止まる。', '返信の最後に、人が読む結果を{lang}で付ける（ファイル名や関数名は書かない）: RESULT_BEGIN の一行; done: 何をしたか（2〜3行、一行に一つ）; check: オーナーがどこで見られるか（一行）; RESULT_END の一行。', '## 救助者の指示 (instructions from the rescuer; 人の再開時の診断。これに従い、自分の判断より優先):', '## 直前のレビューが残した blocker（まだ直す）:', 'これは {n} 回目のやり直し。前回落ちた理由:', '先にこれを処理する（カードはマージのあと戻され、載せ直すと衝突する）:', 'ファイルサイズ上限: {f} は上限まで残り {n} 行。新しいコードはこのファイルではなく新しいモジュールに入れる。'),
+    'en': ('You are implementing QUEST {id} in its own work copy (scheduler dispatch, not a request the owner typed in person).', 'Task:', 'Explanation:', 'Contract:', '(none)', 'Only change files inside allowed_paths, and stay within max_diff_lines. Do not deploy or edit backlog/tasks.json.', 'If the fix must change a file outside allowed_paths, do not guess or edit it: ask for every file you need now, one line each as NEEDS_SCOPE: <path> — <why>, then stop.', 'End with a result block in plain {lang} (no file or function names): RESULT_BEGIN on its own line; done: what you did (2-3 lines, one each); check: where the owner can see it (one line); RESULT_END on its own line.', '## Rescuer instructions (instructions from the rescuer; follow them, they outrank your judgment):', '## Blockers the last review left (still to fix):', 'This is repair round {n}. The last round failed because:', 'Handle this first (the card was sent back after merge and re-applying it conflicts):', 'Size limit: {f} has {n} lines left before its limit; put new code in a new module, not in this file.'),
+    'zh-TW': ('你在一份獨立的工作副本裡實作 QUEST {id}(排程器派工,不是主人親自交辦)。', '任務:', '說明:', '合約:', '(無)', '只改 allowed_paths 內的檔案,增刪合計不超過 max_diff_lines。不要上線、不要改 backlog/tasks.json。', '若修好必須改 allowed_paths 以外的檔:不要猜、不要改它,需要的檔一次全列,每行一個 NEEDS_SCOPE: <路徑> — <為什麼>,然後停下。', '回覆最後附上結果區塊(白話{lang},不寫檔名或函式名):RESULT_BEGIN 一行;done: 做了什麼(2-3 行,每行一件);check: 主人可以去哪裡看到什麼(一行);RESULT_END 一行。', '## 救援者的指示(instructions from the rescuer;人工續跑時寫的診斷,照做,優先於你自己的判斷):', '## 最近一次審查留下的 blocker(續跑前的審查退件;仍要修):', '這是第 {n} 輪重修。上一輪沒過的原因:', '先處理這件(卡片合併後被退回,改動放回分支時和主線衝突):', '檔案大小上限:{f} 離上限只剩 {n} 行;新程式碼放進新的模組,不要加在這個檔。'),
+    'zh-CN': ('你在一份独立的工作副本里实现 QUEST {id}（调度器派工，不是主人亲自交办）。', '任务:', '说明:', '合约:', '(无)', '只改 allowed_paths 内的文件，增删合计不超过 max_diff_lines。不要上线，不要改 backlog/tasks.json。', '若修好必须改 allowed_paths 以外的文件：不要猜，不要改它，需要的文件一次全列，每行一个 NEEDS_SCOPE: <路径> — <为什么>，然后停下。', '回复最后附上结果区块（白话{lang}，不写文件名或函数名）: RESULT_BEGIN 一行; done: 做了什么（2-3 行，每行一件）; check: 主人可以去哪里看到什么（一行）; RESULT_END 一行。', '## 救援者的指示(instructions from the rescuer; 人工续跑时写的诊断，照做，优先于你自己的判断):', '## 最近一次审查留下的 blocker（续跑前的审查退件；仍要修）:', '这是第 {n} 轮重修。上一轮没过的原因:', '先处理这件（卡片合并后被退回，改动放回分支时和主线冲突）:', '文件大小上限：{f} 离上限只剩 {n} 行；新代码放进新的模块，不要加在这个文件。'),
+    'ja': ('独立した作業コピーで QUEST {id} を実装する（スケジューラの派工であり、オーナー本人が直接頼んだ仕事ではない）。', '仕事:', '説明:', '契約:', '(なし)', '変えてよいのは allowed_paths の中だけで、増減は max_diff_lines 以内。リリースしない。backlog/tasks.json は変えない。', '直すのに allowed_paths の外が要るなら、推測も変更もせず、必要なファイルを一度に全部、一行ずつ NEEDS_SCOPE: <path> — <why> と書いて止まる。', '返信の最後に、人が読む結果を{lang}で付ける（ファイル名や関数名は書かない）: RESULT_BEGIN の一行; done: 何をしたか（2〜3行、一行に一つ）; check: オーナーがどこで見られるか（一行）; RESULT_END の一行。', '## 救助者の指示 (instructions from the rescuer; 人の再開時の診断。これに従い、自分の判断より優先):', '## 直前のレビューが残した blocker（まだ直す）:', 'これは {n} 回目のやり直し。前回落ちた理由:', '先にこれを処理する（カードはマージのあと戻され、載せ直すと衝突する）:', 'ファイルサイズ上限: {f} は上限まで残り {n} 行。新しいコードはこのファイルではなく新しいモジュールに入れる。'),
 }
 
-# Next to the scope line: tests that may be edited, file names only. Not in _PACK (a language pack has exactly 14 parts).
+# Next to the scope line: tests that may be edited, file names only. Not in _PACK (a language pack has exactly 13 parts).
 _MAY_EDIT = {
     'en': 'tests you may edit (not delete or skip): {names}',
     'zh-TW': '可以改、不能刪、不能略過的測試:{names}',
@@ -69,6 +69,9 @@ def _size_lines(task, st, line):
 
 def build_prompt(task, st):
     c, (p, lang, work) = task.get('contract') or {}, _pack(task)
+    verify = c.get('verify')
+    if verify == 'Run tests/run.sh and verify the requested behavior.':  # default saved by older versions for any project
+        verify = "Run the project's test command and verify the requested behavior."
     lines = [p[0].format(id=task['id']),
              *([R.language.prompts(work)['api_data']] if task.get('source') == 'api' else []),
              f'{p[1]}{R._q(task, task.get("title"))}', R._q(task, task.get('note')),
@@ -76,21 +79,21 @@ def build_prompt(task, st):
              *R.owner_words(task), '', p[3],
              f'- done_when:{R._q(task, c.get("done_when"))}', f'- allowed_paths:{json.dumps(R._scope_paths(st, task), ensure_ascii=False)}',
              *_may_edit(task, st, work),
-             f'- max_diff_lines:{st["max_diff"]}', f'- verify:{c.get("verify")}', f'- not_doing:{c.get("not_doing") or p[4]}',
-             '', p[5], *_size_lines(task, st, p[13]), p[6], R.guarded_words_rule(work), test_rules.rules(work), p[7], p[8].format(lang=lang)]
+             f'- max_diff_lines:{st["max_diff"]}', f'- verify:{verify}', f'- not_doing:{c.get("not_doing") or p[4]}',
+             '', p[5], *_size_lines(task, st, p[12]), R.guarded_words_rule(work), test_rules.rules(work), p[6], p[7].format(lang=lang)]
     st.pop('goal_instructions', None)
     with contextlib.suppress(Exception):
         import goals
         lines += goals.prompt_lines(task, st, (st.get('built_by') or [None])[0])
     if st.get('rescuer_why'):
-        lines += ['', p[9], st['rescuer_why']]
+        lines += ['', p[8], st['rescuer_why']]
     fail = st.get('fail') or ''
     if left := [ln for ln in str(st.get('review_blockers') or '').splitlines() if ln.strip() and ln.strip() not in fail]:
-        lines += ['', p[10], *left]
+        lines += ['', p[9], *left]
     if fail:
-        lines += ['', p[11].format(n=st['round']), fail]
+        lines += ['', p[10].format(n=st['round']), fail]
     if redo := R.redo_pending(st):              # a conflict to resolve: not kept in 'fail', which a resume clears
-        lines += ['', p[12], redo]
+        lines += ['', p[11], redo]
     body = '\n'.join(lines) + '\n'
     return R.safe_title(task['id'], f'QUEST {task["id"]} {task.get("title") or ""}', body) + '\n' + body
 
@@ -111,6 +114,19 @@ def build_timed_out(rc, text):
     """The build hit the time limit of dispatch: exit code 124, or the timeout line anywhere in the tail (a long diffstat may follow it).
     A build that the scheduler killed ('timeout') counts as a failed round."""
     return rc == 124 or (rc not in (0, 'timeout') and bool(DISPATCH_TIMEOUT_RE.search(str(text or ''))))
+
+def gone_crew(st, rc, by, now):
+    """A failed call (by = [vendor, model]) whose model the vendor no longer offers; dispatch has marked it. -> [vendor, next model or None],
+    noted in the history, and the caller runs the step again. Else None, also after 4 times in one round: then it is a failure like others."""
+    if rc in (0, 124, 'timeout', 'silent') or not by:
+        return None
+    import model_matrix
+    by = [by[0], (list(by) + [None])[1] or model_matrix.model_roster.tool_default(by[0])]      # no model named: the default of the tool
+    got = model_matrix.stand_in(*by)
+    if not got or sum(h.get('event') == 'model-gone' and h.get('round') == st.get('round') for h in st['history']) >= 4:
+        return None
+    R._note(st, 'model-gone', f'{by[0]} no longer offers {by[1]} (role {got[0]}, now {got[1] or "no model"}); {st["step"]} runs again', now)
+    return [by[0], got[1]]
 
 def _step_build(st, task, cfg, quota_ok, now):
     if w := R._resume_or_wait_quota(st, quota_ok, now, task, cfg):
@@ -135,6 +151,13 @@ def _step_build(st, task, cfg, quota_ok, now):
             return R._launch_build(st, task, cfg, now) or R._act(st, 'retry', f'{why}; same round, limit raised to {R._build_limit(st, cfg)} s', cause='build_timeout')
         st['build_timeouts'] += 1
         return R._retry(st, task, cfg, why + '\n' + R._tail(st['log']), now, quota_ok, cause='build_timeout')
+    if new := gone_crew(st, rc, st.get('built_by'), now):
+        st.update(carry)                        # no work done: the same round, with its notes
+        if not new[1] and (a := R._repick_build(st, task, cfg, new[0], quota_ok, now, 'has no model left', None)):
+            return a
+        if new[1]:
+            st.update(crew=new, pid=None, **({'crew_effort': st['effort']} if st.get('effort') else {}), **({'refresh_fix_crew': new} if st.get('refresh_fix_crew') else {}))
+            return R._launch_build(st, task, cfg, now) or R._act(st, 'advance', f'model gone; build runs again with {" ".join(new)}')
     if rc != 0 or not st.get('wt'):
         vendor = (st.get('built_by') or R._impl(st, task, cfg))[0]
         if R.is_quota_exhausted(tail, vendor, now):

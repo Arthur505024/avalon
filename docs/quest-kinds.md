@@ -26,6 +26,8 @@ A card goes through a fixed list of steps, its *pipeline*. Which one depends on 
 | `merge` | If `main` has moved, `main` is merged into the branch and the tests run again. Then the merge | Parked on a conflict |
 | `verify` | The tests, on `main` | The merge is undone, and the card is parked |
 
+The builder never commits; Avalon commits for it. The first line is the card's title, at most 72 characters, or a line such as `Edit cart.py (+1 -0)` when the title may hold a secret or a private word. Below it are the card id and the changed files. The merge commit is `Merge <card id>: <title>` and names the branch `avalon/wt-<code>` in its text. Work without a card keeps the short messages.
+
 These steps come in some cases:
 
 | Step | When |
@@ -74,9 +76,9 @@ A failed check or a rejection leads back to `compute`, up to `max_rounds` times.
 
 `plan` → `check-plan` → `approve` → `spawn` → `done`
 
-A model proposes 1 to 8 cards that do not depend on each other. Their contracts are checked with the same rules as cards you write. Then somebody approves them, and only then are they opened. The new cards belong to the same project as the plan.
+A model proposes 1 to 8 cards that do not depend on each other. Their contracts are checked with the same rules as cards you write. Then somebody approves them, and only then are they opened. The new cards belong to the same goal and project as the plan, unless a draft names another; then only you can approve it.
 
-Who approves depends on [`approval_mode`](settings/rules.md#who-approves-a-rule-change). With the default, `guarded`, new cards always wait for you. An approval holds for exactly the drafts it was given for. `approve` cannot be skipped, not even by a resume.
+Who approves depends on [`approval_mode`](settings/rules.md#who-approves-a-rule-change). With the default, `guarded`, new cards always wait for you. An approval holds for exactly the drafts it was given for. When the plan card moves to another goal or project after a mode or a model approved, and a draft would then land outside it, the plan goes back to `approve` and waits for you. `approve` cannot be skipped, not even by a resume.
 
 ## The `goal-plan` pipeline
 

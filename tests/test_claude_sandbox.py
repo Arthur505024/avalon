@@ -3,6 +3,7 @@ import _util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,20 @@ class Wrap(unittest.TestCase):
         os.symlink(f'{self.home}/disk/codex', f'{self.home}/.codex')
         a = cs.bwrap_args(self.wt, self.home, 'b', vendor='codex')
         self.assertIn(['--symlink', f'{self.home}/disk/codex', f'{self.home}/.codex'], [a[i:i + 3] for i in range(len(a))])
+
+    def test_only_a_linked_cli_or_codex_changes_the_arguments(self):
+        real, bin_ = touch(f'{self.home}/app/agy'), f'{self.home}/.local/bin'
+        for f in ('app/agy-host', '.local/bin/agy', '.local/bin/agy-host', '.local/bin/codex', '.local/bin/codex-host'):
+            touch(f'{self.home}/{f}')
+        def seen(vendor, cli):
+            with mock.patch.object(cs.shutil, 'which', lambda name: f'{bin_}/{name}'):
+                a = cs.bwrap_args(self.wt, self.home, 'b', vendor=vendor, cli=cli)
+            return mounts(a, '--ro-bind')[1:], [a[i + 1:i + 3] for i, x in enumerate(a) if x == '--symlink']
+        self.assertEqual(seen('gemini', 'agy'), ([f'{bin_}/agy'], []))
+        self.assertEqual(seen('codex', 'codex'), ([f'{bin_}/codex', f'{bin_}/codex-host'], []))
+        os.remove(f'{bin_}/agy')
+        os.symlink(real, f'{bin_}/agy')
+        self.assertEqual(seen('gemini', 'agy'), ([real, f'{real}-host'], [[real, f'{bin_}/agy']]))
 
     def test_a_check_creates_nothing(self):
         cs.bwrap_args(self.wt, self.home, 'b', placeholders=False)
@@ -180,6 +195,65 @@ class Wrap(unittest.TestCase):
         self.assertIn(wt, mounts(a, '--bind'))
         self.assertLess(a.index(self.home), a.index(wt))             # the home is emptied first, the work copy comes after it and is not covered
 
+    def services(self):
+        """A folder that stands for /run, with a resolver file and another service beside it."""
+        run = os.path.realpath(tempfile.mkdtemp(prefix='cs-run-'))
+        self.addCleanup(shutil.rmtree, run, True)
+        for name, value in (('RUN', run), ('RESOLV', f'{run}-etc/resolv.conf')):
+            self.enterContext(mock.patch.object(cs, name, value))
+        os.makedirs(f'{run}-etc')
+        self.addCleanup(shutil.rmtree, f'{run}-etc', True)
+        return run
+
+    def test_run_is_empty_for_every_vendor_and_only_the_resolver_file_comes_back(self):
+        run = self.services()
+        real = touch(f'{run}/net/resolv.conf')
+        cases = {'direct': [real], 'relative': [os.path.relpath(real, f'{run}-etc')], 'two links': [f'{run}/first/resolv.conf', real]}
+        for case, chain in cases.items():
+            at = cs.RESOLV
+            for to in chain:
+                os.makedirs(os.path.dirname(at), exist_ok=True)
+                if os.path.lexists(at):
+                    os.remove(at)
+                os.symlink(to, at)
+                at = to
+            for vendor in ('claude', *cs.PROFILES):
+                with self.subTest(case=case, vendor=vendor):
+                    a = cs.bwrap_args(self.wt, self.home, 'b', vendor=vendor)
+                    self.assertIn(run, mounts(a, '--tmpfs'))
+                    back = [a[i + 1:i + 3] for i, x in enumerate(a) if x == '--ro-bind-try']
+                    self.assertEqual(back, [[real, p] for p in ([chain[0]] if case == 'two links' else []) + [real]])
+                    self.assertLess(a.index(run), a.index(real))
+                    self.assertEqual([x for x in a if cs._under(x, run) and x not in (run, real, chain[0])], [])
+        os.remove(cs.RESOLV)
+        for kind in ('missing', 'a plain file'):                     # nothing of /run is needed then
+            with self.subTest(kind):
+                self.assertNotIn('--ro-bind-try', cs.bwrap_args(self.wt, self.home, 'b'))
+            touch(cs.RESOLV)
+
+    def test_a_work_folder_or_git_folder_in_run_works_or_is_refused_with_the_reason(self):
+        run = self.services()
+        user = f'{run}/user/{os.getuid()}'
+        for d in (run, f'{run}/user', user, f'{run}/bus'):
+            os.makedirs(d, exist_ok=True)
+            with self.subTest(d), self.assertRaisesRegex(cs.SandboxError, 'services keep their sockets'):
+                cs.bwrap_args(d, self.home, 'b')
+        os.makedirs(f'{user}/.git')                                  # a checkout, but one that would open all the user's services
+        with self.assertRaisesRegex(cs.SandboxError, 'services keep their sockets'):
+            cs.bwrap_args(user, self.home, 'b')
+        os.makedirs(f'{run}/media/disk/project/.git')                # a project on a removable disk
+        a = cs.bwrap_args(f'{run}/media/disk/project', self.home, 'b')
+        self.assertLess(a.index(run), a.index(f'{run}/media/disk/project'))
+        own = f'{run}/media/disk/project/.git/worktrees/wt'          # its work copy in the home folder: git must work there too
+        touch(f'{run}/media/disk/project/.git/HEAD', 'ref: refs/heads/main\n')
+        touch(f'{own}/commondir', '../..\n')
+        touch(f'{own}/gitdir', f'{self.wt}/.git\n')
+        touch(f'{self.wt}/.git', f'gitdir: {own}\n')
+        self.assertIn(f'{run}/media/disk/project/.git', mounts(cs.bwrap_args(self.wt, self.home, 'b'), '--ro-bind'))
+        touch(f'{self.wt}/.git', f'gitdir: {run}/media/disk/other.git\n')
+        with self.assertRaisesRegex(cs.SandboxError, 'the git folder .* is hidden'):
+            cs.bwrap_args(self.wt, self.home, 'b')
+
     def test_no_bwrap_or_no_worktree_means_no_sandbox(self):
         self.assertIsNone(cs.wrap(['claude'], os.path.join(self.home, 'missing'), self.home, '/x/bwrap'))
         self.assertIsNone(cs.wrap(['claude'], '', self.home, '/x/bwrap'))
@@ -206,6 +280,20 @@ open('made.txt', 'w').write('done')
 print(json.dumps(out))
 """
 
+RUN_PROBE = r"""
+import json, os, socket, sys
+run, reached = sys.argv[1], []
+for p in sys.argv[2:]:
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(p)
+            reached.append(p)
+        except OSError:
+            pass
+user = f'{run}/user/{os.getuid()}'
+print(json.dumps({'mode': oct(os.stat(user).st_mode & 0o777) if os.path.isdir(user) else None, 'seen': sorted(os.path.join(d, x) for d, ds, fs in os.walk(run) for x in ds + fs), 'reached': reached}))
+"""
+
 
 @unittest.skipUnless(REAL_BWRAP, 'bubblewrap is not installed')
 class Live(unittest.TestCase):
@@ -224,14 +312,17 @@ class Live(unittest.TestCase):
         touch(f'{self.wt}/.git', 'gitdir: /x')
         os.chmod(touch(f'{self.home}/.local/bin/claude', FAKE_CLI % sys.executable), 0o755)
 
+    def need_sandbox(self, why):
+        if 'namespace' in why:
+            self.skipTest('this account cannot create a sandbox here')
+
     def run_job(self, write=(), see=(), vendor='claude', cli='claude', **env):
         touch(f'{self.wt}/ask.json', json.dumps({'write': write, 'see': see}))
         with mock.patch.dict(os.environ, {**self.env, 'AVALON_STATE': f'{self.home}/state', 'AVALON_PRIVATE': f'{self.home}/private',
                                           'AVALON_GOAL_DATA': f'{self.home}/.local/share/avalon/goal-files', **env}, clear=True):
             cmd = cs.wrap([cli], self.wt, self.home, REAL_BWRAP, vendor)
             why = cs.preflight(cmd)
-            if why and 'namespace' in why:
-                self.skipTest('this account cannot create a sandbox here')
+            self.need_sandbox(why or '')
             self.assertIsNone(why)
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -280,6 +371,102 @@ class Live(unittest.TestCase):
                 got = self.run_job(write=[f'{own}/auth', f'{own}/new', *control, '.b'], see=[*secret, *others], vendor=vendor, cli=cli[vendor])
                 self.assertEqual({k for k, v in got.items() if v}, {f'write {own}/auth', f'write {own}/new'}, got)
                 self.assertTrue(self.text(f'{own}/auth').endswith('CHANGED'))
+
+    def test_codex_finds_its_helper_and_nothing_else_of_the_home_appears(self):
+        outside = os.path.realpath(tempfile.mkdtemp(prefix='cs-tools-'))
+        self.addCleanup(shutil.rmtree, outside, True)
+        script = ("#!%s\nimport json, os\nh, me = os.path.expanduser('~'), os.path.realpath(__file__)\n"
+                  "print(json.dumps({'me': me, 'helper': os.path.isfile(me + '-host'), 'home': sorted(os.path.relpath(os.path.join(d, f), h)"
+                  " for d, ds, fs in os.walk(h) for f in fs + [x for x in ds if os.path.islink(os.path.join(d, x))])}))\n" % sys.executable)
+        link, work = f'{self.home}/.local/bin/codex', [os.path.relpath(f'{self.wt}/{f}', self.home) for f in ('.git', 'ask.json')]
+        app = ['app/bin/codex', 'app/bin/codex-host']
+        for case, folder, chain, extra in (('outside', outside, [], []), ('twice', outside, [f'{self.home}/hop/codex'], []),
+                                           ('in home', f'{self.home}/app/bin', [], app), ('in home, twice', f'{self.home}/app/bin', [f'{self.home}/hop/codex'], app)):
+            for f in ('codex-host', 'other', 'codexrc'):
+                touch(f'{folder}/{f}')
+            os.chmod(touch(f'{folder}/codex', script), 0o755)
+            if not os.path.lexists(f'{folder}/codex-key'):
+                os.symlink(f'{self.home}/.ssh/id', f'{folder}/codex-key')
+            to = f'{folder}/codex'
+            for at in [*chain, link]:
+                os.makedirs(os.path.dirname(at), exist_ok=True)
+                if os.path.lexists(at):
+                    os.remove(at)
+                os.symlink(os.path.relpath(to, os.path.dirname(at)), at)
+                to = at
+            wrap = cs.wrap      # /tmp is empty inside: show the outside folder as a folder elsewhere on the host would be
+            with self.subTest(case), mock.patch.object(cs, 'wrap', lambda *a: cs.show_file(wrap(*a), outside)):
+                got = self.run_job(vendor='codex', cli='codex')
+                self.assertEqual(got, {'me': f'{folder}/codex', 'helper': True, 'home': sorted(['.local/bin/codex', *work, *extra])})
+
+    def inside(self, code, *args, wt=None, vendor='claude', cli=None):
+        """Run a Python program in the real sandbox; it prints JSON."""
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            a = cs.bwrap_args(wt or self.wt, self.home, REAL_BWRAP, vendor=vendor, cli=cli)
+            r = subprocess.run([*a, sys.executable, '-c', code, *args], capture_output=True, text=True, timeout=30)
+        self.need_sandbox(r.stderr if r.returncode else '')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def listen(self, path):
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        s.bind(path)
+        s.listen()
+        with socket.socket(socket.AF_UNIX) as c:                     # outside it answers
+            c.connect(path)
+        return path
+
+    def test_nothing_of_run_but_the_resolver_file_is_visible_and_its_sockets_are_closed(self):
+        user, real = f'/run/user/{os.getuid()}', os.path.realpath('/etc/resolv.conf')
+        sockets = ['/run/docker.sock', '/run/dbus/system_bus_socket', '/run/systemd/private']
+        for base in ('/run/lock', user):
+            if os.access(base, os.W_OK):                             # not in the sandbox of the tests: there the test with a stand-in folder does it
+                folder = tempfile.mkdtemp(prefix='cs-run-', dir=base)
+                self.addCleanup(shutil.rmtree, folder, True)
+                sockets.append(self.listen(f'{folder}/s'))
+        want = {user} if os.path.isdir(user) else set()              # an empty folder of its own, see bwrap_args
+        want |= {real} if cs._under(real, '/run') and os.path.isfile(real) else set()
+        parents = {os.path.dirname(p) for p in want} | {os.path.dirname(os.path.dirname(p)) for p in want}
+        for vendor in ('claude', *cs.PROFILES):
+            with self.subTest(vendor):
+                got = self.inside(RUN_PROBE, '/run', *sockets, vendor=vendor)
+                self.assertEqual(set(got['seen']), {p for p in want | parents if cs._under(p, '/run') and p != '/run'})
+                self.assertEqual(got['reached'], [])
+                self.assertEqual(got['mode'], '0o700' if os.path.isdir(user) else None)      # nobody else may look into it
+
+    def test_name_lookup_works_inside(self):
+        ask = ("import json, os, socket\ntry:\n    ok = bool(socket.getaddrinfo('avalon-test.localhost', 80))\nexcept OSError:\n    ok = False\n"
+               "p = '/etc/resolv.conf'\nprint(json.dumps([ok, open(p).read() if os.path.isfile(p) else None]))")
+        outside = json.loads(subprocess.run([sys.executable, '-c', ask], capture_output=True, text=True, timeout=30).stdout)
+        self.assertEqual(self.inside(ask), outside)                  # systemd-resolved answers *.localhost itself: no question leaves the machine
+
+    def test_a_stand_in_for_run_with_its_own_services(self):
+        spot = '/var/tmp' if os.access('/var/tmp', os.W_OK) else f'/run/user/{os.getuid()}'     # /tmp is replaced inside; a build sees the second one
+        base = os.path.realpath(tempfile.mkdtemp(prefix='cs-run-', dir=spot))
+        self.addCleanup(shutil.rmtree, base, True)
+        run, etc = f'{base}/run', f'{base}/resolv.conf'
+        real, project = touch(f'{run}/net/resolv.conf', 'nameserver 192.0.2.1'), f'{run}/media/disk/project'
+        os.symlink(real, etc)
+        os.makedirs(f'{project}/.git')
+        tool = touch(f'{run}/media/disk/bin/codex', '#!/bin/sh\necho tool\n')
+        os.chmod(tool, 0o755)
+        os.symlink(tool, f'{self.home}/.local/bin/codex')
+        sockets = [self.listen(f'{run}/docker.sock'), self.listen(f'{run}/net/private')]     # the second one beside the resolver file
+        os.makedirs(f'{base}/other')
+        with mock.patch.object(cs, 'RUN', f'{base}/other'):
+            self.assertEqual(self.inside(RUN_PROBE, run, *sockets)['reached'], sockets)      # open as long as it is not the folder to hide
+        with mock.patch.object(cs, 'RUN', run), mock.patch.object(cs, 'RESOLV', etc):
+            for vendor in ('claude', *cs.PROFILES):
+                with self.subTest(vendor):
+                    got = self.inside(RUN_PROBE, run, *sockets, vendor=vendor)
+                    self.assertEqual(got, {'mode': None, 'seen': [f'{run}/net', real], 'reached': []})
+            self.assertEqual(self.inside('import json; print(json.dumps(open(%r).read()))' % etc), 'nameserver 192.0.2.1')
+            got = self.inside("import json, os; open('made', 'w').close(); print(json.dumps([os.path.isdir('.git'), os.listdir(%r)]))" % f'{run}/media/disk', wt=project)
+            self.assertEqual(got, [True, ['project']])                                       # a project there works, its neighbours stay hidden
+            self.assertTrue(os.path.exists(f'{project}/made'))
+            self.assertEqual(self.inside("import json, subprocess; print(json.dumps(subprocess.check_output(['codex'], text=True)))",
+                                         vendor='codex', cli='codex'), 'tool\n')              # and so does a program there
 
     def test_shell_snapshots_and_other_conversations_and_unlisted_folders_are_not_visible(self):
         got = self.run_job(see=['.claude/shell-snapshots', '.claude/projects/other', '.claude/new-folder', 'new-folder', '.aws', '.ssh'])

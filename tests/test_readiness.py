@@ -106,10 +106,65 @@ class TestPreflight(Base):
 
     def test_copy_missing_lists_whole_setup(self):
         os.remove(self.copy)
-        c = R.preflight_codex(base=self.d)
+        with mock.patch.object(R, 'APPARMOR_SRC', __file__):                  # the public copy of the repository does not have this file
+            c = R.preflight_codex(base=self.d)
         bad = next(x for x in c if not x['ok'])
         self.assertEqual(bad['fix']['commands'], R.BWRAP_ROOT_SETUP)
         self.assertIn('Ubuntu 24.04', bad['fix']['why'])
+
+    def other_machine(self, bwrap=True):
+        """Any install but Avalon's own host: no bwrap copy, no AppArmor source; bwrap comes from the system."""
+        shutil.rmtree(os.path.dirname(self.copy))
+        if bwrap:
+            TV.write_exec(f'{self.bin}/bwrap', STUB_BWRAP)
+        p = mock.patch.object(R, 'APPARMOR_SRC', f'{self.d}/none')
+        p.start(), self.addCleanup(p.stop)
+        os.environ['PATH'] = self.bin + ':' + os.path.dirname(sys.executable)
+
+    def test_other_machine_uses_the_system_bwrap(self):
+        self.other_machine()
+        c = R.preflight_codex(base=self.d)
+        self.assertTrue(all(x['ok'] for x in c), c)
+        self.assertIn('Read-only sandbox', self.names(c))
+        self.assertTrue(R.host_sandbox()[0])
+
+    def test_other_machine_advice_is_not_for_the_hub_account(self):
+        self.other_machine()
+        os.environ['STUB_BWRAP'] = 'deny'
+        for fix in (next(x for x in R.preflight_codex(base=self.d) if not x['ok'])['fix'], R.system_bwrap_fix(None)):
+            self.assertNotRegex(json.dumps(fix), r'\bhub\b|libexec/avalon|usermod')
+        self.assertNotRegex(R.host_sandbox()[1], r'\bhub\b|libexec/avalon|usermod')
+
+    def test_root_fix_has_the_command_of_the_package_manager_that_is_there(self):
+        self.other_machine(bwrap=False)
+        with mock.patch.object(R.shutil, 'which', lambda n: None):
+            fix = R.system_bwrap_fix(None)
+            self.assertEqual((fix['root'], fix['commands'], 'package manager' in fix['action']), (False, [], True))
+        for tool in ('apt-get', 'dnf', 'pacman'):
+            with mock.patch.object(R.shutil, 'which', lambda n: n if n == tool else None):
+                fix = R.system_bwrap_fix(None)
+                self.assertTrue(fix['root'])
+                self.assertRegex(fix['commands'][0], rf' {tool} .*bubblewrap$')
+                self.assertTrue(R.host_sandbox()[1].endswith('Root fix: ' + fix['commands'][0]))
+        self.assertEqual((R.system_bwrap_fix('/usr/bin/bwrap')['root'], R.system_bwrap_fix('/usr/bin/bwrap')['commands']), (False, []))     # words only
+
+    def test_macos_needs_no_bwrap(self):
+        self.other_machine(bwrap=False)
+        with mock.patch.object(R.platform, 'system', lambda: 'Darwin'), mock.patch.object(R, '_codex_sandbox_probe', lambda *a: {'name': 'Read-only sandbox', 'ok': True, 'detail': ''}):
+            c = R.preflight_codex(base=self.d)
+            self.assertTrue(all(x['ok'] for x in c), c)
+            self.assertTrue(R.host_sandbox()[0])
+            with mock.patch.object(R, 'APPARMOR_SRC', __file__):          # also with a full checkout of the private repository
+                self.assertTrue(R.host_sandbox()[0])
+            fix = next(x for x in R.preflight_grok(base=self.d) if x['name'] == 'Landlock in the kernel')['fix']
+            self.assertEqual((fix['root'], fix['commands']), (False, []))
+
+    def test_changed_codex_sandbox_command_is_not_blamed_on_bwrap(self):
+        self.link()
+        TV.write_exec(f'{self.bin}/codex', '#!/bin/sh\n[ "$1" = --version ] && { echo codex-cli 10.0.0; exit 0; }\necho "error: unrecognized subcommand \'sandbox\'" >&2; exit 2\n')
+        bad = R.preflight_codex(base=self.d)[-1]
+        self.assertIn('unrecognized subcommand', bad['detail'])
+        self.assertEqual((bad['fix']['root'], bad['fix']['commands']), (False, []))
 
     def test_leaky_sandbox_fails(self):
         self.link()
@@ -117,6 +172,8 @@ class TestPreflight(Base):
         c = R.preflight_codex(base=self.d)
         self.assertFalse(self.names(c)['Read-only sandbox'])
         self.assertIn('could write', c[-1]['detail'])
+        self.assertIn('allowed a write', c[-1]['fix']['action'])
+        self.assertFalse(c[-1]['fix']['root'])
 
     def test_grok_without_landlock_needs_kernel_setting(self):
         TV.write_exec(f'{self.bin}/grok', '#!/bin/sh\necho "grok 1.0.97"\n')

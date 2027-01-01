@@ -72,7 +72,7 @@ python3 ~/.local/share/avalon/core/orchestration/spend_origin.py report --days 2
 | `accounts[].plan` | `personal` | `personal`, `team` or `api` |
 | `accounts[].person` | the owner | For a personal plan: whose it is |
 
-A file that is not valid is ignored, and the defaults apply. There is no check for this file in `schema_check.py`.
+A file that is there but broken (not valid JSON, or a value or field that is not allowed) is never rewritten. Until you fix it, every automation is off and calls without a reason are refused; cards and conversations go on. Each refusal names the file and what is wrong, and a warning is logged once a day, also as a line with `warning` in `spend-origins.jsonl`, so it is kept when a program hides error messages. `schema_check.py`, run by hand, does not check this file.
 
 ## The automations
 

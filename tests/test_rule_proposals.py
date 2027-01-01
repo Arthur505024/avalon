@@ -189,6 +189,33 @@ class StageMachineTest(unittest.TestCase):
             g.write(f'compare\n  1.0s -> {f.name}\n')
         self.assertEqual(REAL_POLL({'log': log}), {'path': f.name, 'verdict': 'INSENSITIVE', 'passed': False})
 
+    def test_a_replayed_week_is_never_proof(self):
+        """The real output of `sim weeks` for a week outside the limits, given to the real reader: refused. No launch asks for weeks."""
+        import contextlib, io
+        import test_rule_sim_weeks as w
+        args = w.records(os.path.join(self.tmp, 'records'))
+        slow = {**w.weekcal.weekdeck.load_of({'runs': [], 'cards': {}}, w.T0, w.T0 + 7 * w.D), 'test_busy': 1.0}      # what happened is far from the replay
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(w.weekcal.weekdeck, 'load_of', return_value=slow):
+            self.assertEqual(w.weekcal.main(args, now=w.T0 + 15 * w.D), 1)
+        self.assertIn('OUTSIDE THE LIMITS', out.getvalue())
+        self.assertNotIn('calibrated', out.getvalue())
+        log = os.path.join(self.tmp, 'weeks.log')
+        with open(log, 'w') as f:
+            f.write(out.getvalue())
+        launch, ablate = rp._launch, rp._ablate
+        self.stub()
+        p = rp.propose(val(), 'tune', 'x', now=NOW)
+        rp.advance(NOW)
+        rp._poll.side_effect = lambda s: REAL_POLL({'log': log})
+        rp.advance(NOW)
+        q = self.get(p['id'])
+        self.assertEqual((q['stage'], q['sim']['passed']), ('Refused', False))
+        with patch.object(rp.subprocess, 'Popen') as pop:
+            launch(p, rp._change(p))
+            ablate(p)
+        self.assertEqual([c.args[0][6] for c in pop.call_args_list], ['compare', 'ablate'])
+
     def test_cannot_simulate(self):
         self.stub(mode='manual')
         n = rp.propose({'kind': 'new_rule', 'point': 'start', 'rule_id': 'm_new', 'quest_id': 'q1'}, 'tune', 'x', now=NOW)
@@ -400,8 +427,9 @@ class ApprovalTest(unittest.TestCase):
         sent, texts = [], ['ok\nVERDICT: APPROVE', 'VERDICT: REJECT bad', 'VERDICT: UNSURE', '', 'looks fine to me']
         ids = [self.passed(val(after=5, vendor='codex'), i=i) for i in range(len(texts))]
         for i, t in zip(ids, texts):                            # fake reviewer: the replies are written beforehand
-            with open(os.path.join(self.tmp, i + '.log'), 'w') as f:
-                f.write(t)
+            for name, body in ((i + '.log', t), (i + '.log.exit', '0\n')):
+                with open(os.path.join(self.tmp, name), 'w') as f:
+                    f.write(body)
         launch = lambda p, v: sent.append(v) or {'pid': 0, 'log': os.path.join(self.tmp, p['id'] + '.log')}
         with patch.object(rp, '_review_launch', side_effect=launch):
             rp.advance(self.AT)

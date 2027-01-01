@@ -87,42 +87,61 @@ def _entry(name, sha, size, source, description='', old=None):
             'summary_hash': o.get('summary_hash'), 'added': o.get('added') or datetime.date.today().isoformat()}
 
 
+@goals._serial
 def add(gid, name, data, who, description=''):
     """Upload: store the file by its sha256 and add a line to the list (one line per content). Returns the line."""
     if not (isinstance(name, str) and name.strip() and '/' not in name):
         raise _err(gid, 'name', 'is required: a file name without /', 'Send the original file name.')
     m, sha = manifest(gid), hashlib.sha256(data).hexdigest()
-    if not os.path.isfile(p := _blob(sha)):
+    if fresh := not os.path.isfile(p := _blob(sha)):
         os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
         with open(os.open(f'{p}.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
             f.write(data)
         os.replace(f'{p}.tmp', p)
     old = next((e for e in m['files'] if e['sha256'] == sha and e['source'] == 'upload'), None)
     m['files'] = [x for x in m['files'] if x is not old] + [e := _entry(name.strip(), sha, len(data), 'upload', description, old)]
-    _save(gid, m, who, f'add file {e["name"]}')
+    try:
+        _save(gid, m, who, f'add file {e["name"]}')
+    except BaseException:                               # refused, for example a secret in the description: keep no copy that nobody can remove
+        if fresh:
+            os.remove(p)
+        raise
     return e
 
 
+def _in(e, ln):
+    """Does this line of the list come from this link? Its name is its path in the linked folder, so nested links stay apart."""
+    return e['source'] == f'{ln["path"]}/{e["name"]}'
+
+
 def link(gid, path, who, include=('*',), exclude=(), max_file_bytes=20 * 2**20, max_files=500):
-    """Link a folder, read-only; protected areas are refused. Returns {link, files}."""
+    """Link a folder, read-only; protected areas are refused. Returns {link, files}. The files are hashed before the lock of the goals is
+    taken: up to 500 of them, and the budget check and the switches would wait meanwhile."""
     if why := refused(path) if isinstance(path, str) and path.startswith(('/', '~')) else 'needs an absolute path':
         raise _err(gid, 'path', f'cannot link: {why}', 'Link a folder of documents, not system, account or secret folders.')
-    p, m = os.path.realpath(os.path.expanduser(path)), manifest(gid)
+    p = os.path.realpath(os.path.expanduser(path))
     ln = {'id': hashlib.sha1(p.encode()).hexdigest()[:12], 'path': p, 'include': [*include], 'exclude': [*exclude],
           'max_file_bytes': int(max_file_bytes), 'max_files': int(max_files), 'available': True}
-    m = _index(dict(m, links=[x for x in m['links'] if x['id'] != ln['id']] + [ln]))
-    _save(gid, m, who, f'link folder {paths.short(p)}')
-    return {'link': ln, 'files': [e for e in m['files'] if e['source'].startswith(p + '/')]}
+    linked = lambda m: dict(m, links=[x for x in m['links'] if x['id'] != ln['id']] + [ln])  # noqa: E731
+    _index(linked(manifest(gid)), known := {})
+
+    def put():                                          # into the list as it is now; only files changed since are hashed again
+        m = _index(linked(manifest(gid)), known)
+        _save(gid, m, who, f'link folder {paths.short(p)}')
+        return {'link': ln, 'files': [e for e in m['files'] if _in(e, ln)]}
+    return goals._serial(put)()
 
 
-def _index(m):
-    """Index the linked folders again (no symbolic links; same size and mtime keep the hash). A missing folder is unavailable, its lines stay."""
+def _index(m, known=None):
+    """Index the linked folders again (no symbolic links; same size and mtime keep the hash). A missing folder is unavailable, its lines stay.
+    known = hashes made just before, filled here. Its keys tell apart two versions of one second and one size, which the list cannot."""
+    known = {} if known is None else known
     old = {e['source']: e for e in m['files'] if e['source'] != 'upload'}
     files = [e for e in m['files'] if e['source'] == 'upload']
     for ln in m['links']:
         ln['available'] = os.path.isdir(ln['path']) and os.path.realpath(ln['path']) == ln['path'] and not refused(ln['path'])
         if not ln['available']:
-            files += [dict(e, available=False) for s, e in old.items() if s.startswith(ln['path'] + '/')]
+            files += [dict(e, available=False) for e in m['files'] if _in(e, ln)]
             continue
         n = 0
         for root, dirs, names in os.walk(ln['path']):
@@ -134,12 +153,15 @@ def _index(m):
                         or not stat.S_ISREG((st := os.lstat(fp)).st_mode) or st.st_size > ln['max_file_bytes']:
                     continue
                 o = old.get(fp, {})
-                sha = o['sha256'] if (o.get('size'), o.get('mtime')) == (st.st_size, int(st.st_mtime)) else _sha(fp)
+                key = (fp, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                same = (o.get('size'), o.get('mtime')) == (st.st_size, int(st.st_mtime))
+                sha = o['sha256'] if same else known.get(key) or known.setdefault(key, _sha(fp))
                 files.append(dict(_entry(rel, sha, st.st_size, fp, '', o), mtime=int(st.st_mtime)))
                 n += 1
     return dict(m, files=files)
 
 
+@goals._serial
 def reindex(gid, who):
     _save(gid, _index(manifest(gid)), who, 'reindex linked folders')
     return manifest(gid)
@@ -192,11 +214,12 @@ def read_original(gid, fid, max_bytes=READ_MAX):
     return {'id': fid, 'name': e['name'], 'text': raw.decode('utf-8', 'replace')}
 
 
+@goals._serial
 def remove(gid, fid, who):
     """Remove a line, or with the id of a link the whole folder. An uploaded original is deleted when no goal uses it any more."""
     m = manifest(gid)
     ln = next((x for x in m['links'] if x['id'] == fid), None)
-    gone = [e for e in m['files'] if e['id'] == fid or ln and e['source'].startswith(ln['path'] + '/')]
+    gone = [e for e in m['files'] if e['id'] == fid or ln and _in(e, ln)]
     if not (gone or ln):
         raise KeyError(f'{gid}/{fid}')
     _save(gid, m := dict(m, files=[e for e in m['files'] if e not in gone], links=[x for x in m['links'] if x is not ln]), who, f'remove file {fid}')
@@ -234,8 +257,8 @@ def _ask(gid):
 
 def summarize(gid, who='ai: file summaries', ask=None):
     """Let a model summarise the files whose content has changed, cut to limits.summary. Returns how many were updated."""
-    lim, m, n = goals.read(gid)['goal']['limits']['summary'], manifest(gid), 0
-    for e in m['files']:
+    lim, done = goals.read(gid)['goal']['limits']['summary'], {}
+    for e in manifest(gid)['files']:
         if e.get('summary_hash') == e['sha256'] or e.get('available') is False:
             continue
         ask = ask or _ask(gid)
@@ -244,8 +267,15 @@ def summarize(gid, who='ai: file summaries', ask=None):
         while text and goals.tokens(text) > lim:
             text = text[:int(len(text) * 0.8)]
         if text:
-            e.update(summary=text, summary_hash=e['sha256'])
-            n += 1
-    if n:
-        _save(gid, m, who, f'summarize {n} files')
-    return n
+            done[e['id'], e['sha256']] = text
+
+    def put():                                          # the models took a while: into the list as it is now
+        m, n = manifest(gid), 0
+        for e in m['files']:
+            if text := done.get((e['id'], e['sha256'])):
+                e.update(summary=text, summary_hash=e['sha256'])
+                n += 1
+        if n:
+            _save(gid, m, who, f'summarize {n} files')
+        return n
+    return goals._serial(put)()

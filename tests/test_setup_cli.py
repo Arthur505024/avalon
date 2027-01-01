@@ -1,6 +1,6 @@
 """avalon setup (docs/setup.md): faked probes only, no network, no real clock."""
 import _util  # noqa: F401  replaces HOME first
-import json, os, subprocess, sys, tempfile, time, unittest
+import json, os, re, shutil, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +28,7 @@ def fakes(installed=('claude',), signed=None, answers=()):
               'save_languages': lambda i, w: rec.__setitem__('langs', (i, w)),
               'protection': lambda: {'state': 'on', 'hidden': ['~/.ssh'], 'readable': ['~/.aws']},
               'doctor': lambda: ('OK    root: not root\ndoctor: 1 ok, 0 warn, 0 fail', [{'level': 'ok'}]),
-              'read_roster': lambda: rec['order'].append('roster'), 'open_demo': demo, 'ask': ask}
+              'read_roster': lambda: rec['order'].append('roster'), 'read_models': lambda: None, 'open_demo': demo, 'ask': ask}
     return probes, rec
 
 
@@ -111,6 +111,16 @@ class SetupTest(unittest.TestCase):
         self.assertIn('(no bwrap): Avalon refuses', words(state='broken', why='no bwrap'))
         self.assertIn('assume they are readable', words(state='on', hidden=None, readable=None))
 
+    def test_protection_words_on_a_mac(self):
+        def words(**got):
+            return ' '.join(setup_cli.protection_lines(dict(got, mac=True)))
+        on = words(state='on', hidden=['~/.ssh'], readable=[])
+        for want in ('read-only ones too', 'the project folder itself', 'hidden ~/.ssh; still readable none', 'keychain', 'company network', 'No other tool gets write jobs'):
+            self.assertIn(want, on)
+        self.assertNotIn('~/.claude', on)                       # a private home there, not the owner's
+        self.assertIn('assume they are readable', words(state='on', hidden=None, readable=None))
+        self.assertIn('(no token): Avalon refuses', words(state='broken', why='no token'))
+
     def test_protection_probe_looks_from_inside_the_sandbox(self):
         import doctor, paths
         home, state = tempfile.mkdtemp(), tempfile.mkdtemp()
@@ -128,6 +138,8 @@ class SetupTest(unittest.TestCase):
             self.assertEqual(setup_cli.probe_protection(), {'state': 'on', 'hidden': ['~/.ssh'], 'readable': ['~/.aws']})
             open(os.path.join(state, 'claude-sandbox.off'), 'w').close()
             self.assertEqual(setup_cli.probe_protection()['state'], 'off')
+            with mock.patch.object(doctor, 'MAC', True):                       # dispatch ignores the file there
+                self.assertEqual((setup_cli.probe_protection()['state'], setup_cli.probe_protection()['mac']), ('on', True))
 
     def test_protection_words_name_every_writable_mount(self):
         import claude_sandbox
@@ -166,6 +178,16 @@ class SetupTest(unittest.TestCase):
         probes['doctor'] = lambda: rec['order'].append('doctor') or ('doctor: 1 ok, 0 warn, 0 fail', [])
         run(['--yes'], probes)
         self.assertEqual(rec['order'], ['roster', 'doctor'])
+
+    def test_setup_says_before_it_asks_for_the_list_of_models_and_goes_on_without_it(self):
+        probes, _ = fakes()
+        lines = []
+        probes['read_models'] = lambda: lines.append('ASKED') or 'fetch failed: URLError: no route'
+        code = setup_cli.main(['--yes'], probes=probes, out=lines.append)
+        said = next(i for i, l in enumerate(lines) if 'models.dev (one request' in l)
+        self.assertEqual((code, said < lines.index('ASKED')), (0, True))
+        self.assertIn('no route', '\n'.join(lines))
+        self.assertIn('doctor: 1 ok', '\n'.join(lines))
 
     def test_doctor_failure_is_shown(self):
         probes, _ = fakes()
@@ -264,6 +286,13 @@ class SetupTest(unittest.TestCase):
         setup_cli.make_sample_project()
         self.assertEqual((git('rev-parse', 'HEAD'), git('diff', '--name-only')), (head, 'README.md'))
 
+    def test_sample_project_is_stored_with_its_true_path(self):
+        import paths, projects
+        with mock.patch.object(paths, 'true_folder', side_effect=lambda p: p.replace('/state/', '/State/')):
+            repo = self.sample()
+        self.assertTrue(repo.endswith('/State/sample-project'))
+        self.assertEqual(projects._saved_projects()[setup_cli.SAMPLE]['repo'], repo)
+
     def test_no_sample_project_no_card(self):
         with mock.patch.object(setup_cli, 'make_sample_project', side_effect=OSError('disk full')), \
                 mock.patch.object(setup_cli.subprocess, 'run', side_effect=AssertionError('opened a card')):
@@ -287,6 +316,13 @@ class SetupTest(unittest.TestCase):
         self.assertEqual((code, rec['order']), (1, []))
         self.assertIn(f'Setup stopped: cannot write {blocked}', text.splitlines()[-1])
 
+    def test_last_line_leads_to_the_guide_for_the_own_project(self):
+        probes, _ = fakes()
+        last = run(['--yes'], probes)[1].splitlines()[-1]
+        self.assertTrue(last.startswith('Next: docs/your-project.md '), last)
+        self.assertIn('Register the project before you open the card', last)
+        self.assertTrue(os.path.exists(os.path.join(ROOT, 'docs', 'your-project.md')))
+
     def test_vendors_match_dispatch_providers(self):
         """binary and sign-in provider must stay the ones the dispatcher uses (skills/dispatch/providers.json)."""
         with open(os.path.join(ROOT, 'skills', 'dispatch', 'providers.json')) as f:
@@ -301,6 +337,84 @@ class SetupTest(unittest.TestCase):
         r = subprocess.run([os.path.join(ROOT, 'bin', 'avalon'), 'setup', '--help'], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0)
         self.assertIn('--interface-language', r.stdout)
+
+
+
+class OwnProjectGuide(unittest.TestCase):
+    """What docs/your-project.md tells people to type and to save works."""
+    def setUp(self):
+        with open(os.path.join(ROOT, 'docs', 'your-project.md'), encoding='utf-8') as f:
+            self.page = f.read()
+        self.home = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.env = dict({k: v for k, v in os.environ.items() if not k.startswith('GIT_')}, HOME=self.home, GIT_CONFIG_NOSYSTEM='1',
+                        **{f'GIT_{who}_{what}': 'o@localhost' for who in ('AUTHOR', 'COMMITTER') for what in ('NAME', 'EMAIL')})
+        self.own, self.clone = (os.path.join(self.home, p) for p in ('code/shop', 'avalon-projects/shop'))
+
+    def blocks(self, heading, lang='sh'):
+        """The code of one section."""
+        part = re.split(r'^## ', self.page, flags=re.M)
+        text = next(p for p in part if p.startswith(heading + '\n'))
+        return re.findall(rf'^```{lang}\n(.*?)^```$', text, re.M | re.S)
+
+    def sh(self, script):
+        r = subprocess.run(['bash', '-e', '-c', script], cwd=self.home, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, f'{script}\n{r.stdout}{r.stderr}')
+        return r.stdout
+
+    def commit(self, folder, name):
+        self.sh(f'cd {folder} && echo {name} > {name} && git add {name} && git commit -qm {name}')
+
+    def card(self, n):
+        """A change that Avalon merged into the clone."""
+        self.sh(f'cd {self.clone} && git checkout -q -b avalon/wt-{n}')
+        self.commit(self.clone, f'card{n}')
+        self.sh(f'cd {self.clone} && git checkout -q main && git merge -q --no-ff --no-edit avalon/wt-{n} && git branch -q -d avalon/wt-{n}')
+
+    def files(self, folder):
+        return set(self.sh(f'git -C {folder} ls-files').split())
+
+    def test_settings_example_with_a_download_is_accepted(self):
+        import projects, schema_check, test_sandbox
+        heading = '2. Check the test command the way Avalon runs it'
+        (text,) = self.blocks(heading, 'json')
+        entry = json.loads(text)
+        self.assertEqual(schema_check.validate(entry, schema_check.load('projects')), [])
+        self.assertTrue(schema_check.validate({'shop': dict(entry['shop'], test_sandbox={'fetsh': 'npm ci'})}, schema_check.load('projects')))
+        path = os.path.join(self.home, 'private', 'settings', 'projects.json')
+        os.makedirs(os.path.dirname(path))
+        with open(path, 'w') as f:
+            f.write(text)
+        with mock.patch.dict(os.environ, {'AVALON_PRIVATE': os.path.join(self.home, 'private')}):
+            shop = projects.get('shop')
+        self.assertEqual((shop['test'], test_sandbox.settings(shop)['fetch'], test_sandbox.settings(shop)['network']), ('npm test', 'npm ci', 'loopback'))
+        self.assertNotIn('npm ci', ''.join(self.blocks(heading)))                # never in the test command: it has no network
+
+    def test_both_folders_keep_in_step_and_a_change_is_undone(self):
+        self.sh(f'git init -q -b main {self.own}')
+        self.commit(self.own, 'first')
+        (clone,) = [b for b in self.blocks('1. Make a clone for Avalon') if 'git clone' in b]
+        self.sh(clone.replace('<address-of-your-repository>', '~/code/shop'))
+        into_clone, into_own = self.blocks('Keep the two folders in step')
+        self.commit(self.own, 'mine1')
+        self.card(1)                                                              # now both folders have a commit the other lacks
+        self.sh(into_clone)
+        self.assertLessEqual({'mine1', 'card1'}, self.files(self.clone))
+        self.commit(self.own, 'mine2')
+        self.card(2)
+        self.sh(into_own)
+        self.assertLessEqual({'mine1', 'mine2', 'card1', 'card2'}, self.files(self.own))
+        self.sh(into_clone)
+        (undo,) = self.blocks('Undo a change')
+        merges = self.sh(undo[:undo.index('git revert')]).splitlines()
+        self.assertNotIn("'avalon/wt-1'", merges[0])                              # not the newest one: HEAD would undo something else
+        (merge,) = [line.split()[0] for line in merges if line.endswith("Merge branch 'avalon/wt-1'")]
+        undo, n = re.subn(r'(git revert --no-edit -m 1) [0-9a-f]{7,}$', rf'\1 {merge}', undo, flags=re.M)
+        self.assertEqual(n, 1, undo)
+        self.sh(undo)
+        self.sh(into_own)
+        for folder in (self.clone, self.own):
+            self.assertEqual(self.files(folder), {'first', 'mine1', 'mine2', 'card2'})
 
 
 if __name__ == '__main__':

@@ -21,17 +21,19 @@ The reviewer also writes its findings, one on each line:
 
 **No answer is not an approval.** An `ACCEPT` or `ACCEPT_WITH_FOLLOWUPS` counts only as the last line of the answer, and only if the AI tool ended without an error. If the reviewer runs out of time or answers without a verdict, another reviewer is tried. When that happens twice, the card is parked.
 
+A reviewer with no verdict in at least 5 of its last 10 full reviews is asked last. Only the results of the past seven days count, so after that it is asked in its normal place again.
+
 ## The second round
 
 After a rejection the builder repairs the change and the tests run again. The second review looks only at the points of the first one.
 
-If the first rejection names a test and `main` has moved in the meantime, `main` is merged into the branch and the tests run again before a new build is started.
+If the first rejection names a test and the project's [`default_branch`](settings/projects.md) has moved in the meantime, it is merged into the branch of the card and the tests run again before a new build is started.
 
 A second rejection parks the card, except in the cases below.
 
 ## A card that is reviewed in full again
 
-When a card gets another builder or a higher grade, or `main` was merged into its branch in between, the next review reads the whole change again. It knows more than the first one:
+When a card gets another builder or a higher grade, or the `default_branch` was merged into its branch in between, the next review reads the whole change again. It knows more than the first one:
 
 - It gets the findings of the last review, and checks each of them.
 - It gets the lines that changed since the last full review, and reviews those fully.
@@ -53,7 +55,7 @@ After a second rejection, Avalon asks you if one of these is true:
 | `round` | One more round. **This is what happens when you do not answer within 2 hours** |
 | `park` | Park it |
 
-You are asked once for each card. While it waits, the card holds no slot. You answer on the card's page of the site. A local install has no browser sign-in yet, so there the question ends with one more round after 2 hours. The time is
+You are asked once for each card. While it waits, the card holds no slot. You answer on the card's page of the site. On a local install, [`avalon open`](install.md#good-to-know) signs your browser in. Without an answer the question ends with one more round after 2 hours. The time is
 `review.owner_default_h` in [`scheduler.json`](settings/scheduler.md#review).
 
 For programs: `POST /api/quest-owner` with `quest`, `choice` and optionally `reason`, from a signed-in session with the header `X-Avalon: 1`.

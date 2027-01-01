@@ -19,13 +19,13 @@ def _branch_unchanged(st):
             return False
     return (R._rgit(st, 'rev-list', '--count', f'{since}..avalon/{st["wt"]}') or '').strip() == '0'
 
-def _widen_card(qid, add, line):
+def _widen_card(qid, add, line, task=None):
     """Add the widened paths to allowed_paths of the card in the work list, and a line to its note. Same lock as _finish_task."""
     import nightly
     path = R.BACKLOG or nightly.BACKLOG
     with open(f'{path}.lock', 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        d = nightly.rjson(path) or {}
+        d = R.backlog_with(path, task)
         if t := next((t for t in d.get('tasks', []) if t.get('id') == qid), None):
             t['contract'] = {**(t.get('contract') or {}), 'allowed_paths': list(dict.fromkeys(R._scope_paths({}, t) + add))}
             t['note'] = ((t.get('note') or '') + '\n' + line).strip()
@@ -47,14 +47,53 @@ def token_refuses(st, task, paths):
     except Exception:
         return list(paths)
 
+def _hook_folders(st):
+    """The folder below the registered folder from which git starts hooks (core.hooksPath), in lower case: as written and with links followed.
+    Empty: not set, or outside the repository. None: git cannot say. A merge runs there, with these hooks and outside the sandbox."""
+    root = R._repo(st)
+    path = R._rgit(st, 'config', '-z', '--type=path', '--default', '', '--get', 'core.hooksPath')
+    if not (path := path and path.rstrip('\0')):
+        return path if path is None else set()
+    full, real = os.path.join(root, path), os.path.realpath(root)
+    rels = {os.path.relpath(f.casefold(), r.casefold()) for r, f in ((root, full), (real, full), (real, os.path.realpath(full)))}
+    # husky sets .husky/_, whose programs start those of the folder above
+    return {r.removesuffix('/_') for r in rels if r.split('/')[0] != '..'}
+
+def hook_files(st, files):
+    """[(file, why)] for those of the files that git starts as hooks at a merge, or that say which programs it starts. A file or link in the
+    place of a folder above the hooks counts too. Does not ask whether the contract names them. git cannot say: every file."""
+    static, why = importlib.import_module('heal').HOOK_FILES
+    if (folders := _hook_folders(st)) is None:
+        return [(f, 'core.hooksPath of the registered folder could not be read') for f in files]
+    inside = lambda f: any(d == '.' or f == d or f.startswith(d + '/') or d.startswith(f + '/') for d in folders)  # noqa: E731
+    return [(f, why) for f in files if static.search(f.casefold()) or inside(f.casefold())]
+
+def unnamed_hooks(st, task, files):
+    """hook_files of those that the contract of the card does not name exactly: a pattern, or a folder that holds them, is not enough. From the
+    API not even the name is."""
+    named = R._scope_paths({}, task) if task.get('source') != 'api' else []
+    rest = [f for f in files if f not in named]
+    return hook_files(st, rest) if rest else []
+
+def locked_files(st, task, files):
+    """[(file, why)]: the locked files among these, for this card: a hook that its contract names is open, one that only git's settings name is not."""
+    hook = importlib.import_module('heal').HOOK_FILES[1]
+    return [(f, r) for f, r in R._locked(files) if r != hook] + unnamed_hooks(st, task, files)
+
+def scope_answer(st, task, p):
+    """'widen' when the rules may add this path to the card, else why they refuse it."""
+    return ('other_region' if '..' in p.split('/')
+            else 'protected' if not p or p.endswith('/') or any(ch in p for ch in '*?[')   # a folder or pattern could cover locked files
+            else 'protected' if hook_files(st, [os.path.normpath(p)])      # once in the contract it would count as named there
+            else 'api never allows' if task.get('source') == 'api' and R._api_never(p)     # the scope check would refuse it anyway
+            else 'outside the API token\'s paths' if token_refuses(st, task, [p])
+            else R.review_findings.scope_decision(p, R._scope_paths(st, task), importlib.import_module('heal').forbidden_path))
+
 def _widen_scope(st, task, asks, why, now):
     """If every path may be added: update contract, note and log, and return the text for the next build. Otherwise return a park."""
     for a in asks:
-        p_ = a['path'] = a['path'].removeprefix('./')   # a folder or pattern could cover locked files: never allowed
-        d = ('other_region' if '..' in p_.split('/') else 'protected' if not p_ or p_.endswith('/') or any(ch in p_ for ch in '*?[')
-             else 'api never allows' if task.get('source') == 'api' and R._api_never(p_)     # the scope check would refuse it anyway
-             else 'outside the API token\'s paths' if token_refuses(st, task, [p_])
-             else R.review_findings.scope_decision(p_, R._scope_paths(st, task), importlib.import_module('heal').forbidden_path))
+        a['path'] = a['path'].removeprefix('./')
+        d = scope_answer(st, task, a['path'])
         if d != 'widen' or task.get('source') == 'heal':
             return R.park(st, f'needs scope: {a["path"]}' + (f' ({d})' if d != 'widen' else ' (fix card)'), now, cause='guard')
     done = st.get('scope_widened') or []
@@ -64,11 +103,16 @@ def _widen_scope(st, task, asks, why, now):
             more = [a['path'] for a in asks if a['path'] != mine[room]]   # name all files that are asked for, not one per round
             return R.park(st, f'needs scope: {mine[room]} (widen cap {cap} reached)' + (f'; asked with it: {", ".join(more)}' if more else ''), now, cause='guard')
     add = [a['path'] for a in asks]
+    lines = [f'[{R._taipei(now)}] scope widened: {a["path"]} — {a["why"]}' for a in asks]
+    try:
+        _widen_card(st['id'], add, '\n'.join(lines), task)
+    except ValueError as e:                     # unreadable Backlog: the card has not got the paths, so ask again at the next tick
+        return R._act(st, 'wait', f'scope not widened yet: {e}')
+    except Exception:
+        pass
     st['allowed_extra'] = list(dict.fromkeys(R._scope_paths(st, task, True) + add))
     st.setdefault('scope_widened', []).extend(add)
     st['widen_check'] = True                    # before the next build: does a running card hold these paths?
-    lines = [f'[{R._taipei(now)}] scope widened: {a["path"]} — {a["why"]}' for a in asks]
-    with contextlib.suppress(Exception): _widen_card(st['id'], add, '\n'.join(lines))
     task.setdefault('contract', {})['allowed_paths'] = list(dict.fromkeys(list((task.get('contract') or {}).get('allowed_paths') or []) + add))
     R._note(st, 'scope-widen', detail := '; '.join(lines), now)
     R._record(st, 'reject' if st['step'] == 'review' else 'ok', f'{why}; {detail}', now)
@@ -155,17 +199,33 @@ def _widen_held(st, task, cfg, now=None):
 _REVIEW_CITATION = re.compile(r'\[[^\]\n]*\]\(([^)\n]+)\)|`([^`\n]+)`|(?<![\w./@~+-])'
                               r'(/?(?:[\w.@~+-]+/)*[\w.@~+-]*[\w@~+-])(?![\w/@~+-])')
 
+# What follows a file name to say where in it: :12, :12:3, :12-15, :12\u201315\u300120, :L12, #L12-L15, #heading. Cut to the end, whatever the range looks like.
+_PLACE = re.compile(r'\s*(?:#|[:\uff1a]\s*L?\d).*$')
+
+def _run_file(path):
+    """'state/...' or 'status/...' for a file of the live state or status folder, which need not lie in the repository; else None."""
+    full = os.path.expanduser(path)
+    for name, folder in (('state', R.paths.STATE), ('status', R.paths.STATUS)):
+        folder = os.path.abspath(folder) + '/'
+        rel = full[len(folder):] if full.startswith(folder) else path[len(name) + 1:] if path.startswith(name + '/') else None
+        if rel and '..' not in rel.split('/') and os.path.isfile(folder + rel):
+            return f'{name}/{rel}'
+    return None
+
 def _cited_files(st, text):
-    """Files named in a review. Of a Markdown link only the target counts; absolute paths into the repository or the work copy become relative."""
+    """Files named in a review. Of a Markdown link only the target counts; absolute paths into the repository or the work copy become relative,
+    and files of the live state and status folders are named state/... and status/..."""
     root = os.path.abspath(R._repo(st))
     prefixes = (os.path.abspath(R._wt_path(st)) + '/', root + '/') if st.get('wt') else (root + '/',)
     files = []
     for link, code, bare in _REVIEW_CITATION.findall(text):
-        path = re.sub(r':\d+(?::\d+)?$|#L\d+(?:-L\d+)?$', '', (link or code or bare).strip().strip('<>'))
+        path = _PLACE.sub('', (link or code or bare).strip().strip('<>'))
         path = next((path[len(p):] for p in prefixes if path.startswith(p)), path).removeprefix('./')
-        if (link or code or '/' in bare or '.' in bare) and not path.startswith('/') and '..' not in path.split('/'):
-            if os.path.isfile(os.path.join(root, path)):
+        if (link or code or '/' in bare or '.' in bare) and '..' not in path.split('/'):
+            if not path.startswith('/') and os.path.isfile(os.path.join(root, path)):
                 files.append(path)
+            elif run := _run_file(path):
+                files.append(run)
     return list(dict.fromkeys(files))
 
 def _needs_scope(st, task, cfg, quota_ok, text, now):
@@ -196,7 +256,7 @@ def size_check(st, files):
     if not root or not os.path.isdir(root):
         return None
     bad = size_budget.over(root, R._proj(st), files)
-    return 'file over its size limit: ' + '; '.join(f'{f}: {n} lines, limit {lim} — {w}' for f, n, lim, w in bad) if bad else None
+    return 'file over its size limit: ' + '; '.join(f'{R.shown(f)}: {n} lines, limit {lim} — {w}' for f, n, lim, w in bad) if bad else None
 
 
 def secret_check(st):
@@ -207,7 +267,7 @@ def secret_check(st):
                    f'{R._base(st)}...avalon/{st["wt"]}')
     if diff is None:
         return 'the change could not be read for the secret scan'
-    hits = list(dict.fromkeys(f'{p} ({kind})' for p, kind in secretscan.scan_change(diff)))
+    hits = list(dict.fromkeys(f'{R.one_line(p)} ({kind})' for p, kind in secretscan.scan_change(diff)))
     return 'the change adds what looks like a secret: ' + ', '.join(hits) if hits else None
 
 
@@ -258,14 +318,16 @@ def _step_scope(st, task, cfg, quota_ok, now):
             if why:
                 return R.park(st, f'scope check failed: {why}', now) if task.get('source') == 'heal' else R._retry(st, task, cfg, why, now, quota_ok, cause='guard')
             if used:
-                R._note(st, 'related-tests-used', ', '.join(used), now)
-    hits = [f for f in files if R._api_never(f)] if not why and task.get('source') == 'api' else []
-    if hits:                                     # cards from the API never touch guards, rules, settings, secrets or CI
-        return R.park(st, 'scope check failed: the API never allows ' + ', '.join(hits), now)
+                R._note(st, 'related-tests-used', ', '.join(map(R.shown, used)), now)
+    hits = [f for f in files if R._api_never(f.replace('\n', ' ')) or R._locked([f])] if not why and task.get('source') == 'api' else []
+    if hits:                                     # cards from the API never touch locked files, guards, rules, settings, secrets or CI
+        return R.park(st, 'scope check failed: the API never allows ' + ', '.join(map(R.shown, hits)), now)
+    if hits := unnamed_hooks(st, task, files):
+        return R.park(st, 'scope check failed: files in a locked area: ' + ', '.join(f'{R.shown(f)} ({r})' for f, r in hits), now)
     if not why and adopted:                      # locked files stay locked for adopted cards; a stronger model is no help
-        hits = R._locked(files)
+        hits = locked_files(st, task, files)
         if hits:
-            return R.park(st, 'scope check failed: files in a locked area: ' + ', '.join(f'{f} ({r})' for f, r in hits), now)
+            return R.park(st, 'scope check failed: files in a locked area: ' + ', '.join(f'{R.shown(f)} ({r})' for f, r in hits), now)
     if why:
         if task.get('source') == 'heal':
             return R.park(st, f'scope check failed: {why}', now)
@@ -274,21 +336,24 @@ def _step_scope(st, task, cfg, quota_ok, now):
             return R.park(st, f'scope check failed: {why}', now)       # no change, or git failed: a stronger model is no help
         hits = R._locked(out)                      # before climbing, which would add these locked files to the contract
         if hits:
-            return R.park(st, 'scope check failed: files in a locked area: ' + ', '.join(f'{f} ({r})' for f, r in hits), now)
+            return R.park(st, 'scope check failed: files in a locked area: ' + ', '.join(f'{R.shown(f)} ({r})' for f, r in hits), now)
         if bad := token_refuses(st, task, out):    # climbing would add these files to the scope
-            return R.park(st, "scope check failed: files outside the API token's paths: " + ', '.join(bad), now, cause='guard')
+            return R.park(st, "scope check failed: files outside the API token's paths: " + ', '.join(map(R.shown, bad)), now, cause='guard')
+        if bad := [f for f in out if re.search(r'[\udc80-\udcff]', f)]:      # the contract is JSON and cannot name such a file
+            return R.park(st, 'scope check failed: files outside allowed_paths with a name that is not UTF-8: ' + ', '.join(map(R.shown, bad)), now, cause='guard')
         return R.climb(st, task, cfg, f'scope check failed: {why}', now, quota_ok, 'scope', files=out)
-    if (task.get('contract') or {}).get('hardcode_guard', True) is not False:
+    own = (st.get('project') or task.get('project') or R.projects.DEFAULT) == R.projects.DEFAULT     # both checks know only Avalon's own code
+    if own and (task.get('contract') or {}).get('hardcode_guard', True) is not False:
         why = R.hardcode_check(st, files, guard_with_host(cfg.get('hardcode_guard')))
         if why:                                  # a fix round, as for out-of-scope files
             return R.park(st, f'scope check failed: {why}', now) if task.get('source') == 'heal' else R._retry(st, task, cfg, why, now, quota_ok, cause='guard')
-    if (task.get('contract') or {}).get('hardcode_guard', True) is not False:
+    if own and (task.get('contract') or {}).get('hardcode_guard', True) is not False:
         why = R.engine_privacy_check(st, files)
         if why:
             return R.park(st, f'scope check failed: {why}', now) if task.get('source') == 'heal' else R._retry(st, task, cfg, why, now, quota_ok, cause='guard')
     lost = R.removed_tests(st, task)               # no test may be removed unless removes_tests in the contract names it
     if lost:
-        why = 'tests removed without contract permission (removes_tests): ' + ', '.join(lost[:20])
+        why = 'tests removed without contract permission (removes_tests): ' + ', '.join(map(R.shown, lost[:20]))
         return R.park(st, f'scope check failed: {why}', now) if task.get('source') == 'heal' else R._retry(st, task, cfg, why, now, quota_ok, cause='guard')
     why = R.page_delete_check(st, task)            # a page is deleted in two cards: first a redirect goes live, then the file goes
     if why:
@@ -298,14 +363,15 @@ def _step_scope(st, task, cfg, quota_ok, now):
         return R.park(st, f'scope check failed: {why}', now)
     bad = R._relaxed_added(st, files)              # for all cards: only the path is relaxed; new lines still have to pass heal's rules
     if bad:
-        return R.park(st, 'scope check failed: relaxed-zone change adds forbidden content: ' + '; '.join(bad), now)
+        return R.park(st, 'scope check failed: relaxed-zone change adds forbidden content: ' + '; '.join(map(R.one_line, bad)), now)
     if why := size_check(st, files):               # file over the size limit: a fix round, before any test runs
         return R.park(st, f'scope check failed: {why}', now) if task.get('source') == 'heal' else R._retry(st, task, cfg, why, now, quota_ok, cause='guard')
-    st.update(files=files, step=R.next_step(st, 'ok'), pid=None, log=None)
-    R._note(st, 'scope-ok', ', '.join(files), now)
+    st.update(files=[R.storable(f) for f in files], step=R.next_step(st, 'ok'), pid=None, log=None)
+    R._note(st, 'scope-ok', ', '.join(map(R.shown, files)), now)
 
-    def go(slot):
-        need_build = R._launch_tests(st, files, now, slot)
+    def go(slot, at):                            # at: after the push, not the start of the tick
+        need_build = R._launch_tests(st, files, at, slot)
         R.save(st)
         return R._act(st, 'advance', f'{len(files)} file(s) in scope; tests launched{R.limit_text(st, ", ")}' + (' (with hub-web build)' if need_build else ''))
-    return R._with_cpu(st, cfg, now, go)
+    from steps import test                       # not at the top: both are loaded by the runner
+    return test.after_scope(st, files, now, cfg, go)

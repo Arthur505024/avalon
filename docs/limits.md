@@ -4,8 +4,8 @@ Status: **experimental**, before version 1.0. This page lists what does not work
 
 ## Do not use it if
 
-- The machine or account holds credentials that a model, or code a model wrote, must not reach. Tests run without a sandbox
-  ([Security model](security-model.md)).
+- The machine or account holds credentials that a model, or code a model wrote, must not reach. The sandbox does not hide every file,
+  and without `bwrap` tests run without one ([Security model](security-model.md#the-test-sandbox-linux)).
 - You need a guarantee that certain files are never changed. The scope check is not a wall ([How it works](how-it-works.md#the-scope-check-is-not-a-wall)).
 - Your code may not be sent to an AI vendor.
 - Your project has no automated tests, or tests you do not trust. A green test run is what lets a change through.
@@ -25,7 +25,7 @@ vendors. That server has a setup that a new install does not have.
 | Linux with systemd | Install, services, commands and cards work |
 | Linux without a systemd user session (containers, some WSL) | Works. You start four programs [by hand](install.md#start-by-hand) |
 | WSL2 | Expected to behave like Linux, with [less protection](#what-you-may-meet). Not tested |
-| macOS | Install, `avalon setup` and read-only cards. **No AI tool can write code there**: there is no sandbox for macOS, and Avalon refuses. Checked on an imitated Mac only |
+| macOS | Install, `avalon setup` and cards by Claude, in a [sandbox](macos.md). **The other AI tools cannot write code there**: Avalon refuses. The self-check of the sandbox blocked all it tried on GitHub's macOS 15 and 26 machines; no real Claude job has run in it on a Mac yet. The rest was checked on an imitated Mac only |
 | Windows | Not supported. Use WSL2 |
 
 ## Vendors
@@ -45,25 +45,22 @@ So Codex alone is not enough today.
 These faults are known and not repaired yet:
 
 - **Chinese text on an English install.** Some messages, logs and prompts are in Traditional Chinese ([Language](#language)).
-- **Less protection on WSL2 and on a Mac.** On WSL2 the sandbox does not close the ways to Windows: a job may read your Windows disks and start Windows programs. On a Mac there is no sandbox, so jobs that write code are refused.
+- **Less protection on WSL2 and on a Mac.** On WSL2 the sandbox for builds does not close the ways to Windows: a job may read your Windows disks and start Windows programs. On a Mac only jobs of Claude have a sandbox. Other tools cannot write code there, and your tests run without a sandbox.
 - **Stop does not reach everything.** `scheduler.off` starts nothing new, but a build or test that already runs goes on to its end, and the services for the quota, the measurements and the site go on. There is no command that ends the running jobs.
 - **One fixed time zone.** Times of day, quiet hours and daily limits use UTC+8, wherever you are.
-- **A main branch with another name than `main`** is not seen by the automatic rescue.
 
 ## Subscriptions, plans and API keys
 
 - The [quota gate](quota-gate.md) works with subscription windows. A tool that is signed in with only an **API key** has no such window. Avalon then runs
-  **one card at a time with no quota check**, and `avalon doctor` reports `ai-tools` as failed although cards start. With an API key every call costs real
+  **one card at a time with no quota check**, and `avalon doctor` says so in the line `ai-tools`. With an API key every call costs real
   money, and nothing in Avalon caps it.
 - There is no limit in money or tokens per day for ordinary cards ([Costs and quota](costs-and-quota.md)).
 - Personal subscriptions are for their owner's own work. Read your vendor's terms before you automate anything ([what we read, and when](questions.md#is-this-allowed-by-the-vendors)).
 
 ## The board
 
-The website runs on `http://127.0.0.1:8790`, but a local install has **no browser sign-in**, so a browser gets `401`. Use the `avalon` command.
-[Demo mode](demo-mode.md) shows the board with sample data. What you would answer on the board, such as a question after a second rejection, cannot be answered on a local install.
-
-On another port than 8790 the site does [not do its background work](install.md#another-port).
+[`avalon open`](install.md#good-to-know) opens the board of a local install in a browser **on the same machine**. There is one owner and no other roles. The page that asks you to sign in is only in English.
+[Demo mode](demo-mode.md) shows the board with sample data.
 
 ## Your own project
 
@@ -71,11 +68,10 @@ On another port than 8790 the site does [not do its background work](install.md#
 - `P2` and `P3` cards do not start with the shipped settings.
 - **Start with the grade `dev`, not `heavy`.** The child cards of a `heavy` card work on your project since December 2026; nobody outside has tried it yet.
 - A [goal](settings/goals.md) works on Avalon's own code until you set its `project`.
-- A change that fails the tests after its merge is undone, and the automatic rescue [tries the same change again](rescue.md#a-change-that-was-undone) when `main` has another new commit, at most twice.
-- **Name your main branch `main`.** The automatic rescue looks only at a branch with this name, and in a project whose main branch has another name it does not put cards back that were parked for failed tests or conflicts.
+- A change that fails the tests after its merge is undone, and the automatic rescue [tries the same change again](rescue.md#a-change-that-was-undone) when the project's `default_branch` has another new commit, at most twice.
 - The project setting `build` has no effect outside Avalon's own repository. Put build steps in your test script.
-- The `test` command must not contain shell syntax such as `&&`. Use a script.
-- Work copies contain only files that are in git. Dependencies have to be installed by the test script.
+- Cards wait while the registered folder is on another branch than `default_branch`, or has uncommitted changes in files that Git tracks ([Integration modes](settings/projects.md#integration-modes)).
+- Work copies contain only files that are in git. Your tests have no network by default, so packages have to be downloaded by [`test_sandbox.fetch`](your-project.md#2-check-the-test-command-the-way-avalon-runs-it).
 - The commits that Avalon makes in your repository only name the files, for example `Edit cart.py (+1 -0)`. The card is not mentioned.
 - The prompt tells the builder to run `tests/run.sh`, which is Avalon's own test script, and gives it two contradicting rules about committing. The card still works, because Avalon commits what is left and runs your test command itself.
 - Avalon understands the output of Python's `unittest`. With other test tools it only sees the exit code. It then cannot tell a flaky test, or one that
@@ -86,8 +82,8 @@ On another port than 8790 the site does [not do its background work](install.md#
   are refused.
 - Only secrets of a known form are found in a change. A short password passes ([Security model](security-model.md#secrets-in-your-code)).
 - GitHub, GitLab and other platforms: Avalon can push a branch and notice when it is merged. It does not open pull requests.
-- The [client kit](client-kit.md) (opening cards from Claude Code, Codex or Gemini) always uses the project `core`, which is Avalon's own code. Use
-  `avalon apply` for your projects.
+- The [client kit](client-kit.md) (opening cards from Claude Code, Codex or Gemini) opens cards only for the projects that its token allows. Use
+  `avalon apply` for the others.
 
 ## Language
 
@@ -95,7 +91,7 @@ You choose the interface language and the working language. The switch is not co
 
 - Prompts follow the [working language](settings/language.md). For `zh-CN` and `ja` only the build instructions are translated; the rest of the prompt is in Traditional Chinese and in English. One fixed marker,
   `白話原因`, stands in every review prompt. The prompt that splits a `heavy` card, and the texts of some cards that Avalon writes itself, are in Traditional Chinese whatever you choose.
-- Some messages of the command line, on the board and in the logs are in Traditional Chinese, for example refusals by `dispatch`, the output of `rescue.py status`, and the finding that a card
+- Some messages of the command line, on the board and in the logs are in Traditional Chinese, for example refusals by `dispatch`, and the finding that a card
   [added a fixed path](troubleshooting.md#also-worth-knowing).
 - Many times are shown in Taipei time (UTC+8), and quiet hours and daily limits use it.
 
@@ -103,7 +99,6 @@ You choose the interface language and the working language. The switch is not co
 
 - Scheduler settings are in `orchestration/scheduler.json`, inside the installed code. Changing the file blocks `avalon update` until you
   restore it.
-- `avalon update` needs published releases. There are none yet.
 - `avalon uninstall` keeps your settings and state, but **removes the list of cards**, because it lies in the code folder.
 - Before 1.0, settings and formats can change between versions.
 
@@ -112,5 +107,5 @@ You choose the interface language and the working language. The switch is not co
 Everything marked `experimental` at the top of its page. That is most of it: install, setup, doctor, the pipeline, goals, the rule simulator, the client kit,
 and the confirm step before a deploy.
 
-Not built yet: permission modes, browser sign-in for local installs, a macOS sandbox, a Homebrew package, pull request adapters, and sign-in and roles for
+Not built yet: permission modes, a sandbox for tests on macOS, a Homebrew package, pull request adapters, and sign-in and roles for
 teams.

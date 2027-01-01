@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Builds avalon/context on Google Drive: five background files, the code in parts (git HEAD only) and code-index, from what drive.json allows. A
-hit of the fixed veto list stops the run. A file with a hit of secretscan, or without a change, is not sent. Commands: build --dry-run | push"""
-import datetime, fnmatch, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+"""Builds avalon/context on Google Drive: five background files, the code in parts (git HEAD only) and code-index, from what drive.json allows.
+A hit of the fixed veto list stops the run; only a document that a wildcard finds is left out alone, and the pack names it. A file with a hit
+of secretscan, or without a change, is not sent. Commands: build --dry-run | push"""
+import datetime, fcntl, fnmatch, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 
 import drive, secretscan
 import paths
@@ -11,6 +12,7 @@ STATE = paths.STATE
 BOARD, INCIDENTS = f'{STATE}/quest-board.json', f'{STATE}/incidents.json'   # the only two state files allowed from outside core
 DRIVE_DIR = f'{STATE}/drive'
 OUT_DIR, STATE_FILE = f'{DRIVE_DIR}/context', f'{DRIVE_DIR}/context-state.json'
+OFF_FILE, STALE_H = f'{STATE}/drive.off', 26        # the same switch as in drive_jobs; hours without a complete upload before health() fails
 NAMES, STAMP = ('system', 'decisions', 'memory', 'live', 'specs'), '產生時間:'
 VETO_PARTS = ('skills/vault/', 'credentials', 'token', '.env') + tuple(n.lower() for n in [paths.get('TRADING_BOT')] if n)
 VETO_DIRS, VETO_EXT = ('log', 'logs'), ('.py', '.sh', '.js', '.mjs')
@@ -43,12 +45,24 @@ def _json(path, default):
         return default
 
 
-def _expand(pats, exclude=()):
+def _expand(pats, exclude, left_out):
+    """Files for the patterns. A denied path that is named in the settings stops the run. One that only a wildcard finds goes to left_out:
+    a new document with an unlucky name must not stop the whole pack."""
     out = []
     for pat in pats:
         _deny(pat)          # listed in the settings = stop, even if there is no such file
-        out += [r for r in (os.path.relpath(p, CORE) for p in sorted(glob.glob(os.path.join(CORE, pat))) if os.path.isfile(p))
-                if not any(fnmatch.fnmatchcase(r, e) for e in exclude) and r not in out]
+        for r in (os.path.relpath(p, CORE) for p in sorted(glob.glob(os.path.join(CORE, pat))) if os.path.isfile(p)):
+            if r in out or r in left_out or any(fnmatch.fnmatchcase(r, e) for e in exclude):
+                continue
+            try:
+                _deny(r)
+                _deny(os.path.relpath(os.path.realpath(os.path.join(CORE, r)), os.path.realpath(CORE)))     # a link: where it leads counts too
+            except Vetoed:
+                if not glob.has_magic(pat):
+                    raise
+                left_out.append(r)
+            else:
+                out.append(r)
     return out
 
 
@@ -120,13 +134,17 @@ def _contents(now):
     for pre in c['handoff_headings']:
         hit = next((b for b in blocks if b.startswith('## ' + pre)), None)
         body.append(hit.strip()) if hit else notes.append(f'HANDOFF 找不到標題:{pre}')
-    src = {n: _expand(c[n], c.get(f'{n}_exclude', [])) for n in ('system', 'decisions', 'memory', 'specs')}
+    left = {n: [] for n in NAMES}
+    src = {n: _expand(c[n], c.get(f'{n}_exclude', []), left[n]) for n in ('system', 'decisions', 'memory', 'specs')}
+    for rel in sorted(set(sum(left.values(), []))):
+        drive._log('context-left-out', rel)
     live, src['live'] = _live(now, c.get('live_exclude', []))
     text = {'system': '\n\n'.join(body) + '\n\n' + _files(src['system']), 'decisions': _files(src['decisions']),
             'memory': _files(src['memory']), 'specs': _files(src['specs'], _summary), 'live': live}
     src['system'] = [c['handoff']] + src['system']
     return {n: f'# avalon 背景資料包:{n}\n{STAMP}{_ts(now)}\n來源:\n' + ''.join(f'- {s}\n' for s in src[n])
-            + ''.join(f'註:{x}\n' for x in (notes if n == 'system' else [])) + '\n' + text[n].strip() + '\n' for n in NAMES}
+            + ''.join(f'註:{x}\n' for x in (notes if n == 'system' else []) + [f'沒收(檔名在否決清單):{r}' for r in left[n]])
+            + '\n' + text[n].strip() + '\n' for n in NAMES}
 
 
 def _git(*a):
@@ -237,10 +255,12 @@ def _hash(text):
     return hashlib.sha256('\n'.join(l for l in text.splitlines() if not l.startswith(STAMP)).encode()).hexdigest()
 
 
-def _write(path, text):
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
+def _write(path, text):     # in one step: a reader never sees half a file
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
         f.write(text)
-    os.chmod(path, 0o600)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def build(out_dir=None, now=None):
@@ -276,15 +296,40 @@ def push(now=None):
         shutil.rmtree(run, ignore_errors=True)
 
 
-def _push(now, run):
-    r = build(run, now)
+def _state():
     try:
         with open(STATE_FILE) as f:
             st = json.load(f)
         assert isinstance(st.get('hashes'), dict)
+        return st
     except (OSError, ValueError, AttributeError, AssertionError):
-        st = {'hashes': {}}
-    last = st['last'] = {'ts': _ts(now), 'vetoed': r['vetoed'], 'blocked': r['blocked'], 'pushed': [], 'oversize': []}
+        return {'hashes': {}}
+
+
+def _good_at(st):
+    """Time of the last round after which the cloud had everything, or None. A record from before this check has no good_at and did not note
+    failed uploads: its round counts when nothing was refused and every file of the local copy has the hash of what was uploaded."""
+    last = st.get('last') or {}
+    if 'good_at' in last:
+        return last['good_at']
+    if last.get('vetoed') or last.get('blocked') or last.get('oversize'):
+        return None
+    try:
+        names = [n for n in os.listdir(OUT_DIR) if n.endswith('.md')]
+        for n in names:
+            with open(os.path.join(OUT_DIR, n), encoding='utf-8') as f:
+                if st['hashes'].get(n[:-3]) != _hash(f.read()):
+                    return None
+        return int(datetime.datetime.fromisoformat(last['ts']).timestamp()) if names else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _push(now, run):
+    r = build(run, now)
+    st = _state()
+    good, sent = _good_at(st), {}
+    last = {'ts': _ts(now), 'vetoed': r['vetoed'], 'blocked': r['blocked'], 'pushed': [], 'oversize': [], 'failed': [], 'good_at': good}
     if r['blocked']:
         drive._log('context-blocked', ' '.join(f'{b["file"]}:{b["kind"]}' for b in r['blocked']))
     cfg, synced = drive.cfg(), True     # the index only when all parts of this run are in the cloud
@@ -299,21 +344,61 @@ def _push(now, run):
         elif st['hashes'].get(n) == f['sha256']:
             pass
         elif drive.push(os.path.join(run, f'{n}.md'), f'context/{n}.md'):
-            st['hashes'][n] = f['sha256']
+            sent[n] = f['sha256']
             last['pushed'].append(f'{n}.md')
         else:
+            last['failed'].append(f'{n}.md')
             synced = synced and not code
+    if r['ok'] and not (r['blocked'] or last['failed'] or last['oversize']):
+        last['good_at'] = int(now)          # also when nothing had changed
+    _save(last, sent, r)
     if r['ok']:
-        if not r['blocked']:                # forget the parts of old commits
-            st['hashes'] = {k: v for k, v in st['hashes'].items() if not k.startswith('code-') or k in r['files']}
         os.makedirs(OUT_DIR, mode=0o700, exist_ok=True)
         for n in os.listdir(OUT_DIR):       # a local copy of this run only, to look at
             if n.startswith('code-') and n[:-3] not in r['files']:
                 os.remove(os.path.join(OUT_DIR, n))
         for n in r['files']:
             os.replace(os.path.join(run, f'{n}.md'), os.path.join(OUT_DIR, f'{n}.md'))
-    _write(STATE_FILE, json.dumps(st, ensure_ascii=False, indent=1))
     return dict(r, pushed=last['pushed'], oversize=last['oversize'])
+
+
+def _save(last, sent, r):
+    """Add this round to the record as it is now: another run may have written it since this one began, and its success must stay."""
+    with open(STATE_FILE + '.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = _state()
+        last['good_at'] = max(last['good_at'] or 0, (st.get('last') or {}).get('good_at') or 0) or None
+        st['last'] = last
+        st['hashes'].update(sent)
+        if r['ok'] and not r['blocked']:    # forget the parts of old commits
+            st['hashes'] = {k: v for k, v in st['hashes'].items() if not k.startswith('code-') or k in r['files']}
+        _write(STATE_FILE, json.dumps(st, ensure_ascii=False, indent=1))
+
+
+def health(now=None):
+    """(ok, one sentence) for checks.py: is the pack in the cloud current? Passes when Drive is switched off or was never set up."""
+    now = now or time.time()
+    if os.path.exists(OFF_FILE):
+        return True, 'Drive upload is switched off'
+    try:
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+        last, good = st['last'], _good_at(st)
+        last.get('ts')
+    except FileNotFoundError:
+        return True, 'Drive upload is not used here'
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False, 'the record of the last Drive upload is unreadable'
+    if good and now - good <= STALE_H * 3600:
+        return True, f'last complete upload {(now - good) / 3600:.0f} h ago'
+    up, reason = drive.available()
+    if not good and not up and reason.endswith(('not installed', 'not configured')):
+        return True, f'Drive is not set up here ({reason})'
+    blocked = ', '.join(f'{b["file"]} ({b["kind"]})' for b in last.get('blocked') or [])
+    why = (f'Drive unavailable: {reason}' if not up else last.get('vetoed') or (f'blocked by the secret scan: {blocked}' if blocked else '')
+           or next((f'{text}: {", ".join(last[k])}' for k, text in (('failed', 'upload fails'), ('oversize', 'too large')) if last.get(k)), '')
+           or f'no round has finished since {last.get("ts")}')
+    return False, (f'last complete upload {(now - good) / 3600:.0f} h ago' if good else 'no complete upload on record') + f'; {why}'
 
 
 if __name__ == '__main__':

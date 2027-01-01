@@ -160,6 +160,49 @@ class GoalsTest(unittest.TestCase):
         self.assertEqual(self._ms_err(goals.reorder_milestones, gid, [0, 0, 1])[0]['path'], 'order')
         self.assertEqual(log(self.root), before)
 
+    def test_reorder_corrects_other_goals_in_the_same_commit(self):
+        run, rest = goals.create('Run', 'a')['id'], goals.create('Rest', 'a')['id']
+        m = lambda n, *needs: {'name': n, 'short': n, 'state': 'later', 'needs': [*needs]}  # noqa: E731
+        for x in (m('warm-up'), m('race', 'run · 1'), m('party', 1)):
+            goals.add_milestone(run, x, 'a', 'b')
+        goals.add_milestone(rest, m('sleep', 'run · 2', 'run · 3'), 'a', 'b')
+        before = log(self.root)
+        with patch.object(cs, '_commit', side_effect=OSError('disk')):
+            self.assertRaises(OSError, goals.reorder_milestones, run, [2, 0, 1], 'a', 'fails')
+        self.assertEqual(goals.read(rest)['milestones'][0]['needs'], ['run · 2', 'run · 3'])
+        goals.reorder_milestones(run, [2, 0, 1], 'a', 'party first')
+        self.assertEqual([x['needs'] for x in goals.read(run)['milestones']], [[2], [], ['run · 2']])
+        self.assertEqual(goals.read(rest)['milestones'][0]['needs'], ['run · 3', 'run · 1'])
+        self.assertEqual(len(log(self.root)), len(before) + 1)
+
+    def test_a_change_with_an_old_rev_is_refused(self):
+        gid = goals.create('Run', 'a')['id']
+        for n in ('warm-up', 'race', 'party'):
+            goals.add_milestone(gid, {'name': n, 'short': n, 'state': 'later', 'needs': []}, 'a', 'b')
+        rev = goals.miles_rev(goals._doc(gid))
+        goals.reorder_milestones(gid, [1, 0, 2], 'a', 'swap')
+        for change in ({'state': 'done'}, {'position': 1}):
+            self.assertEqual(self._ms_err(goals.edit_milestone, gid, 0, {**change, 'rev': rev})[0]['path'], 'rev')
+        rev = goals.miles_rev(goals._doc(gid))
+        self.assertTrue(goals.edit_milestone(gid, 0, {'position': 2, 'rev': rev}, 'a', 'last'))
+        self.assertEqual([(x['name'], x['state']) for x in goals.milestones_of(gid)], [('warm-up', 'later'), ('party', 'later'), ('race', 'later')])
+        for bad in ({'position': 3}, {'position': True}, {'position': 0, 'state': 'done'}):
+            self.assertEqual(self._ms_err(goals.edit_milestone, gid, 0, bad)[0]['path'], 'position')
+
+    def test_twin_milestones_keep_their_own_keys(self):
+        gid = goals.create('Run', 'a')['id']
+        for _ in range(2):
+            goals.add_milestone(gid, {'name': 'Training', 'short': 't', 'state': 'later', 'needs': []}, 'a', 'b')
+        keys, rev = goals.miles_keys(goals._doc(gid)), goals.miles_rev(goals._doc(gid))
+        goals.reorder_milestones(gid, [1, 0], 'a', 'swap')
+        self.assertEqual((len(set(keys)), goals.miles_keys(goals._doc(gid))), (2, keys[::-1]))
+        self.assertEqual(self._ms_err(goals.edit_milestone, gid, 0, {'state': 'done', 'rev': rev})[0]['path'], 'rev')
+        old = goals._doc(gid)                               # a file from before there were keys gets them with its first change
+        goals.write(gid, 'milestones.json', {'milestones': old['milestones']}, 'a', 'old file')
+        was = goals.miles_keys(goals._doc(gid))
+        goals.reorder_milestones(gid, [1, 0], 'a', 'swap')
+        self.assertEqual(goals.miles_keys(goals._doc(gid)), was[::-1])
+
     def test_milestone_needs_refs_and_cycles(self):
         run = goals.create('Run', 'arthur')['id']
         swim = goals.create('Swim', 'arthur')['id']
@@ -287,6 +330,18 @@ class GoalCardsTest(unittest.TestCase):
         self.assertEqual((c['goal'], c['milestone']), (self.gid, 0))
         plain = self.card('plain')
         self.assertNotIn('goal', plain), self.assertNotIn('milestone', plain)
+
+    def test_cards_move_with_their_milestone_and_back_when_it_fails(self):
+        import nightly
+        self.submit('r1', goal=self.gid, milestone=1)
+        self.submit('r2', goal=self.gid)
+        places = lambda: [t.get('milestone') for t in self.json.loads(self.backlog.read_text())['tasks']]  # noqa: E731
+        with patch.object(nightly, 'BACKLOG', str(self.backlog)):
+            with patch.object(cs, '_commit', side_effect=OSError('disk')):
+                self.assertRaises(OSError, goals.reorder_milestones, self.gid, [1, 0, 2], 'a', 'fails')
+            self.assertEqual((places(), [m['name'] for m in goals.milestones_of(self.gid)]), ([1, None], ['a', 'b', 'c']))
+            goals.reorder_milestones(self.gid, [1, 0, 2], 'a', 'swap')
+        self.assertEqual((places(), [m['name'] for m in goals.milestones_of(self.gid)]), ([0, None], ['b', 'a', 'c']))
 
     def test_progress_math_live_reads_and_no_copies(self):
         self.submit('r1', goal=self.gid, milestone=1)

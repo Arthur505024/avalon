@@ -205,6 +205,18 @@ class Writes(Base):
         self.assertEqual((goals.read(self.gid)['instructions'], self.last_commit()), ('Be brief.', 'api:owner: set goal instructions'))
         self.assertEqual(self.call('PUT', f'/api/v1/goals/{self.gid}/instructions', {'text': 3})[1]['errors'][0]['path'], 'text')
 
+    def test_a_move_needs_the_switch_of_the_order_endpoint_too(self):
+        gid = goals.create('Swim', 'a')['id']
+        for n in 'ab':
+            goals.add_milestone(gid, {'name': n, 'short': n, 'state': 'later', 'needs': []}, 'a', 'b')
+        path = f'/api/v1/goals/{gid}/milestones/1'
+        self.switch(off=('goals.milestones.order',))
+        code, out = self.call('PATCH', path, {'position': 0})
+        self.assertEqual((code, out['error'], [m['name'] for m in goals.milestones_of(gid)]), (503, 'endpoint_disabled', ['a', 'b']))
+        self.assertEqual(self.call('PATCH', path, {'state': 'now'})[0], 200)
+        self.switch()
+        self.assertEqual((self.call('PATCH', path, {'position': 0})[0], [m['name'] for m in goals.milestones_of(gid)]), (200, ['b', 'a']))
+
     def test_milestones_add_edit_order_and_cycle(self):
         url = f'/api/v1/goals/{self.gid}/milestones'
         self.assertEqual(self.call('POST', url, {'name': 'One', 'short': 'one', 'state': 'now', 'needs': []})[:1], (201,))
@@ -236,6 +248,81 @@ class Writes(Base):
         code, back = self.call('POST', f'{url}/undo', {'token': out['undo']})
         self.assertEqual((code, back['decided'][0]['title']), (200, 'Shorter'))
         self.assertEqual(self.call('POST', f'{url}/undo', {'token': out['undo']})[1]['errors'][0]['path'], 'token')
+
+
+class ReadsForThePage(Base):
+    """What the Talk and Memory tabs need to read, and that a token with goals:read sees the same and no more."""
+    def setUp(self):
+        super().setUp()
+        self.switch()
+        self.gid = goals.create('Ship it', 'arthur')['id']
+        self.url = f'/api/v1/goals/{self.gid}'
+        self.reader = tk.create('ro', ['goals:read'], {'core': ['hub-web/']}, path=self.ctx['tokens'])[1]
+
+    def both(self, path):
+        seen = self.call('GET', path, secret=self.reader)
+        self.assertEqual(seen, self.call('GET', path, secret=False, session=True))
+        self.assertEqual(seen[0], 200)
+        return seen[1]
+
+    def test_a_goal_carries_its_memory_and_instructions(self):
+        out = self.both(self.url)
+        self.assertEqual((out['decided'], out['not_doing'], out['instructions']), ([], [], ''))
+        goals.add_memory(self.gid, 'decided', 'Short', 'Keep it short.', 'chat', 'arthur', 'x', '2001-09-09')
+        goals.add_memory(self.gid, 'not_doing', 'Ads', 'No ads.', 'chat', 'arthur', 'x', '2001-09-09')
+        goals.edit_memory(self.gid, 'decided', 0, {'title': 'Shorter'}, 'arthur', 'x')
+        goals.put_instructions(self.gid, 'Be brief.\n', 'arthur', 'x')
+        out = self.both(self.url)
+        self.assertEqual(out['decided'], [{'entry': 'decided-0', 'title': 'Shorter', 'words': 'Keep it short.', 'date': '2001-09-09', 'source': 'chat'}])
+        self.assertEqual(([e['entry'] for e in out['not_doing']], out['instructions'], out['waiting']), (['not_doing-0'], 'Be brief.\n', 0))
+        self.assertNotIn('undo', json.dumps(out))                  # the tokens that take a change back stay inside
+        self.assertNotIn('decided', self.both('/api/v1/goals')['goals'][0])
+
+    def test_a_change_with_rev_is_refused_once_that_part_has_changed(self):
+        owner = lambda method, path, b: self.call(method, self.url + path, b, secret=False, session=True)  # noqa: E731
+        for title in ('A', 'B', 'C'):
+            goals.add_memory(self.gid, 'decided', title, title, 'chat', 'arthur', 'x', '2001-09-09')
+        goals.put_instructions(self.gid, 'Old.', 'arthur', 'x')
+        rev = self.both(self.url)['rev']
+        self.assertEqual(owner('DELETE', '/memory/decided-0', {'rev': rev['decided']})[0], 200)
+        for method, path, body in (('DELETE', '/memory/decided-1', {}), ('PATCH', '/memory/decided-1', {'title': 'X'})):
+            code, out = owner(method, path, {**body, 'rev': rev['decided']})
+            self.assertEqual((code, out['errors'][0]['path']), (422, 'rev'))
+        now = self.both(self.url)
+        self.assertEqual(([e['title'] for e in now['decided']], now['rev']['instructions']), (['B', 'C'], rev['instructions']))
+        self.assertEqual(owner('PUT', '/instructions', {'text': 'New.', 'rev': rev['instructions']})[0], 200)
+        self.assertEqual(owner('PUT', '/instructions', {'text': 'Late.', 'rev': rev['instructions']})[1]['errors'][0]['path'], 'rev')
+        self.assertEqual(goals.read(self.gid)['instructions'], 'New.')
+        self.assertEqual(owner('PATCH', '/memory/decided-1', {'title': 'X', 'rev': now['rev']['decided']})[1]['decided'][1]['title'], 'X')
+
+    def test_a_talk_says_what_is_pending_and_why_the_last_run_failed(self):
+        owner = lambda path, b: self.call('POST', path, b, secret=False, session=True)  # noqa: E731
+        talk = f'{self.url}/talks/' + owner(self.url + '/talks', {})[1]['id']
+        state, seen = lambda: [self.both(talk)[k] for k in ('pending', 'failed')], []  # noqa: E731
+
+        def model(reply):
+            def run(prompt, gid, who):
+                seen.append(state())
+                if isinstance(reply, Exception):
+                    raise reply
+                return {'reply': reply}
+            self.ctx['talk_model'] = run
+        self.assertEqual(state(), [None, None])
+        model(RuntimeError('the run failed'))
+        self.assertEqual(owner(talk + '/messages', {'text': 'Hello'})[0], 502)
+        self.assertEqual({k: v for k, v in seen[-1][0].items() if k != 'at'}, {'kind': 'message', 'by': 'api:owner', 'text': 'Hello'})
+        pending, failed = state()
+        self.assertEqual((pending, failed['kind'], failed['reason'], self.both(talk)['messages']), (None, 'message', 'the run failed', []))
+        model('not the JSON it asked for')
+        self.assertEqual(owner(talk + '/finish', {})[1]['error'], 'tidy_rejected')
+        self.assertEqual((seen[-1][0]['kind'], seen[-1][1]), ('finish', None))                 # a new run forgets the old failure
+        self.assertEqual(state()[1]['kind'], 'finish')
+        model(RuntimeError('key AKIA' + 'IOSFODNN7EXAMPLA'))
+        owner(talk + '/messages', {'text': 'Again'})
+        self.assertIn('withheld', state()[1]['reason'])
+        model('Hi.')
+        self.assertEqual(owner(talk + '/messages', {'text': 'Once more'})[0], 200)
+        self.assertEqual(state(), [None, None])
 
 
 class Docs(unittest.TestCase):

@@ -104,9 +104,9 @@ class Builders(unittest.TestCase):
     def test_record_visible_while_being_written(self):
         real = os.rename
 
-        def rename(a, b):                                       # the load guard scans between create and rename
+        def rename(a, b, **kw):                                     # the load guard scans between create and rename
             self.assertEqual(cpu_slot.runs(), [])
-            real(a, b)
+            real(a, b, **kw)
         with mock.patch.object(cpu_slot.os, 'rename', rename):
             fd = cpu_slot.record('slot', '/x/wt-race', [])
         self.addCleanup(os.close, fd)
@@ -205,7 +205,7 @@ class Builders(unittest.TestCase):
             os.environ.pop('AVALON_TESTS_RUNNING', None)
             ok, detail = checks.c_tests()
         run.assert_not_called()
-        self.assertTrue(ok)
+        self.assertIsNone(ok)
         self.assertIn('test slot busy', detail)
 
 

@@ -56,7 +56,8 @@ class CpuSlot(unittest.TestCase):
         self.addCleanup(os.close, holder)
         st = dict(qr.load('a1'), step='merge')
         st.pop('cpu_wait')
-        with mock.patch.object(qr, '_verifying_other', return_value=None), mock.patch.object(qr, 'run') as run:
+        with mock.patch.object(qr, '_verifying_other', return_value=None), mock.patch.object(qr, '_changed_names', return_value=[]), \
+                mock.patch.object(qr, 'run') as run:
             a = qr.advance(st, {'id': 'a1'}, CFG, {}, NOW)
         self.assertEqual(a['action'], 'wait')
         self.assertIn('CPU slot', a['reason'])

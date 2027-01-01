@@ -135,11 +135,11 @@ class StopKillsTests(unittest.TestCase):
     def test_group_orphaned_after_outer_exits_is_still_ended(self):
         # Both scans miss the group and the outer process exits: init adopts timeout, but it is in the same session and must still be ended.
         run, inner = self._timeout_run('')
-        real, calls = quest_runner._detached_groups, []
+        real, kill, sent = quest_runner._detached_groups, os.killpg, []
+        self.enterContext(mock.patch.object(os, 'killpg', side_effect=lambda g, s: (sent.append(s), kill(g, s))))
 
         def scan(pid, known=()):
-            calls.append(pid)
-            if len(calls) <= 2:
+            if signal.SIGCONT not in sent:      # still freezing: the number of scans depends on how fast the kernel stops the group
                 return []
             run.wait(10)                                                # the outer process is gone, so the scan starts with the parent links broken
             return real(pid, known)

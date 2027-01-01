@@ -29,11 +29,14 @@ Avalon runs AI coding agents that execute commands on your computer. Read this b
   Do not open the port to a network without a sign-in in front of it.
 - **Builds by Claude on Linux** run in a `bwrap` sandbox that limits which files they can change and hides your
   home folder. The network stays open inside it, and Claude's own sign-in file stays readable.
-- **Your project's tests run without a sandbox**, as your account, on code a model has just written.
+- **Your project's tests** run code a model has just written. On Linux, by default and with a fully working `bwrap`, they run in a
+  sandbox without your home folder and without the network. With `test_sandbox.mode` `off`, or a `bwrap` that can only do the basic part, your home folder
+  and sign-ins **stay readable**. Where `bwrap` does not work at all, they run **without a sandbox**, as your account.
 - **Builds by the other tools** run in the same kind of sandbox. Each tool sees its own settings folder and no sign-in of another tool.
-- **Jobs that only read**, such as reviews: Codex and Grok use the sandbox built into those tools. **Gemini and Claude have no sandbox**:
+- **Jobs that only read**, such as reviews: Codex and Grok use the sandbox built into those tools. **Gemini has no sandbox, and Claude has none on Linux**:
   they can read whatever your account can read.
-- **On macOS there is no sandbox**, so builds are refused there, whichever AI tool does them.
+- **On macOS** only jobs of Claude run in a [sandbox](docs/macos.md), also those that only read. It is experimental: its self-check blocked all it tried on GitHub's macOS 15 and 26
+  machines, but no real Claude job has run in it on a Mac yet. The other tools get no jobs that write there, and your tests run **without a sandbox**.
 - Code, web pages and issue text that an agent reads can try to give it instructions. Contracts, scope checks and
   review reduce the damage. They do not make such input safe. The lines that a card adds are searched for secrets of a known form before the tests run.
 

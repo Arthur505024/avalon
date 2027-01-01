@@ -37,6 +37,7 @@ The error falls to {num:0.42|scripts/fit.py#rmse}, as expected from {cite:Equati
 
 With an error the report goes back to the writer, with the list.
 
-The scripts run as your user, without a sandbox. The checker itself only reads files and does not use the network.
+In the pipeline, the checker and the scripts run in the [test sandbox](security-model.md#the-test-sandbox-linux): the project folder is read-only, so scripts write below `$TMPDIR`.
+Without a working `bwrap` they run as your user, without a sandbox. The checker itself only reads files and does not use the network.
 
 The code is `check_report(report_text, project_repo)` in `orchestration/steps/report_check.py`. It returns the list of errors; an empty list means that the report passes.

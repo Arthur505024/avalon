@@ -78,6 +78,8 @@ def card(q):
 
 
 def state(q):
+    if 'state' in q:                            # pipe.PipeSim keeps the scheduler's own state names
+        return {'none': 'unborn', 'mother': 'children'}.get(q['state'], q['state'])
     if 'start' not in q:
         return 'queued'
     if 'end' not in q:
@@ -106,23 +108,27 @@ class Engine:
     def snapshot(self, now):
         s = self.sim
         abs_now = s.t0 + now
-        cards = self._cards
-        states = {q['id']: state(q) for q in s.quests}
+        qs = s.board() if hasattr(s, 'board') else s.quests     # PipeSim: only the cards a rule can look at
+        cards = {q['id']: self._cards[q['id']] for q in qs} if qs is not s.quests else self._cards
+        states = {q['id']: state(q) for q in qs}
         for k in states.items():
             if k not in self._entry:
                 self._entry[k] = {**cards[k[0]], 'state': k[1]}
         quests = [self._entry[k] for k in states.items()]
-        running = [q for q in s.quests if states[q['id']] == 'running']
-        steps = {q['id']: q['steps'][q['pos']][0] for q in s.quests
+        running = [q for q in qs if states[q['id']] == 'running']
+        name = getattr(s, 'step_name', lambda q: q['steps'][q['pos']][0])
+        steps = {q['id']: name(q) for q in qs
                  if states[q['id']] in ('running', 'merged') and q['pos'] < len(q['steps'])}
-        vendors = sorted({q['vendor'] or 'unknown' for q in s.quests})
+        vendors = sorted({q['vendor'] or 'unknown' for q in qs})
         ok = {v: (s.quota.ok(v) if s.quota else True) for v in vendors}
         w = self.c.get('waste') or {}
         waste = bool(s.quota) and any(d['cap'] - d['used'] >= w.get('left_pct', 20) and d['reset'] - abs_now <= w.get('within_s', 7200)
                                       for d in s.quota.win.values())
+        real_diff = hasattr(s, 'board') and not (self.cfg.get('sim') or {}).get('declared_overlap')   # past scope: only its real diff blocks
         psi = {**(s.deck_meta.get('psi') or {}), **(self.c.get('psi') or {})}
         return {'now': abs_now, 'data_at': abs_now, 'quests': quests, 'tasks': cards, 'ctx_memo': {},
-                'running': [{'id': q['id'], 'chain': cards[q['id']].get('chain')} for q in running],
+                'running': [{'id': q['id'], 'chain': cards[q['id']].get('chain'),
+                             **({'changed': cards[q['id']].get('files') or []} if real_diff else {})} for q in running],
                 'busy': [q['id'] for q in running], 'steps': steps,
                 'unmerged_count': len(running) + sum(1 for q in s.waiting if q.get('starts')),
                 'quota_ok': ok, 'quota_waste': waste,

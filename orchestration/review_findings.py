@@ -39,6 +39,33 @@ def deferred_blocker(f):
     return (isinstance(f, dict) and f.get('kind') == 'blocker') or text.lstrip().startswith('BLOCKER:') or COULD_BE_FOLLOWUP in text
 
 
+_HEAD, _COLON = r'(?:(?:[-*•]|\d+[.)])\s+)?\*{0,2}', r'\*{0,2}[:：]\*{0,2}\s*'     # a list mark and bold are only layout
+_NOT_FIXED = _HEAD + r'(?P<state>[Nn]ot fixed|NOT FIXED|沒修|没修)' + _COLON
+_TURNED = re.compile(_NOT_FIXED + r'\*{0,2}(?P<mark>BLOCKER|FOLLOWUP)' + _COLON + r'(?P<text>.*)')     # the second round asks for both, so reviewers write both
+_UNMARKED = re.compile(_NOT_FIXED + r'(?P<text>\S.*)')
+_LISTED = re.compile(_HEAD + r'BLOCKER' + _COLON + r'(\S.*)')
+
+
+def finding_lines(text):
+    """The findings of a reply in order, each starting with BLOCKER: or FOLLOWUP:. 'Not fixed: BLOCKER: x' reads as 'BLOCKER: Not fixed: x'.
+    A REJECT without a BLOCKER must not lose what it names: a BLOCKER in a list or in bold, or an unmarked 'Not fixed: x' counts, else its FOLLOWUPs do."""
+    lines, out = [l.strip() for l in (text or '').splitlines()], []
+    for l in lines:
+        if m := _TURNED.match(l):
+            out.append(f'{m["mark"]}: {m["state"]}: {m["text"]}'.rstrip())
+        elif l.startswith(('BLOCKER:', 'FOLLOWUP:')):
+            out.append(l)
+    if (VERDICT_RE.findall(text or '') or [None])[-1] != 'REJECT' or any(l.startswith('BLOCKER:') for l in out):
+        return out
+    loose = []
+    for l in lines:
+        if m := _LISTED.match(l):
+            loose.append(f'BLOCKER: {m[1]}')
+        elif not _TURNED.match(l) and (m := _UNMARKED.match(l)):
+            loose.append(f'BLOCKER: {m["state"]}: {m["text"]}')
+    return loose + out if loose else ['BLOCKER:' + l[len('FOLLOWUP:'):] for l in out]
+
+
 def parse(text, rc=0):
     """{verdict, blockers, followups}. verdict = the last VERDICT, or None.
     Strict for a pass: the review ended normally (rc 0), and its last line is exactly the verdict; quoted or unfinished ones do not count."""
@@ -48,8 +75,8 @@ def parse(text, rc=0):
     lines = [l.strip() for l in text.splitlines()]
     if verdict in ACCEPTS and (rc != 0 or next(l for l in reversed(lines) if l) != f'VERDICT: {verdict}'):
         verdict = None
-    blockers = [_finding(l) for l in lines if l.startswith('BLOCKER:')]
-    followups = [_finding(l) for l in lines if l.startswith('FOLLOWUP:')]
+    found = [_finding(l) for l in finding_lines(text)]
+    blockers, followups = ([f for f in found if f['kind'] == k] for k in ('blocker', 'followup'))
     if verdict == 'REJECT' and not blockers:
         blockers = [_finding(PLACEHOLDER)]
     return {'verdict': verdict, 'blockers': blockers, 'followups': followups}
@@ -170,9 +197,13 @@ def _region(path):
     return 'orchestration' if top == 'hub-web' else top
 
 
+NO_BUILD = re.compile(r'HANDOFF\.md$|(?:backlog|status|state)/')   # the hub and the scheduler write these; no build changes them
+
+
 def scope_decision(path, allowed, forbidden):
-    """'protected' (locked), 'widen' (tests/, docs/, or a top folder in allowed; orchestration and hub-web are one area), or 'other_region'."""
-    if forbidden(path):
+    """'protected' (locked, or a file no build may change), 'widen' (tests/, docs/, or a top folder in allowed; orchestration and hub-web
+    are one area), or 'other_region'."""
+    if forbidden(path) or NO_BUILD.match(path):
         return 'protected'
     top = _region(path)
     if top in ('tests', 'docs') or top in {_region(a) for a in allowed or [] if '/' in a}:

@@ -39,7 +39,8 @@ An id that does not exist answers `404` with `not_found`. That already proves th
 - The base address is `http://127.0.0.1:8790/api/v1`, or the port you installed the site on.
 - Requests and answers are JSON in UTF-8. A request body may have at most 64 KB.
 - `GET` has no body. The others take a JSON body.
-- A request has 60 seconds, from the first byte to the end of the answer. Starting a talk and sending a message to it may take longer. The site accepts 48 connections at a time.
+- The complete headers must arrive within 10 seconds, or the connection is closed. A request has 60 seconds in all, to the end of the answer. Starting a talk and sending a message to it may take longer, but only once the token was accepted: the body must arrive within the 60 seconds. A request whose body is incomplete when the connection ends does nothing.
+- The site holds 48 connections at a time. When all are taken, the oldest one without an accepted token or sign-in is closed to make room; one whose sign-in or token is being checked is closed last. If there is none, the new connection gets `503` with the text `too many`.
 
 ## On and off
 
@@ -88,9 +89,10 @@ In a goal, a token may do less than the owner. The owner here is a person who is
 | Upload and remove files; remove a link | Link a folder of the machine |
 | Start, continue and finish talks; start planning runs; drop drafts | Accept or drop what a talk proposes; answer the questions of a planning run |
 
-A token that tries more gets `403` with `not_allowed`, and nothing is changed. A local install has no browser sign-in yet, so there **nobody can do the things in the right column** through the API.
+A token that tries more gets `403` with `not_allowed`, and nothing is changed. On a local install, [`avalon open`](../install.md#good-to-know) signs your browser in as the owner; the things in the right column are done there.
 
-When a token opens a goal, or changes its name, purpose or instructions, Avalon remembers that token. Cards that this goal later opens by itself count as cards of that token: the same projects, paths and daily limit, and the token must still be valid
+When a token opens a goal, or changes text that planning reads, Avalon remembers that token. That text is the name, purpose, instructions, milestones and files, and the background that a talk writes when it finishes: the token that finished the talk counts, and so does each token that wrote in it.
+Switching off, starting a planning run and dropping a draft do not count. A later change by the owner does not remove a token. Cards that this goal later opens by itself count as cards of that token: the same projects, paths and daily limit, and the token must still be valid
 and have `quests:create`. If that fails, or if several tokens changed the goal, the drafts wait for the owner.
 
 Each token may send 30 requests a minute and open 20 cards a day (in UTC). Avalon stores only a hash of it.

@@ -50,7 +50,9 @@ $D log                                                           # the last jobs
 
 **Give the task on standard input, with `-- -` at the end.** A task on the command line can be read by every user of the machine, in the list of processes.
 
-A job cannot start another job more than two levels deep. A job with `--mode work` always runs in a sandbox. If that cannot be set up, or Avalon has no sandbox for the tool, the job is refused. A tool whose sandbox could not be applied is paused for 24 hours, for jobs that write or for all jobs.
+A job cannot start another job more than two levels deep. A job with `--mode work` always runs in a sandbox. If that cannot be set up, or Avalon has no sandbox for the tool, the job is refused. A tool whose sandbox could not be applied is paused for 24 hours, for jobs that write or for all jobs. If the sandbox of Claude or Gemini could not even be opened, for example because `bwrap` was missing, the pause ends with the first job after it works. A wrong `--dir` pauses nothing.
+
+On macOS, Claude's `read` and `work` jobs run in [another sandbox](../../docs/macos.md), which is tried before every job. If it does not hold, that job is refused, without a pause. Jobs with `--mode work` for other tools are refused there.
 
 ## Work copies
 

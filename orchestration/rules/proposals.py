@@ -38,6 +38,9 @@ ORCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DISPATCH = os.path.join(os.path.dirname(ORCH), 'skills', 'dispatch', 'dispatch')
 CHECK_KEEP, CHECK_TARGET = 10, 'last_week'      # checks kept per proposal; target scenario when none is named
 REVIEW_TIMEOUT, KEEP = 900, ('kind', 'point', 'rule_id', 'param', 'before', 'after', 'direction', 'evidence', 'sim')
+# asks for the form that _review_poll accepts; it must not itself read as a verdict, in case the run repeats the question
+VERDICT_ASK = ('First say why. Then, below that, give the verdict on a line of its own that holds only VERDICT: and one word (APPROVE, REJECT '
+               'or UNSURE), from the start of the line. Write no other verdict line.')
 
 
 class IllegalMove(ValueError):
@@ -583,14 +586,17 @@ def _review_vendor(p):
 
 
 def _review_launch(p, vendor, request=None, body=None):
-    """Start a read-only review through dispatch, in the background; the task goes through standard input. Returns {pid, log}. request = the name
-    in the dispatch log, default rule-proposal:<id>; a card passes its own id, so that it pays for the review. body = another task text."""
+    """Start a read-only review through dispatch, in the background; the task goes through standard input. Returns {pid, log}; the exit code goes
+    to <log>.exit. request = the name in the dispatch log, default rule-proposal:<id>; a card passes its own id, so that it pays for the review.
+    body = another task text."""
     log = shadow._dir(p['id'], 'review.log')
     os.makedirs(os.path.dirname(log), exist_ok=True)
-    body = body or (f'rule proposal {p["id"]} review\nRead-only review of a scheduler rule change; edit nothing. Reply with one line '
-                    f'VERDICT: APPROVE, REJECT or UNSURE, then why.\n{json.dumps({k: p.get(k) for k in KEEP}, ensure_ascii=False)}\n')
+    body = body or (f'rule proposal {p["id"]} review\nRead-only review of a scheduler rule change; edit nothing. {VERDICT_ASK}'
+                    f'\n{json.dumps({k: p.get(k) for k in KEEP}, ensure_ascii=False)}\n')
+    pathlib.Path(log + '.exit').unlink(missing_ok=True)     # the code of an earlier run does not count
     with open(log, 'w') as out:
-        pr = subprocess.Popen([DISPATCH, 'ask', vendor, '--from', 'scheduler', '--mode', 'read', '--kind', 'review', '--request',
+        pr = subprocess.Popen(['/bin/sh', '-c', '"$@"; echo $? > "$0"', log + '.exit', DISPATCH, 'ask', vendor, '--from', 'scheduler',
+                               '--mode', 'read', '--kind', 'review', '--request',
                                request or f'rule-proposal:{p["id"]}', '--timeout', str(REVIEW_TIMEOUT), '--title-stdin', '--', '-'], cwd=ORCH,
                               stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, start_new_session=True, text=True)
         pr.stdin.write(body)
@@ -599,11 +605,24 @@ def _review_launch(p, vendor, request=None, body=None):
 
 
 def _review_poll(ap):
-    """None while it runs, then APPROVE, REJECT or UNSURE; NO_ANSWER without output, UNPARSABLE when it is not clear."""
+    """None while it runs, then APPROVE, REJECT or UNSURE; NO_ANSWER without output, UNPARSABLE when it is not clear. An approval acts by itself,
+    so it needs exit code 0, a line of its own below the reason and no other verdict in the log; else it is UNSURE and the owner decides.
+    Below the reason: dispatch strips the reply, so an indented first line looks like a plain one. A failed run is UNSURE unless it rejects."""
     if ap.get('pid') and _alive(ap['pid']):
         return None
     text = pathlib.Path(ap['log']).read_text(errors='replace') if os.path.exists(ap['log']) else ''
     m = re.findall(r'VERDICT:\s*(APPROVE|REJECT|UNSURE)\b', text)
+    path = pathlib.Path(ap['log'] + '.exit')
+    code = path.read_text().strip() if path.exists() else None
+    if m and m[-1] == 'APPROVE':
+        own = re.search(r'^(\*\*)?VERDICT:[ \t]*APPROVE(\*\*)?[ \t\r]*$', text, re.M)
+        every = re.findall(r'\bVERDICT[\s:*_`]*(?:APPROVE|REJECT|UNSURE)\b', text, re.I)
+        # a line in brackets is a note that dispatch puts before the reply, not the reviewer's reason
+        why = own and any(x.strip() and not x.startswith('(') for x in text[:own.start()].splitlines())
+        if not (why and len(every) == 1 and code == '0'):
+            return 'UNSURE'
+    if code not in (None, '0') and text.strip() and m[-1:] != ['REJECT']:     # timed out or broke off
+        return 'UNSURE'
     return m[-1] if m else 'UNPARSABLE' if text.strip() else 'NO_ANSWER'
 
 

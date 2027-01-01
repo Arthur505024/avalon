@@ -36,6 +36,22 @@ class Positions(unittest.TestCase):
         gp.accept_milestone_change(self.g, next(w['id'] for w in gp.waiting(self.g) if w['type'] == 'milestone'), 'arthur', 'ok')
         self.assertEqual([m['name'] for m in goals.milestones_of(self.g)], ['B', 'A'])
 
+    def test_a_milestone_added_and_moved_after_the_proposal_keeps_its_place(self):
+        for to, want in ((0, ['C', 'B', 'A']), (1, ['B', 'C', 'A'])):
+            with self.subTest(to=to):
+                self.setUp()
+                gp.record(self.g, {'drafts': [{**P.D, 'milestone': 0}], 'milestones': [self.reorder, {'action': 'mark', 'index': 1, 'state': 'done', 'reason': 'r'}]},
+                          'manual', {}, 0, 'p', 'x', now=P.NOW)
+                goals.add_milestone(self.g, {'name': 'C', 'short': 'C', 'state': 'now', 'needs': [0]}, 'arthur', 'more')
+                goals.edit_milestone(self.g, 2, {'position': to}, 'arthur', 'move')
+                draft, swap, mark = [w['id'] for w in gp.waiting(self.g)]
+                gp.accept_milestone_change(self.g, swap, 'arthur', 'ok')
+                self.assertEqual([m['name'] for m in goals.milestones_of(self.g)], want)
+                self.assertEqual([w['item'].get('milestone', w['item'].get('index')) for w in gp.waiting(self.g)], [want.index('A'), want.index('B')])
+                self.assertEqual(goals.milestones_of(self.g)[want.index('C')]['needs'], [want.index('A')])
+                gp.accept_milestone_change(self.g, mark, 'arthur', 'ok')
+                self.assertEqual(goals.milestones_of(self.g)[want.index('B')]['state'], 'done')
+
 
 if __name__ == '__main__':
     unittest.main()

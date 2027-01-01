@@ -7,7 +7,7 @@ Open goals, change them, talk about them, and let Avalon plan their next cards. 
 > Without the setting `project` the cards of a goal work on Avalon's own code. Set it before the first planning run ([Goals](../settings/goals.md)).
 
 A token needs `goals:read` to read and `goals:write` to change. It sees all goals of the install. **Some changes are only for the owner**, a person who is signed in to the site; they are marked below, and a token gets `403` with `not_allowed`
-([what a token may do](README.md#tokens)). A local install has no such sign-in yet. To create a token:
+([what a token may do](README.md#tokens)). On a local install, [`avalon open`](../install.md#good-to-know) signs your browser in. To create a token:
 
 ```sh
 python3 hub-web/avalon/api_tokens.py create goals-script --scope goals:read --scope goals:write --project core=docs/
@@ -42,6 +42,8 @@ Every change is one commit in the settings repository, with the token's id. A ch
 `GET /api/v1/goals/{id}` · scope `goals:read` · switch `api.endpoints.goals.read.enabled`
 
 The same as in the list, and also `milestones` with their cards, `unassigned` (cards without a milestone), and `switch`: whether the goal is on, why it is off, and the last changes.
+
+`decided` and `not_doing` are its [memory](#memory): each entry with `entry`, `title`, `words`, `date` and `source`. `instructions` is the whole text. A token with `goals:read` sees all three. `rev` has one mark for each of them (`rev.decided`, `rev.not_doing`, `rev.instructions`), which changes with every change.
 
 ## Settings and limits
 
@@ -89,6 +91,8 @@ Changes the milestone at position `n`, counted from 0. `200` with all `milestone
 
 Both answer `200` with a token in `undo`, and both lists.
 
+Positions move when an entry is removed. **Send `rev`** in the body, the mark of that list from [the goal](#read-a-goal): `{"title": "Runs", "rev": "…"}`, or only `{"rev": "…"}` to remove. If the list has changed since, the answer is `422` with the path `rev`, and nothing is changed. Without `rev` the entry at that position now is meant.
+
 `POST /api/v1/goals/{id}/memory/undo` · scope `goals:write` · switch `api.endpoints.goals.memory.undo.enabled`
 
 `{"token": "…"}` takes that change back. A token works once.
@@ -97,13 +101,16 @@ Both answer `200` with a token in `undo`, and both lists.
 
 `PUT /api/v1/goals/{id}/instructions` · scope `goals:write` · switch `api.endpoints.goals.instructions.enabled`
 
-`{"text": "…"}` replaces the whole text. An empty text clears it. `200` with `instructions` and `tokens`.
+`{"text": "…"}` replaces the whole text. An empty text clears it. With the optional `rev` (`rev.instructions` of [the goal](#read-a-goal)) it is refused with `422` if someone changed the text since. `200` with `instructions` and `tokens`.
 
 ## Switches and weekly budget
 
 `PUT /api/v1/goals/{id}/switch` · scope `goals:write` · switch `api.endpoints.goals.switch.enabled`
 
 `{"on": false, "why": "Pausing while I travel"}`. Both fields are needed. A token can only switch off. `200` with `on`, `reason` and `log`. `reason` is `owner`, or `budget` when the weekly budget switched the goal off.
+
+Switching on a goal that has used up its `weekly_budget` since Monday is refused with `422`, here and with `"on": true` through [`PATCH`](#settings-and-limits); the goal stays off. The entry in `errors` has the path `on`, says how to go on, and has the numbers in `over_budget`:
+`{"spent": 5.5, "budget": 5, "highest": 60, "monday": "2026-12-14", "tz": "Asia/Taipei", "name": "Ship the garden app"}`. It works again with a budget above `spent`, also when the same `PATCH` raises it, or from `monday` on.
 
 `PUT /api/v1/goals/switch` · scope `goals:write` · switch `api.endpoints.goals.switch_all.enabled`
 
@@ -153,6 +160,8 @@ Earlier talks, oldest first, without their text.
 
 One talk with `messages` and `totals` (tokens and estimated cost). Once it is finished, the messages are left out. `?full=1` returns them.
 
+`pending` says that a model is at work: `kind` (`message` or `finish`), `at`, `by`, and the `text` of the message, which joins `messages` only with its answer. `failed` says why the last message or finish failed: `kind`, `at`, `reason`. It stays until the next one starts or the site restarts. Both are `null` otherwise.
+
 `POST /api/v1/goals/{id}/talks/{sid}/messages` · scope `goals:write` · switch `api.endpoints.goals.talks.message.enabled`
 
 `{"text": "…"}`. `200` with the answer of the model in `reply`. While one message waits for its answer, a second one gets `409` with `talk_busy`.
@@ -179,7 +188,9 @@ The first talk about a new goal is different. The model asks one or two question
 
 **Your decisions cannot be changed by this.** If one of them would be changed, moved or lost, if a new one is not in the owner's exact words, if a token finishes the talk and a new decision appears, or if the result is too long, nothing is written, the talk stays open, and the answer is `409` with `tidy_rejected` and the reasons.
 
-A talk without a message for 30 minutes (`limits.talk_idle_minutes`) finishes in the same way by itself. **This is a model call that you did not start.** It only happens when the site runs on [port 8790](../install.md#another-port).
+A talk without a message for 30 minutes (`limits.talk_idle_minutes`) finishes in the same way by itself. **This is a model call that you did not start.**
+
+If that model call or the writing fails, it is tried again 2 minutes after the failure, and then 4 minutes after the next one. **After the third failure it stops**, because each try can cost a model call. The talk stays open, and `idle_rejected` in its record has the time (`at`) and the `reasons`. A result that is refused for one of the reasons above is recorded in the same way, after one try. A new message starts over. While no agent is free, no model call is made and the site tries again each minute.
 
 ## Planning
 

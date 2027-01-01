@@ -4,13 +4,13 @@ post (if the contract has post_merge or live_checks), deploy, done. A card that 
 blocks: long work runs on its own and leaves a log and <log>.rc for a later tick. State: quest-runs/<id>.json; the work list only at the end."""
 import collections, contextlib, datetime, fcntl, fnmatch, hashlib, importlib.util, json, os, re, shlex, signal, subprocess, sys, time
 
-import cpu_queue, deploy_guard, environments, forge, language, observability, paths, pipelines, projects, review_cooldown, review_findings, test_duration, test_loops, test_select, wt_git
+import cpu_queue, deploy_guard, environments, forge, language, observability, paths, pipelines, projects, review_cooldown, review_findings, sleep_gap, test_duration, test_loops, test_sandbox, test_select, wt_git
 from jsonio import rjson, wjson
 import owner_wait
 from owner_wait import answer_confirm, confirm_file
 from quest_requests import STAGES_MAX, capped_stages, finish_task, stages_before
 from rules import outside
-from steps.procs import _alive, _procs, _session_tree, _sweep  # find and stop processes
+from steps.procs import _alive, _procs, _session_tree, _sweep, born, run_pid  # find and stop processes
 from steps.report_check import check_report  # noqa: F401  check of reports (docs/report-format.md)
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -181,8 +181,10 @@ def _with_cpu(st, cfg, now, fn, mode=None):
     finally:
         os.close(slot)
 
-def launch(st, cmd, stdin_text=None, cwd=None, now=None, slot=None, full=False):
-    """Start cmd in its own process, do not wait. Output goes to a log, the exit code to log.rc. slot = fd of a test slot, inherited by cmd."""
+def launch(st, cmd, stdin_text=None, cwd=None, now=None, slot=None, full=False, build=None, read=()):
+    """Start cmd in its own process, do not wait. Output goes to a log, the exit code to log.rc. slot = fd of a test slot, inherited by cmd.
+    A step that runs tests runs in the sandbox (test_sandbox.runs_tests); the shell around it writes log and exit code.
+    build = {cmd, folder, message}: built and committed before cmd. read = files of the runner that cmd may read."""
     now = now or time.time()
     log = os.path.join(state_dir('logs'), f'{st["id"]}.{st["step"]}.r{st["round"]}.{int(now)}.log')
     os.path.exists(log + '.rc') and os.remove(log + '.rc')     # a restart in the same second must not read the old exit code
@@ -191,18 +193,20 @@ def launch(st, cmd, stdin_text=None, cwd=None, now=None, slot=None, full=False):
         with open(inp, 'w') as f:
             f.write(stdin_text)
     rc = shlex.quote(log + '.rc')                # written, then renamed: an .rc file is always complete
-    sh = f'{shlex.join(cmd)} <{shlex.quote(inp)} >{shlex.quote(log)} 2>&1; echo $? >{rc}.tmp; mv -f {rc}.tmp {rc}'
-    env = dict(os.environ, PATH=tool_path())
+    env = test_sandbox.quiet_env(dict(os.environ, PATH=tool_path()), _proj(st))
     test_loops.tree_env(st, env, log, full)
     env.pop('TRACEPARENT', None)
     if slot is not None:                        # tests/run.sh sees this and takes no second slot
         env[test_select.ENV] = 'held'
-    st.get('step') in ('test', 'verify') and env.update(AVALON_TEST_TIMEOUT_S=test_duration.runner_limit(st, _proj(st), projects.DEFAULT))
+    (st.get('step') in ('test', 'verify') or st.get('step') == 'deploy' and st.get('deploy_phase') == 'tests') and env.update(AVALON_TEST_TIMEOUT_S=test_duration.runner_limit(st, _proj(st), projects.DEFAULT))
     if tp := observability.traceparent(st):     # dispatch and tests belong to the trace of this card
         env['TRACEPARENT'] = tp
-    p = Popen(['bash', '-c', sh], cwd=cwd or MAIN, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+    line = (test_sandbox.launch_line(st, cmd, cwd or MAIN, _repo(st), _proj(st), env, harness=state_dir('harness'), build=build, log=log, read=read)
+            if test_sandbox.runs_tests(st) else test_loops.run_line(cmd, env, cwd or MAIN, _repo(st), build))
+    sh = f'{line} <{shlex.quote(inp)} >{shlex.quote(log)} 2>&1; echo $? >{rc}.tmp; mv -f {rc}.tmp {rc}'
+    p = Popen(['bash', '-c', sleep_gap.awake(sh, slot)], cwd=cwd or MAIN, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **({'pass_fds': (slot,)} if slot is not None else {}))
-    st.update(pid=p.pid, log=log, step_started=int(now))
+    st.update(pid=p.pid, pid_born=born(p.pid), log=log, step_started=int(now))
 
 def _kill_tree(pid):
     """Kill a process and the groups of its descendants: dispatch runs the vendor's program in a session of its own, which would go on."""
@@ -334,22 +338,23 @@ def stop(pid, wait_s=None):
         time.sleep(0.1)
 
 def poll(st, limit_s, now=None):
-    """None while it runs, else the exit code; 'timeout' at the limit (everything below it is killed), 'died' when it is gone without a code.
+    """None while it runs, else the exit code; 'timeout' at the limit (everything below it is killed), 'died' when it is gone without a code
+    or another program has its number (run_pid): at once, also past the limit, and that program is left alone.
     A test run is also cleaned up after its end. It was in time if the code was written in time, however late we read it."""
     now = time.time() if now is None else now
     started = st.get('step_started')
-    deadline = (now if started is None else started) + limit_s
+    deadline = (now if started is None else started) + limit_s + sleep_gap.slack(st)
     late = now > deadline
     testing = (st.get('step') in ('test', 'verify') or st.get('deploy_phase') == 'tests'
                or st.get('step') == 'final' and st.get('final_mode') == 'cmd')
     cutoff = deadline if late and testing else None
-    pid = st.get('pid')
+    pid = run_pid(st)
     rc = _rc(st, cutoff)
     if rc is None:
         if not late and _alive(pid):
             return None
         rc = _rc(st, cutoff)                    # it may have ended while we looked
-        if rc is None and late:
+        if rc is None and late and (pid or not st.get('pid')):
             _kill(pid)
             rc = _rc(st, cutoff)                # a normal result may have come meanwhile
             return 'timeout' if rc is None else rc
@@ -405,7 +410,7 @@ def _matrix_crew(grade, cfg, agent, model):
             c = row.get(v)
             if not c or c.get('value') is None:
                 continue
-            if c.get('layer') == 'shipped' and v == agent and grade in (cfg.get('crew_default') or {}):
+            if c.get('layer') == 'shipped' and v == agent and grade in (cfg.get('crew_default') or {}) and not model_matrix.stand_in(v, model):
                 return agent, model, None, (f'model matrix: {"; ".join(notes)}; using crew_default' if notes else None)
             if v not in order[:1] + _ladder(cfg)['vendors'] and not _can_work(v):
                 skipped.append(v)
@@ -437,7 +442,7 @@ def _note_once(st, event, detail):
 
 def _crew(task, cfg, st=None):
     """The builder. If the goal does not allow that vendor: the first of the ladder that it allows (logged as goal_vendor_not_allowed)."""
-    agent, model = _crew_pick(task, cfg, st)
+    agent, model = __import__('model_matrix').usable(*_crew_pick(task, cfg, st))
     import goals
     gid = goals.goal_of(task or {}) if st is not None else None   # a preview reads no file; the real start checks again
     if gid and not goals.vendor_allowed(gid, agent)[0]:
@@ -527,7 +532,7 @@ def _impl(st, task, cfg):
     if st.get('crew') or not st.get('agent'):
         return _crew(task, cfg, st)
     st.pop('effort', None)
-    return st['agent'], st.get('model')
+    return __import__('model_matrix').usable(st['agent'], st.get('model'))
 
 def _public_title(value, body):
     sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'skills', 'dispatch'))
@@ -574,31 +579,8 @@ REVIEW_DIFF_BUDGET = 60000     # characters; above that, whole files are left ou
 def _omitted_note(omitted, t):
     if not omitted:
         return ''
-    rows = '\n'.join(f'- {f} (+{a} -{d})' for f, a, d in omitted)
+    rows = '\n'.join(f'- {shown(f)} ' + (f'(+{a} -{d})' if a is not None else f'(binary, {d} bytes)' if d is not None else '(binary, deleted)') for f, a, d in omitted)
     return t['omitted'].format(rows=rows)
-
-def _review_diff(st, budget=REVIEW_DIFF_BUDGET):
-    """(diff, files left out [(file, added, removed)]). Too large: whole files in order; what does not fit is named, not cut."""
-    if st.get('kind') == 'report':              # a report has no branch: review its text
-        return report_steps.draft(st), []
-    rng = f'{_base(st)}...avalon/{st["wt"]}'
-    full = _rgit(st, 'diff', rng) or ''
-    if len(full) <= budget:
-        return full, []
-    nums = {}
-    for l in (_rgit(st, 'diff', '--numstat', rng) or '').split('\n'):
-        p = l.split('\t')
-        if len(p) == 3:
-            nums[p[2]] = (p[0] if p[0].isdigit() else 0, p[1] if p[1].isdigit() else 0)
-    parts, used, omitted = [], 0, []
-    for f in _changed_names(st) or []:
-        d = _rgit(st, 'diff', rng, '--', f) or ''
-        if used + len(d) <= budget:
-            parts.append(d)
-            used += len(d)
-        else:
-            omitted.append((f, *nums.get(f, (0, 0))))
-    return ''.join(parts), omitted
 
 def review_prompt(task, st, diff, omitted=None):
     report = st.get('kind') == 'report'
@@ -606,7 +588,7 @@ def review_prompt(task, st, diff, omitted=None):
     work = language.work_language(task)
     t, (rules, end) = language.prompts(work), language.review_bundle(work, language.interface_language())
     if st.get('blockers'):           # second round: only the points of the first
-        body = t['again'] + '\n'.join(st['blockers']) + f'\n\n{t["diff_now"].format(rng=rng)}\n{diff}\n{_omitted_note(omitted, t)}\n' + end
+        body = t['again'] + '\n'.join(st['blockers']) + f'\n\n{language.accepted_now(work, _q(task, (task.get("contract") or {}).get("done_when") or ""), task.get("source") == "api")}{t["diff_now"].format(rng=rng)}\n{diff}\n{_omitted_note(omitted, t)}\n' + end
     else:
         c = task.get('contract') or {}
         api = (f'{t["api_data"]} {t["api_flag"]}\n'
@@ -618,8 +600,8 @@ def review_prompt(task, st, diff, omitted=None):
 
 # ---------- git and the scope check ----------
 def _repo(st):
-    """Repository of this card, noted at its start; old state files have none: MAIN."""
-    return (st or {}).get('repo') or MAIN
+    """Repository of this card, noted at its start (on a Mac maybe in other letters than those of the disk); old state files have none: MAIN."""
+    return paths.true_folder((st or {}).get('repo') or MAIN)
 
 def _rgit(st, *args):
     """git in the repository of this card."""
@@ -643,9 +625,14 @@ def _git_why(r, n=3):
     return ' / '.join(lines[:n])[:400]
 
 def _git(*args, cwd=None):
-    # errors='replace': git show may meet a binary file, such as a screenshot
-    r = wt_git.run(cwd or MAIN, *args, conf=GIT_ID if args and args[0] in _COMMITTING else (), runner=run, errors='replace', timeout=60)
-    return r.stdout if r.returncode == 0 else None
+    # errors='replace': git show may meet a binary file, such as a screenshot. -z (names) and diff (content): no line end is translated (a lone
+    # carriage return would end the added line for the reader). A name keeps every byte (surrogateescape), so that git finds the file again; in
+    # content each byte that is not UTF-8 is written out (storable): two different bytes must not look the same
+    names, how = '-z' in args, {'text': False} if '-z' in args or 'diff' in args else {'errors': 'replace'}
+    r = wt_git.run(cwd or MAIN, *args, conf=GIT_ID if args and args[0] in _COMMITTING else (), runner=run, timeout=60, **how)
+    out = r.stdout if r.returncode == 0 else None
+    out = out.decode('utf-8', 'surrogateescape') if isinstance(out, bytes) else out
+    return storable(out) if out and not names and 'text' in how else out
 
 def _refused(st):
     """Why git must not run in this card's work copy (wt_git.py), or None. The same copy would be refused every round: park, do not retry."""
@@ -653,11 +640,8 @@ def _refused(st):
     return f'work copy refused: {why}' if why else None
 
 def _proj(st):
-    """Settings of the card's project; core when none is noted or it no longer exists."""
-    try:
-        return projects.get((st or {}).get('project') or projects.DEFAULT)
-    except ValueError:
-        return projects.get(projects.DEFAULT)
+    """Settings of the card's project; core when none is noted. ValueError when it is not known (now): advance lets such a card wait."""
+    return project_named((st or {}).get('project') or projects.DEFAULT)
 
 def _target(st):
     """Target branch of the project (default_branch in projects.json, default main)."""
@@ -673,35 +657,36 @@ def _is_build_output(f, st=None):
     return f in (set(_proj(st).get('build_outputs') or []) if st is not None else BUILD_OUTPUTS)
 
 def _allowed(f, globs):
-    return any(fnmatch.fnmatch(f, g) or f.startswith(g.rstrip('/') + '/') for g in globs)
+    return any(f == g or fnmatch.fnmatch(f, g) or f.startswith(g.rstrip('/') + '/') for g in globs)
 
-def _changed_names(st):
-    """Files the branch changed: different since the fork point and different from main now (a file put back does not count). None: git failed."""
+def _changed_names(st, real=False):
+    """Files the branch changed: different since the fork point and different from main now (a file put back does not count). None: git failed.
+    A byte that is not UTF-8 is written out (storable), as in st['files'] (JSON cannot hold it); real=True keeps it, for git and for the checks."""
     wt = f'avalon/{st["wt"]}'
     # a rename also changes the old file
-    three, two = _rgit(st, 'diff', '--name-only', '--no-renames', f'{_base(st)}...{wt}'), _rgit(st, 'diff', '--name-only', '--no-renames', _base(st), wt)
+    three, two = _rgit(st, 'diff', *NAMES, f'{_base(st)}...{wt}'), _rgit(st, 'diff', *NAMES, _base(st), wt)
     if three is None or two is None:
         return None
-    real = {f for f in two.split('\n') if f}
-    return [f for f in three.split('\n') if f and f in real]
+    differs = set(two.split('\0'))
+    return [f if real else storable(f) for f in three.split('\0') if f and f in differs]
 
 def scope_check(st, allowed, lines=True):
     """(problem or None, changed files). allowed=None: any path, lines=False: any size (adopted, no contract). Files of build.py never count."""
     rng = f'{_base(st)}...avalon/{st["wt"]}'
-    files, nums = _changed_names(st), _rgit(st, 'diff', '--numstat', rng)
+    files, nums = _changed_names(st, True), line_counts(st)
     if files is None or nums is None:
         return f'git diff {rng} failed', []
     if not files:
         return 'build produced no changes on the branch', []
     out = [] if allowed is None else [f for f in files if not _is_build_output(f, st) and not _allowed(f, allowed)]
     if out:
-        return f'files outside allowed_paths {allowed}: {", ".join(out)}', files
+        return f'files outside allowed_paths {allowed}: {", ".join(map(shown, out))}', files
     code = test = 0
-    for p in (l.split('\t') for l in nums.split('\n')):
-        if len(p) != 3 or _is_build_output(p[2], st) or p[2] not in files:
+    for f, (added, removed, _) in nums.items():
+        if added is None or _is_build_output(f, st) or f not in files:      # None: an image or the like has no lines
             continue
-        n = sum(int(x) for x in p[:2] if x.isdigit())
-        if p[2].startswith('tests/'):
+        n = added + removed
+        if f.startswith('tests/'):
             test += n
         else:
             code += n
@@ -724,7 +709,7 @@ def unit_install_check(files, contract):
                 covered |= {a['name'] + '.service', a['name'] + '.timer'}
     miss = [f for f in files if f.startswith('host/systemd-user/') and f.count('/') == 2 and f.rsplit('/', 1)[1] not in covered]
     if miss:
-        return ('branch changes ' + ', '.join(miss) + ' but post_merge does not install it; add install_user_service or '
+        return ('branch changes ' + ', '.join(map(shown, miss)) + ' but post_merge does not install it; add install_user_service or '
                 'install_user_timer for that unit to the contract, or the installed older copy will overwrite the merged change')
     return None
 
@@ -746,9 +731,8 @@ def _guard_base(st):
             _note(st, 'hardcode_base', 'merge-base main 失敗,寫死檢查改用 main 版比較')
         return _base(st), {}
     renames = {}
-    for l in (_rgit(st, 'diff', '--find-renames', '--name-status', base, wt) or '').split('\n'):
-        p = l.split('\t')
-        if len(p) == 3 and p[0].startswith('R'):
+    for p in name_status(_rgit(st, 'diff', '--find-renames', '--name-status', '-z', base, wt)):
+        if p[0].startswith('R'):
             renames[p[2]] = p[1]
     return base, renames
 
@@ -796,7 +780,7 @@ def hardcode_check(st, files, guard):
                 if left[l] < 0:
                     ex = (i, l)
                     break
-        return (f'寫死數增加:{f} {a} → {b},例:第 {ex[0]} 行 {ex[1].strip()[:120]};'
+        return (f'寫死數增加:{shown(f)} {a} → {b},例:第 {ex[0]} 行 {one_line(ex[1].strip()[:120])};'
                 f'請改用設定入口(orchestration/paths.py)')
     return None
 
@@ -836,7 +820,7 @@ def engine_privacy_check(st, files):
             if rx.search(l):
                 left[l] -= 1
                 if left[l] < 0:
-                    return f'引擎檔私有字詞增加:{f} {a} → {b},例:第 {i} 行 {l.strip()[:80]};引擎檔不可寫人名、環境名或主機路徑,改走設定'
+                    return f'引擎檔私有字詞增加:{shown(f)} {a} → {b},例:第 {i} 行 {one_line(l.strip()[:80])};引擎檔不可寫人名、環境名或主機路徑,改走設定'
     return None
 
 def _wt_path(st):
@@ -858,10 +842,11 @@ def start(task, cfg, now=None):
     st = {'id': task['id'], 'kind': _kind(task), 'step': pipelines.PIPELINES[_kind(task)]['start'], 'round': 1, 'wt': None, 'pid': None, 'log': None,
           'started': int(now or time.time()), 'step_started': None, 'history': [], 'grade': task.get('grade') or 'simple',
           'max_rounds': int(c.get('max_rounds') or cfg.get('max_rounds', 2)), 'climbed': [], 'card_source': task.get('source'),
-          'max_diff': int(c.get('max_diff_lines') or _ladder(cfg)['max_diff'].get(task.get('grade') or 'simple') or 200)}
+          'max_diff': int(c.get('max_diff_lines') or _ladder(cfg)['max_diff'].get(task.get('grade') or 'simple') or 200),
+          **({'seq': n} if (n := _sent_seq(task['id'])) else {})}     # work orders sent so far: a park before the next one must not lose the count
     observability.begin(st)                     # one trace per card, when tracing is on
     st['stages_before'] = stages_before(task, state_dir('sent-back'), now)     # keep the log of earlier runs; closing puts it in front
-    if why := _set_project(st, task):           # no such project: park before the build
+    if why := _set_project(st, task, True):     # no such project: park before the build; its folder cannot be used now: EnvHeld
         GATED.pop(task['id'], None)
         save(st)
         return park(st, why, now)
@@ -930,8 +915,7 @@ def _start_remote(st, task, cfg, crew, env, now=None):
     try:
         environments.write_ticket(env, ticket)
     except OSError as e:
-        st['env'] = env
-        save(st)
+        st['env'] = env; save(st)
         return park(st, f'remote: {e}', now)
     st.update(step=next_step(st, 'remote'), env=env, seq=seq, lease_until=ticket['lease_until'], engine=engine, agent=agent, model=model,
               step_started=int(now))
@@ -966,19 +950,22 @@ def _restore_protected(st):
     wt = _wt_path(st)
     if why := _refused(st):
         return why
-    names = _changed_names(st)
+    names = _changed_names(st, True)
     if names is None:
         return f'git diff {_base(st)}...avalon/{st["wt"]} failed'
     bad = [f for f in names if any(f == p or (p.endswith('/') and f.startswith(p)) for p in PROTECTED)]
     for f in bad:
         if _git('checkout', _base(st), '--', f, cwd=wt) is None and _git('rm', '-qf', '--', f, cwd=wt) is None:
-            return f'could not restore {f} on the branch'
+            return f'could not restore {shown(f)} on the branch'
     if bad and _git('commit', '-qm', 'restore protected files to main', cwd=wt) is None:
         return 'commit of restored files failed'
     return None
 
-def _locked(files):
-    """The locked files among these, by the list in heal.py (policies/, skills/vault/, AGENTS*.md, .claude/, ...): [(file, why)]."""
+def _locked(files, st=None, task=None):
+    """The locked files among these, by the list in heal.py (policies/, skills/vault/, AGENTS*.md, .claude/, ...): [(file, why)]. With a card: as
+    its scope step decides about git hooks (locked_files in steps/scope.py)."""
+    if task is not None:
+        return locked_files(st, task, files)
     return [(f, why) for f in files if (why := importlib.import_module('heal').forbidden_path(f))]
 
 def _relaxed_added(st, files):
@@ -987,11 +974,12 @@ def _relaxed_added(st, files):
     import heal
     if not any(heal.relaxed_path(f) for f in files):
         return []
-    text = _rgit(st, 'diff', f'{_base(st)}...avalon/{st["wt"]}')
-    if text is None:
-        return [f'git diff {_base(st)}...avalon/{st["wt"]} failed']
-    keep = set(files)
-    return heal.forbidden_added({p: f for p, f in heal.parse_diff(text).items() if p in keep and not _is_build_output(p, st)})
+    rng = f'{_base(st)}...avalon/{st["wt"]}'
+    text, every = _rgit(st, 'diff', *SHOW, '--text', rng), _rgit(st, 'diff', *NAMES, rng)
+    if text is None or every is None:
+        return [f'git diff {rng} failed']
+    back = set(every.split('\0')) - set(files)         # put back as in main. A name that git writes in quotes is not in here: it counts
+    return heal.forbidden_added({p: f for p, f in heal.parse_diff(text).items() if p not in back and not _is_build_output(p, st)})
 
 def _test_names(rev, path='tests/*.py', repo=None):
     """Counts the names of def test_ in tests/*.py at rev. None when git fails; no match is an empty count."""
@@ -1009,15 +997,15 @@ def removed_tests(st, task):
     repo = _repo(st)
     base = (_git('merge-base', _base(st), br, cwd=repo) or '').strip()
     old, new = (_test_names(base, repo=repo), _test_names(br, repo=repo)) if base else (None, None)
-    gone = _git('diff', '--diff-filter=D', '--name-only', f'{_base(st)}...{br}', '--', 'tests/', cwd=repo)
+    gone = _git('diff', '--diff-filter=D', '--name-only', '-z', f'{_base(st)}...{br}', '--', 'tests/', cwd=repo)
     if old is None or new is None or gone is None:
         _note(st, 'test-guard-skipped', 'git failed')
         return []
     ok = set((task.get('contract') or {}).get('removes_tests') or [])
     left = old - new                             # name -> how many are gone
-    for f in ok & set(gone.split()):             # a whole file: only its own tests, not the same name elsewhere
+    for f in ok & set(gone.split('\0')):             # a whole file: only its own tests, not the same name elsewhere
         left.subtract(_test_names(base, f, repo) or {})
-    lost = [n[4:] for n in sorted(left.elements()) if n[4:] not in ok and n not in ok] + [f for f in gone.split() if f and f not in ok]
+    lost = [n[4:] for n in sorted(left.elements()) if n[4:] not in ok and n not in ok] + [f for f in gone.split('\0') if f and f not in ok]
     return lost
 
 SKIP_MARK = re.compile(r'\.skip(If|Unless)?\(|@\w*\.?skip\b|\bskipTest\(|expectedFailure|pytest\.mark\.(skip|xfail)|raise \w*\.?SkipTest')
@@ -1029,12 +1017,13 @@ def related_test_check(st, files, allowed, related):
     if not used:
         return None, []
     rng, repo = f'{_base(st)}...avalon/{st["wt"]}', _repo(st)
-    gone = set((_git('diff', '--diff-filter=D', '--name-only', rng, '--', *used, cwd=repo) or '').split())
-    added = [l[1:] for l in (_git('diff', '-U0', rng, '--', *used, cwd=repo) or '').split('\n') if l.startswith('+') and not l.startswith('+++')]
+    at = [literal(f) for f in used]
+    gone = (_git('diff', '--diff-filter=D', '--name-only', '-z', rng, '--', *at, cwd=repo) or '').split('\0')[:-1]
+    added = [l[1:] for l in (_git('diff', '-U0', *SHOW, '--text', rng, '--', *at, cwd=repo) or '').split('\n') if l.startswith('+') and not l.startswith('+++')]
     if gone:
-        return 'related tests may be edited, not deleted: ' + ', '.join(sorted(gone)), used
+        return 'related tests may be edited, not deleted: ' + ', '.join(map(shown, sorted(gone))), used
     if any(SKIP_MARK.search(l) for l in added):
-        return 'related tests may be edited, not given skip markers: ' + ', '.join(used), used
+        return 'related tests may be edited, not given skip markers: ' + ', '.join(map(shown, used)), used
     return None, used
 
 PAGE_SERVER = 'hub-web/server.py'               # its calls _page('<file>') tell which pages exist
@@ -1055,9 +1044,8 @@ def page_delete_check(st, task):
     serve it any more. Returns the reason, or None. An unreadable server.py on main does not block; an unreadable live version does (for core)."""
     br = f'avalon/{st["wt"]}'
     repo = _repo(st)
-    out = _git('diff', '--find-renames', '--diff-filter=DR', '--name-status', f'{_base(st)}...{br}', '--', 'hub-web/', cwd=repo) or ''
-    gone = [p[1] for p in (l.split('\t') for l in out.split('\n')) if len(p) >= 2 and p[0][:1] in 'DR']
-    gone = [f for f in gone if f.count('/') == 1 and f.endswith('.html')]
+    out = _git('diff', '--find-renames', '--diff-filter=DR', '--name-status', '-z', f'{_base(st)}...{br}', '--', 'hub-web/', cwd=repo)
+    gone = [f for _, f, *_ in name_status(out) if f.count('/') == 1 and f.endswith('.html')]
     if not gone:
         return None
     now_served = _served_pages(_base(st), repo)
@@ -1082,8 +1070,8 @@ def page_delete_check(st, task):
         elif live_served is None:
             unknown.append(name)
     if bad:
-        return f'刪頁面要先上線轉址,下一張卡再刪檔:{", ".join(bad)}'
-    return f'讀不到正式站正在跑的版本,無法確認舊網址已轉址,先不刪檔:{", ".join(unknown)}' if unknown else None
+        return f'刪頁面要先上線轉址,下一張卡再刪檔:{", ".join(map(shown, bad))}'
+    return f'讀不到正式站正在跑的版本,無法確認舊網址已轉址,先不刪檔:{", ".join(map(shown, unknown))}' if unknown else None
 
 def _tests_delta(st):
     """'tests N → M | ' for the closing text when there are fewer tests than before the merge, else ''."""
@@ -1164,7 +1152,7 @@ def _launch_build(st, task, cfg, now=None, crew=None):
     if hold := _widen_held(st, task, cfg, now):  # a running card holds a widened path: wait in build (steps/scope.py)
         return hold
     if pin := st.get('refresh_fix_crew'):     # fix round after merging main: the same builder, or wait
-        crew = tuple(pin)
+        crew = __import__('model_matrix').usable(*pin)      # its model may be gone by now
         import goals                            # the goal no longer allows this builder: park, take no other
         if (gid := goals.goal_of(task)) and not goals.vendor_allowed(gid, crew[0])[0]:
             return park(st, f'goal_vendor_not_allowed: {crew[0]} is outside goal {gid} data boundary; refresh fix keeps the original builder', now)
@@ -1189,9 +1177,9 @@ def _launch_build(st, task, cfg, now=None, crew=None):
     agent, model = st['built_by'] = list(crew)  # the last one who really built; the review goes by this
     repo = _repo(st)
     cmd = [DISPATCH, 'ask', agent, '--from', 'scheduler', '--mode', 'work', '--request', st['id'], '--kind', 'write',
-           *language.dispatch_language_args(task, repo),
+           *language.dispatch_language_args(task, repo), *test_sandbox.leftover_args(_scope_paths(st, task)),
            *(['--model', model] if model else []), *_effort(st), '--dir', repo, '--timeout', str(_build_limit(st, cfg)), '--title-stdin']
-    cmd += ['--use-worktree', st['wt']] if st.get('wt') else ['--worktree']
+    cmd += [*(['--use-worktree', st['wt']] if st.get('wt') else ['--worktree']), *branch_args(st)]
     _BUILD_NUMS.pop((st['id'], st.get('wt')), None)  # numbers of an earlier build do not count
     st['launch_head'] = (_rgit(st, 'rev-parse', '-q', '--verify', f'avalon/{st["wt"]}') or '').strip() or None if st.get('wt') else None
     st.pop('refreshed', None)                   # new code: the review is not covered any more
@@ -1253,7 +1241,7 @@ def _quota_until(vendor, text, now):
 
 BUILD_QUOTA_WAIT_S = 30 * 60        # wait only for a reset this near, else another vendor
 
-def _repick_build(st, task, cfg, vendor, quota_ok, now):
+def _repick_build(st, task, cfg, vendor, quota_ok, now, why='out of quota', cause='quota'):
     """The build ran out of quota: go on in the same work copy with another vendor that has quota and a matrix cell. None = wait."""
     if st.get('refresh_fix_crew'):              # the fix round after merging main keeps its builder: wait
         return None
@@ -1269,9 +1257,9 @@ def _repick_build(st, task, cfg, vendor, quota_ok, now):
         if a != v:
             continue
         st['crew'] = [a, m]
-        _note(st, 'matrix', f'build quota: {vendor} -> {a} {m or ""}'.strip(), now, cause='quota')
+        _note(st, 'matrix', f'build {cause or why}: {vendor} -> {a} {m or ""}'.strip(), now, cause=cause)
         st.update(pid=None, log=None)
-        return _launch_build(st, task, cfg, now) or _act(st, 'advance', f'{vendor} out of quota; build re-picked to {a} in the same worktree', cause='quota')
+        return _launch_build(st, task, cfg, now) or _act(st, 'advance', f'{vendor} {why}; build re-picked to {a} in the same worktree', cause=cause)
 
 def _block(st, code, params, now, reason):
     """Quota or a goal blocks a running card: it keeps its step (resume_step), branch and work copy, gets blocked_by and goes back to the queue.
@@ -1340,7 +1328,7 @@ def _resume_or_wait_quota(st, quota_ok, now, task=None, cfg=None):
     from rules import blocked
     g = _goal_hold(task)
     if g and (st.get('blocked_by') or {}).get('code') != g[0]:
-        if st.get('pid') and _rc(st) is None and not stop(st['pid']):
+        if st.get('pid') and _rc(st) is None and not stop(run_pid(st)):
             return _act(st, 'wait', f'{g[2]}; waiting for the running step to stop')
         st.get('blocked_by') or _record(st, 'skipped', f'stopped: {g[0]}', now)
         return _block(st, g[0], g[1], now, g[2])
@@ -1374,7 +1362,7 @@ def _resume_or_wait_quota(st, quota_ok, now, task=None, cfg=None):
     blocked.clear(st, now)
     st.pop('waiting_quota', None)
     st['step'] = st.pop('resume_step', None) or st['step']
-    if p := _flapped(st, task, cfg, now):
+    if st['step'] not in FINISHING and (p := _flapped(st, task, cfg, now)):      # those hold no slot that they could lose
         return p
     if cur.get('code') == 'main_red' and (p := outside.sync_main(st, now)):
         return p                                   # conflict while merging main in: parked
@@ -1436,7 +1424,8 @@ def climb(st, task, cfg, why, now=None, quota_ok=None, kind='rounds', fail=None,
     r, pinned = next_rung(st, task, cfg, kind, quota_ok), _owner_pinned(st, task)
     if not r:
         agent = _impl(st, task, cfg)[0]
-        lack = [v for v in _ladder(cfg)['vendors'] if v != agent and quota_ok is not None and not quota_ok.get(v)]
+        off = {*__import__('model_matrix').connections()[1], *(a.get('agent') for a in (_roster() or {}).get('agents') or [] if re.search('not signed in|沒有登入', str(a.get('why_not') or '')))}     # not installed / not signed in (a damaged sign-in shows only in why_not): no quota to wait for
+        lack = [v for v in _ladder(cfg)['vendors'] if v != agent and v not in off and quota_ok is not None and not quota_ok.get(v)]
         if kind != 'scope' and not pinned and 'vendor' not in (st.get('climbed') or []) and lack:
             return park(st, f'{why}; ladder exhausted, and no quota to dispatch: {", ".join(lack)} (reset time: see dispatch who)',
                         now, cause='quota' if (real := failure_cause(why)[0]) == 'other' else real)
@@ -1529,7 +1518,7 @@ def _stage_detail(st, c, outcome, why):
         pick = lambda keys: [l.strip() for l in text.splitlines() if outcome != 'ok' and l.strip().startswith(keys)]
         tail = f'\n{len(notes)} note(s) (non-blocking)' if notes else ''
         head = f'VERDICT: {verdict}{_skip_text(st)}'          # keep the verdict and every finding; long ones are cut
-        groups = [g for g in (pick(('BLOCKER:', 'FOLLOWUP:')), pick('白話原因')) if g] or [[l] for l in _lines(why, 2 - bool(tail)).splitlines()]
+        groups = [g for g in (review_findings.finding_lines(text) if outcome != 'ok' else [], pick('白話原因')) if g] or [[l] for l in _lines(why, 2 - bool(tail)).splitlines()]
         groups = [sum(groups, [])] if tail and len(groups) > 1 else groups          # three lines at most
         room = max(40, (590 - len(head) - len(tail)) // max(1, sum(map(len, groups))) - 3)
         rest = '\n'.join(' | '.join(x if len(x) <= room else x[:room - 1] + '…' for x in g) for g in groups)
@@ -1559,6 +1548,7 @@ def _record(st, outcome, why='', now=None):
         actor, summary, notes = _stage_detail(st, c, outcome, why or '')
     except Exception as e:                       # a broken log does not stop the card
         actor, summary, notes = 'scheduler', f'record error: {type(e).__name__}', []
+    summary = test_sandbox.row_note(st, c, summary)
     row = {'step': 'confirm' if c['step'] == 'done' else c['step'], 'round': c.get('round') or st.get('round'), 'actor': actor,
            'started': started, 'ended': ended, 'seconds': max(0, ended - started), 'outcome': outcome,
            'summary': summary[:600], 'log': c['log']}
@@ -1597,10 +1587,11 @@ def _append_review_notes(st, now=None):
             f.writelines(json.dumps(r, ensure_ascii=False) + '\n' for r in rows)
 
 def _finish_task(qid, summary, paused=None, result=None, stages=None, report=None, before=()):
-    finish_task(BACKLOG, qid, summary, paused=paused, result=result, stages=stages, report=report,
-                before=before, sent_back_dir=os.path.join(paths.STATE, 'quest-runs', 'sent-back'))
+    finish_or_keep(qid, summary=summary, paused=paused, result=result, stages=stages, report=report,
+                   before=before, sent_back_dir=os.path.join(paths.STATE, 'quest-runs', 'sent-back'))
 
 def _close(st, sub, event, summary, now=None, paused=None, already_closed=False, result=None, cause=None):
+    summary = test_sandbox.noted(st, summary) if event == 'done' else summary
     _record(st, 'ok' if event == 'done' else 'fail', summary, now)
     if event == 'done' and (st.get('stages') or [{}])[-1].get('step') != 'confirm':
         _CTX[st['id']] = {'step': 'done', 'log': None}
@@ -1672,14 +1663,14 @@ def done(st, now=None):
     _open_followups(st, now)
     ver, files = (st.get('merge_sha') or '')[:7], st.get('files') or []
     if not ver:
-        ver = ((_rgit(st, 'rev-parse', '--short', 'HEAD') or '').strip() or 'unknown') + ' (HEAD at close)'
+        ver = ((_rgit(st, 'rev-parse', '--short', main_ref(st)) or '').strip() or 'unknown') + ' (HEAD at close)'
     live = st['landed'] if st.get('landed') else f'merged in env {st["env"]}' if st.get('env') else 'deployed' if _deploys(st) else 'merged (no hub-web change, no deploy)'
     use = f'; usage: {json.dumps(st["remote_usage"], ensure_ascii=False)[:200]}' if st.get('remote_usage') else ''
     lad = f' (escalated: {", ".join(st["climbed"])})' if st.get('climbed') else ''
     fb = 'same-vendor review; ' if st.get('review_fallback') == 'same-vendor' else ''
     if fb and st.get('review_same_model_session'):
         fb += 'fresh session with the same model; '
-    summary = fb + _tests_delta(st) + _relaxed_note(st, files) + f'scheduler: {live} at {ver} after {st["round"]} round(s){lad}{use}; files: {", ".join(files)}'
+    summary = fb + _tests_delta(st) + _relaxed_note(st, files) + f'scheduler: {live} at {ver} after {st["round"]} round(s){lad}{use}; files: {", ".join(shown(f, False) for f in files)}'
     st['step'] = 'done'
     _close(st, 'done', 'done', summary, now, result=st.get('result'))
     with contextlib.suppress(Exception):         # same-vendor review: another one later; errors do not matter
@@ -1695,10 +1686,10 @@ def _engine_refresh(st, now=None):
         if not (st.get('pre_merge') and st.get('merge_sha')) or _repo(st) != MAIN:
             return
         er = __import__(ENGINE_TOOL)                 # imported by name: not part of the engine itself
-        out = _rgit(st, 'diff', '--name-only', st['pre_merge'], st['merge_sha'])
+        out = _rgit(st, 'diff', '--name-only', '-z', st['pre_merge'], st['merge_sha'])
         cfg = er.load_config()
         pats = cfg['files'] + ['orchestration/engine-files.json']
-        if any(fnmatch.fnmatch(f, g) for f in (out or '').split('\n') if f for g in pats):
+        if any(fnmatch.fnmatch(f, g) for f in (out or '').split('\0') if f for g in pats):
             er.export(MAIN, cfg)
     except Exception as e:
         with contextlib.suppress(Exception):
@@ -1709,15 +1700,20 @@ _BUILD_NUMS = {}
 
 test_estimate, limit_text = test_duration.safe_estimate, test_duration.limit_text   # seconds (None = no data); limit for the board
 _test_poll_s = lambda st: test_duration.poll_s(st, TEST_S)   # noqa: E731  the watchdog = the limit of this run
-_harness_cmd = lambda st, cmd, wt=None, tag='': test_duration.harness(cmd, wt or _wt_path(st), lambda: state_dir('harness', st['id'] + tag))  # noqa: E731
+def _harness_cmd(st, cmd, wt=None, tag=''):
+    wt = wt or _wt_path(st)                          # a run.sh that links out of the work copy is not read here: it fails inside the sandbox
+    return test_duration.harness(cmd, wt, lambda: state_dir('harness', st['id'] + tag)) if test_sandbox.own_file(wt, 'tests/run.sh') else cmd
 
 def _deploy_tests(st, cfg, now, head):
     """Full suite on main before deploy.sh, in a CPU slot with the deploy rank (pipeline mode deploy-tests) and under the
     test watchdog, not the deploy timeout. The card holds the deploy lock and, while it runs, blocks merges (_verifying_other),
     so the tree it passes is the tree deploy.sh gets. Once per HEAD tree (full_verified)."""
     def go(slot):
+        cwd, err = main_copy(st, main_ref(st))
+        if err:                                          # "deploy failed (timeout)": rescue.py resumes such a card at deploy
+            return copy_failed(st, err, now, lambda why: park(st, f'deploy failed (timeout): environment problem, {why}; nothing was restarted', now, cause='timeout'))
         st.update(deploy_phase='tests', full_verified=head)
-        launch(st, shlex.split(_proj(st)['test']), cwd=_repo(st), now=now, slot=slot, full=True)
+        launch(st, main_cmd(st), cwd=cwd, now=now, slot=slot, full=True)
         _note(st, 'deploy-tests', head[:12], now)
         save(st)
         return _act(st, 'deploy', 'no full-suite pass on main for this tree; running the full suite before deploy.sh (outside its timeout)')
@@ -1726,6 +1722,7 @@ def _deploy_tests(st, cfg, now, head):
 def _deploy_tests_done(st, now):
     if (rc := poll(st, _test_poll_s(st), now)) is None:
         return None
+    drop_main_copy(st)
     st.pop('deploy_phase', None)
     if rc != 0:                                          # same outcome as deploy.sh's own suite failing: not deployed, nothing restarted
         st.pop('full_verified', None)                    # resumed at deploy: run it again in the slot, not inside deploy.sh
@@ -1779,7 +1776,7 @@ def plan_prompt(task, st, cfg):
     return safe_title(task['id'], f'QUEST {task["id"]} plan', body) + '\n' + body
 
 def _launch_plan(st, task, cfg, now=None, crew=None):
-    agent, model = crew or _crew(task, cfg, st)
+    agent, model = st['plan_by'] = list(crew or _crew(task, cfg, st))
     cmd = [DISPATCH, 'ask', agent, '--from', 'scheduler', '--mode', 'read', '--kind', 'plan', '--request', st['id'],
            *(['--model', model] if model else []), *_effort(st), '--dir', _repo(st), '--timeout', str(_plan_limit(cfg)), '--title-stdin', '--', '-']
     if st['step'] != 'plan':                    # from read, or a climb before there was a work copy
@@ -1820,7 +1817,7 @@ def parse_plan(text, task, cfg):
                 x = x.strip()
                 if x.startswith('/') or '..' in x.split('/'):
                     errs.append(f'card {i}: path {x!r} must be relative inside the repo')
-            for f, why in _locked([x.strip() for x in paths]):
+            for f, why in _locked([x.strip() for x in paths], load(task['id']), task):      # a hook only when the parent names it
                 errs.append(f'card {i}: {f} is in a locked area ({why})')
         if not (isinstance(n, int) and not isinstance(n, bool) and n > 0) or (g in lim and n > lim[g]):
             errs.append(f'card {i}: max_diff_lines must be an integer 1..{lim.get(g)} for grade {g}')
@@ -1833,7 +1830,7 @@ def write_children(task, cards, now=None):
     path, chain = BACKLOG or nightly.BACKLOG, f'plan-{task["id"]}'
     with open(f'{path}.lock', 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        d = nightly.rjson(path) or {}
+        d = backlog_with(path, task)
         tasks = d.setdefault('tasks', [])
         parent = next((t for t in tasks if t.get('id') == task['id']), None)
         if parent is None:
@@ -1877,6 +1874,9 @@ def _step_plan(st, task, cfg, quota_ok, now):
         return _act(st, 'advance', 'plan relaunched')
     if (rc := poll(st, _plan_limit(cfg) + GRACE_S, now)) is None:
         return None
+    if (new := gone_crew(st, rc, st.get('plan_by'), now)) and new[1]:
+        _launch_plan(st, task, cfg, now, new)
+        return _act(st, 'advance', f'model gone; plan runs again with {" ".join(new)}')
     err = f'planner {"timed out" if rc == "timeout" else f"exited {rc}"}' if rc != 0 else None
     cards = ids = None
     if not err:
@@ -1926,7 +1926,7 @@ def _final_cmd(st, task):
     """Commands for the check: the .py and .sh files that verify names and the repository has. None: a read-only review instead."""
     repo, out = _repo(st), []
     for tok in re.findall(r'[\w./-]+\.(?:py|sh)\b', str((task.get('contract') or {}).get('verify') or '')):
-        if '..' not in tok.split('/') and os.path.isfile(os.path.join(repo, tok)) and tok not in out:
+        if '..' not in tok.split('/') and os.path.isfile(os.path.join(repo, tok)) and tok not in out and _rgit(st, 'cat-file', '-e', f'{main_ref(st)}:{tok}') is not None:
             out.append(tok)
     return ' && '.join(f'{"python3" if t.endswith(".py") else "bash"} {shlex.quote(t)}' for t in out) or None
 
@@ -1937,16 +1937,20 @@ def final_prompt(task, kids):
     return safe_title(task['id'], f'QUEST {task["id"]} final', body) + '\n' + body
 
 def _launch_final(st, task, cfg, quota_ok, kids, now, slot=None):
-    """Check the whole on the newest main (slot = test slot), or by a read-only review when verify names no script. Text, or None = no reviewer."""
+    """Check the whole on the newest main (slot = test slot), or by a read-only review when verify names no script. Text, None = no reviewer, or
+    an action = no copy of main to run in."""
     cmd = _final_cmd(st, task)
     if cmd:
         st['final_mode'] = 'cmd'
-        launch(st, ['bash', '-c', cmd], cwd=_repo(st), now=now, slot=slot)
+        cwd, err = main_copy(st, main_ref(st))
+        if err:
+            return copy_failed(st, err, now, lambda why: park(st, f'overall check not started: environment problem, {why}', now, cause='timeout'))
+        launch(st, ['bash', '-c', cmd], cwd=cwd, now=now, slot=slot)
         return cmd
     who = _reviewer(st, quota_ok, task, cfg, now)
     if who is None:
         return None
-    st['final_mode'], st['reviewed_by'] = 'review', who[0]
+    st['final_mode'], st['reviewed_by'], st['review_actor'] = 'review', who[0], ' '.join(w for w in who if not w.startswith('--'))
     launch(st, [DISPATCH, 'ask', *who, '--from', 'scheduler', '--mode', 'read', '--kind', 'review', '--request', st['id'],
                 '--work-language', language.work_language(task),
                 '--dir', _repo(st), '--timeout', str(REVIEW_S - GRACE_S), '--title-stdin', '--', '-'],
@@ -1959,7 +1963,7 @@ def write_fix_child(task, why, n, cfg, now=None):
     path, c = BACKLOG or nightly.BACKLOG, task.get('contract') or {}
     with open(f'{path}.lock', 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        d = nightly.rjson(path) or {}
+        d = backlog_with(path, task)
         tasks = d.setdefault('tasks', [])
         mom = next((t for t in tasks if t.get('id') == task['id']), None)
         if mom is None:
@@ -1976,7 +1980,7 @@ def write_fix_child(task, why, n, cfg, now=None):
                           fix_of=task['id'],
                           contract={'done_when': f'整體驗收沒過的原因:{why}\n母卡的 done_when:{c.get("done_when")}',
                                        'allowed_paths': paths or list(c.get('allowed_paths') or []),
-                                       'verify': c.get('verify') or 'tests/run.sh 全過',
+                                       'verify': c.get('verify') or "the project's test command passes",
                                        'max_diff_lines': _ladder(cfg)['max_diff'].get('dev') or 200},
                           brief={'what': '整體驗收沒過,補修這一項', 'why': '子卡都合併了,但合起來還沒達成母卡要的結果',
                                     'steps': ['看驗收沒過的原因', '在原本子卡改過的範圍內補修', '重跑檢查'],
@@ -2015,20 +2019,21 @@ def _step_final(st, task, cfg, quota_ok, now):
     rc = _poll_review(st, cfg, now) if review else poll(st, TEST_S, now)
     if rc is None:
         return None
+    drop_main_copy(st)
     text = _review_text(st, cfg, rc) if review else _tail(st['log'], 400)
     if review:
         verdict = review_findings.parse(text, rc)['verdict']
         if not verdict:                            # no verdict is not a failure: start it again, stuck() ends it
-            if (c := review_cooldown.record_no_verdict(st.get('reviewed_by'), cfg, now)):     # counts for the cooldown of the vendor
+            if not (gone := gone_crew(st, rc, (st.get('review_actor') or '').split(), now)) and (c := review_cooldown.record_no_verdict(st.get('reviewed_by'), cfg, now)):   # cooldown
                 _note(st, 'review-cooldown', f'{st.get("reviewed_by")} {c}', now, cause='reviewer_failure')
             st.update(pid=None, log=None)
-            _note(st, 'final-retry', f'review gave no verdict ({rc})', now)
+            gone or _note(st, 'final-retry', f'review gave no verdict ({rc})', now)
             if why := stuck(st):
                 return park(st, f'overall check stuck ({why})', now)
             save(st)
             return _act(st, 'wait', 'overall check review gave no verdict; relaunching')
         ok = verdict in review_findings.ACCEPTS
-        why = next((l.strip()[8:].strip() for l in text.splitlines() if l.strip().startswith('BLOCKER:')), 'review REJECT')
+        why = next((l[8:].strip() for l in review_findings.finding_lines(text) if l.startswith('BLOCKER:')), 'review REJECT')
     else:
         ok = rc == 0
         why = 'checks on main ' + check_failure(rc, _tail(st['log'], ALL_LINES))
@@ -2054,7 +2059,7 @@ def advance(st, task, cfg, quota_ok=None, now=None):
     """Move one card by one step. Returns the action, or None while it still runs."""
     now = now or time.time()
     if task.get('source') == 'heal' and task.get('status') == 'done' and st['step'] in (*PRE_MERGE, 'done'):
-        if st.get('pid') and _rc(st) is None and not stop(st['pid']):
+        if st.get('pid') and _rc(st) is None and not stop(run_pid(st)):
             return _act(st, 'wait', 'waiting for the closed fix card to stop')
         st['step'] = 'done'
         summary = task.get('summary') or 'fix card already closed'
@@ -2062,17 +2067,23 @@ def advance(st, task, cfg, quota_ok=None, now=None):
         return _act(st, 'close', summary)
     if gone := _project_gone(st, now):
         return gone
+    if st.get('ci_branch') and st.get('blocked_by'):     # stopped during a CI run; what cannot be deleted now is left to sweep_ci
+        with contextlib.suppress(Exception):
+            _drop_branch(st)
+        st.pop('ci_branch', None)
     if (w := _chain_wait(st, now)) is not None:      # stopped because the predecessor was undone
         return (w.get('action') == 'advance' and _flapped(st, task, cfg, now)) or w
     step = owner_wait.step(st)
     kind = st.get('kind') or 'change'           # by (kind, step) first: plan of a plan card is not the plan of a mothership
     fn = KIND_STEPS.get((kind, step)) or (STEPS.get(step) if kind == 'change' or step in pipelines.PIPELINES[kind]['steps'] else None)
     st.update(contract_timeout_s=ct) if (ct := (task.get('contract') or {}).get('verify_timeout_s')) is not None else st.pop('contract_timeout_s', None)
-    _CTX[st['id']] = {'step': step, 'log': st.get('log') if step in LOG_STEPS else None, 'step_started': st.get('step_started'), 'round': st.get('round')}
+    _CTX[st['id']] = {'step': step, 'log': st.get('log') if step in LOG_STEPS else None, 'step_started': st.get('step_started'), 'round': st.get('round'), 'run': st.get('sandbox_run')}
     if step in pipelines.OWNER_WAITS:
         if (ans := owner_wait._answer(st['id'])) and isinstance(ans.get('ts'), (int, float)):   # the answer counts for the owner, at his time
             _CTX[st['id']]['owner'] = ans
         a = owner_wait.advance(st, task, now, fn)
+    elif st.get('pid') and (why := test_sandbox.not_run(st)):   # nothing ran: no round, not back to the builder, no merge undone
+        a = park(st, f'tests not run, refused by the sandbox: {why}', now, cause='guard')
     else:
         a = fn(st, task, cfg, quota_ok, now) if fn else park(st, f'unknown step {st["step"]}', now)
     if st['id'] in _CTX and a and (a.get('action') in ('retry', 'escalate', 'merge') or st['step'] != step):
@@ -2087,23 +2098,25 @@ def advance_all(tasks_by_id, cfg, quota_ok=None, now=None):
     """Move all running cards. An error parks that card and does not stop the others. Returns the actions."""
     with contextlib.suppress(Exception):        # the first check of the new settings; a problem is logged once
         config_warnings(cfg, now)
-    acts = []
-    blocked = set()
+    with contextlib.suppress(Exception):
+        sweep_ci(now)
+    blocked, began = set(), time.monotonic()
     with contextlib.suppress(OSError):          # left over from a crash while a card was moved
         dedupe_done_parked(now)
+    acts = finish_kept(tasks_by_id)             # closed earlier: the tick reads the list again
     owner_wait.resume_answered()
     runs = [st for qid in active() if (st := load(qid))]
     # Cards after their merge come first: if one is undone, its followers must not merge before the tick has stopped them
     runs.sort(key=lambda st: (st['step'] not in ('verify', 'post', 'deploy'), st.get('cpu_wait') or float('inf')))   # first come, first served
     for st in runs:
-        qid = st['id']
+        qid, at = st['id'], now and now + int((time.monotonic() - began) // 5 * 5)     # a slow push of a card before it takes nothing off its time limit
         if not (st := load(qid)):                # parked in this tick by the failed deploy of another card
             continue
-        if qid in blocked and st['step'] in PRE_MERGE:
+        if (qid in blocked and st['step'] in PRE_MERGE) or (qid not in tasks_by_id and not card_gone(qid)):
             continue
         task, was_waiting = tasks_by_id.get(qid), owner_wait.step(st) in (*pipelines.OWNER_WAITS, 'owner')
         try:
-            a = park(st, 'card no longer in backlog', now) if task is None else advance(st, task, cfg, quota_ok, now)
+            a = park(st, 'card no longer in backlog', now) if task is None else advance(st, task, cfg, quota_ok, at)
         except Exception as e:                  # one broken card must not stop the tick
             why = f'runner error at {st.get("step")}: {type(e).__name__}: {e}'
             if isinstance(e, OSError) and (was_waiting or owner_wait.step(st) in pipelines.OWNER_WAITS):
@@ -2120,20 +2133,21 @@ def advance_all(tasks_by_id, cfg, quota_ok=None, now=None):
 
 # ---------- Steps in steps/ (docs/quest-kinds.md says which is where) ----------
 from steps.read_remote import _step_read, _epoch, _remote_stage, _str_list, _step_remote  # noqa: E402  so that qr._step_read still works
-from steps.build import build_prompt, build_timed_out, DISPATCH_TIMEOUT_RE, _step_build  # noqa: E402
-from steps.scope import SCOPE_WIDEN_MAX, _branch_unchanged, _widen_card, _widen_scope, _REVIEW_CITATION, _cited_files, _needs_scope, _step_scope, _widen_held  # noqa: E402
-from steps.test import QUICK_TEST, _branch_test_cmd, _drop_branch, _launch_tests, TT_WAIT_S, _psi_cpu, suite_timed_out, TT_TEXT, tt_pending, check_failure, _step_test  # noqa: E402
+from steps.build import build_prompt, build_timed_out, gone_crew, DISPATCH_TIMEOUT_RE, _step_build  # noqa: E402
+from steps.scope import SCOPE_WIDEN_MAX, locked_files, unnamed_hooks, _branch_unchanged, _widen_card, _widen_scope, _REVIEW_CITATION, _cited_files, _needs_scope, _step_scope, _widen_held  # noqa: E402
+from steps.test import QUICK_TEST, main_cmd, runs_whole, _branch_test_cmd, _drop_branch, _launch_tests, TT_WAIT_S, _psi_cpu, suite_timed_out, sweep_ci, TT_TEXT, tt_pending, check_failure, _step_test  # noqa: E402
 from steps.review import _models_desc, _same_vendor_model, _review_vendors, _family, _ranked, _review_levels, _rank_of, review_basis, review_chain, _reviewer, _launch_review  # noqa: E402
-from steps.review import keep_findings, since_full_review  # noqa: E402
+from steps.review import keep_findings, since_full_review, NAMES, SHOW, one_line, shown, storable, literal, name_status, line_counts, _review_diff  # noqa: E402
 from steps.review import _step_review, OWNER_CHOICES, owner_file, answer_owner, drop_owner, live_full, _owner_why, _step_owner, _skip_text, _poll_review, _review_text, _review_silent, _reviewer_failed  # noqa: E402
 from steps.merge_verify import _verifying_other, _refresh, _remote_mode, _push, _step_landing, _step_merge, _merge_with_slot, _verify_run, _clear_verify, _step_verify, landing_error  # noqa: E402
-from steps.merge_verify import FAIL_RE, QUARANTINE, failed_tests, _own_tests, quarantined, quarantine, _blocking, open_test_card, fix_note  # noqa: E402
-from steps.merge_verify import _detached_wt, _refresh_timed_out, _refresh_failed, clear_refresh_check, _refresh_check  # noqa: E402
+from steps.merge_verify import FAIL_RE, QUARANTINE, failed_tests, backlog_with, card_gone, finish_or_keep, finish_kept, _own_tests, quarantined, quarantine, _blocking, open_test_card, fix_note  # noqa: E402
+from steps.merge_verify import _detached_wt, main_copy, drop_main_copy, copy_failed, _refresh_timed_out, _refresh_failed, clear_refresh_check, _refresh_check  # noqa: E402
 from steps.post_confirm import _undo_merge, _wt_git, _restore_branch, _find_revert, _keep_reverted_branch, _redo_reverted, redo_pending, redo_resolved, _pm, _step_post  # noqa: E402
-from steps.post_confirm import VISUAL_WAIT, _merged_files, _confirm_reason, _to_deploy, _unconfirmed, _step_confirm, new_landing, still_on_main, _set_project, _project_gone  # noqa: E402
+from steps.post_confirm import VISUAL_WAIT, _merged_files, _confirm_reason, _to_deploy, _unconfirmed, _step_confirm, new_landing, still_on_main, _set_project, _project_gone, project_named, one_lookup, before_tick, NO_SLOT, branch_args, folder_wait, folder_hold, main_ref, main_head  # noqa: E402
+scope_check, advance, advance_all = before_tick(scope_check), one_lookup(advance), one_lookup(advance_all)
 from steps.chain import PRE_MERGE, _descendants, park_followers  # noqa: E402
 from steps.chain import CHAIN_CODES, REBUILT_FROM_SCOPE, _pred_state, _stop_step, chain_block, block_running_followers, park_running_followers, _chain_wait, rolled_back, chain_after_advance  # noqa: E402
-from steps.deploy import _deploys, _installed, _timers, _deploy_holder, _deploy_turn, _undone, _is_reverted, _guard  # noqa: E402
+from steps.deploy import _deploys, _installed, _timers, _deploy_holder, _deploy_turn, _deploy_wait, _dirty, _undone, _is_reverted, _guard  # noqa: E402
 from steps.deploy import park_reverted_cards, _log_action, dedupe_done_parked, _reopen_reverted_done, _step_deploy  # noqa: E402
 from steps.crew import _fixed_reserve_short, _GateOk, card_for_start, dispatch_pause, _stand_in_sticks, _hold_event  # noqa: E402
 
